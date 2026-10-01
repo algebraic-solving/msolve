@@ -1016,6 +1016,17 @@ static inline int32_t compute_num_gb(int32_t *bexp_lm, int32_t len, int nv, int 
   return len;
 }
 
+/* returns 1 if only the basis of the elimination ideal is lifted, i.e. the
+ * eliminated variables are dropped, else returns 0 */
+static inline int lift_elim_ideal_only(const md_t *st){
+  return st->nev > 0 && !st->elim_full_basis;
+}
+
+/* returns the number of variables of the lifted leading monomials */
+static inline int lifted_nvars(const md_t *st){
+  return lift_elim_ideal_only(st) ? st->nvars - st->nev : st->nvars;
+}
+
 static int32_t gb_modular_trace_learning(gb_modpoly_t modgbs,
                                            int32_t *mgb,
                                            int32_t *num_gb,
@@ -1073,9 +1084,11 @@ static int32_t gb_modular_trace_learning(gb_modpoly_t modgbs,
     leadmons[0] = bexp_lm;
 
     int32_t len = bs->lml;
-    num_gb[0] = compute_num_gb(bexp_lm, len, bht->nv, st->nev);
+    const int nvl = lifted_nvars(st);
+    num_gb[0] = compute_num_gb(bexp_lm, len, bht->nv,
+                               lift_elim_ideal_only(st) ? st->nev : 0);
     int32_t *bexp_lm2 = NULL;
-    if(st->nev){
+    if(lift_elim_ideal_only(st)){
       bexp_lm2 = calloc(num_gb[0]*(bht->nv - st->nev), sizeof(int32_t));
       for(int32_t i = 0; i < num_gb[0]; i++){
         for(int j = 0; j < bht->nv - st->nev; j++){
@@ -1098,14 +1111,14 @@ static int32_t gb_modular_trace_learning(gb_modpoly_t modgbs,
 
     /************************************************/
 
-    int32_t *lens = array_of_lengths(leadmons[0], num_gb[0], bs, bht->nv - st->nev);
+    int32_t *lens = array_of_lengths(leadmons[0], num_gb[0], bs, nvl);
 
     if(truncate_lifting != 0 && truncate_lifting < num_gb[0]){
-      gb_modpoly_init(modgbs, 2, lens, bs, bht->nv - st->nev, truncate_lifting, leadmons[0], st,
+      gb_modpoly_init(modgbs, 2, lens, bs, nvl, truncate_lifting, leadmons[0], st,
                       GB_PRIME_IS_WIDE(fc));
     }
     else{
-      gb_modpoly_init(modgbs, 2, lens, bs, bht->nv - st->nev, num_gb[0], leadmons[0], st,
+      gb_modpoly_init(modgbs, 2, lens, bs, nvl, num_gb[0], leadmons[0], st,
                       GB_PRIME_IS_WIDE(fc));
     }
     free(lens);
@@ -1169,6 +1182,11 @@ static bs_t *gb_modular_trace_apply(gb_modpoly_t modgbs,
       return NULL;
   }
   ht_t *bht = bs->ht;
+  if(bs->lml < modgbs->ld){
+      *bad = 2;
+      free_basis_and_only_local_hash_table_data(&bs);
+      return NULL;
+  }
   for(len_t i = 0; i < modgbs->ld; i++){
         if(modgbs->modpolys[i]->len < bs->hm[bs->lmps[i]][LENGTH]-1){
             *bad = 2;
@@ -1182,7 +1200,7 @@ static bs_t *gb_modular_trace_apply(gb_modpoly_t modgbs,
         }
   }
   int32_t lml = bs->lml;
-  if (st->nev > 0) {
+  if (lift_elim_ideal_only(st)) {
       int32_t j = 0;
       for (len_t i = 0; i < bs->lml; ++i) {
           if (bht->ev[bs->hm[bs->lmps[i]][OFFSET]][0] == 0) {
@@ -1199,7 +1217,7 @@ static bs_t *gb_modular_trace_apply(gb_modpoly_t modgbs,
       return NULL;
   }
 
-  if(st->nev){
+  if(lift_elim_ideal_only(st)){
     get_lm_from_bs_trace_elim(bs, bht, leadmons_cur, num_gb);
   }
   else{
@@ -1207,7 +1225,7 @@ static bs_t *gb_modular_trace_apply(gb_modpoly_t modgbs,
   }
 
   if(!equal_staircase(leadmons_cur, (int32_t *)leadmons_ori,
-                      num_gb, num_gb, bht->nv - st->nev)){
+                      num_gb, num_gb, lifted_nvars(st))){
     *bad = 1;
     free_basis_and_only_local_hash_table_data(&bs);
     return NULL;
@@ -1229,6 +1247,11 @@ static bs_t *gb_check_trace_basis(gb_modpoly_t modgbs,
 {
   *bad = 0;
   ht_t *bht = bs->ht;
+  if(bs->lml < modgbs->ld){
+      *bad = 2;
+      free_basis_and_only_local_hash_table_data(&bs);
+      return NULL;
+  }
   for(len_t i = 0; i < modgbs->ld; i++){
         if(modgbs->modpolys[i]->len < bs->hm[bs->lmps[i]][LENGTH]-1){
             *bad = 2;
@@ -1242,7 +1265,7 @@ static bs_t *gb_check_trace_basis(gb_modpoly_t modgbs,
         }
   }
   int32_t lml = bs->lml;
-  if (st->nev > 0) {
+  if (lift_elim_ideal_only(st)) {
       int32_t j = 0;
       for (len_t i = 0; i < bs->lml; ++i) {
           if (bht->ev[bs->hm[bs->lmps[i]][OFFSET]][0] == 0) {
@@ -1259,7 +1282,7 @@ static bs_t *gb_check_trace_basis(gb_modpoly_t modgbs,
       return NULL;
   }
 
-  if(st->nev){
+  if(lift_elim_ideal_only(st)){
     get_lm_from_bs_trace_elim(bs, bht, leadmons_cur, num_gb);
   }
   else{
@@ -1267,7 +1290,7 @@ static bs_t *gb_check_trace_basis(gb_modpoly_t modgbs,
   }
 
   if(!equal_staircase(leadmons_cur, (int32_t *)leadmons_ori,
-                      num_gb, num_gb, bht->nv - st->nev)){
+                      num_gb, num_gb, lifted_nvars(st))){
     *bad = 1;
     free_basis_and_only_local_hash_table_data(&bs);
     return NULL;
@@ -2920,7 +2943,7 @@ restart:
     if(!dlinit){
       int nb = 0;
       int32_t *ldeg = array_nbdegrees((*msd->leadmons_ori), msd->num_gb[0],
-                                      bs->ht->nv - st->nev, &nb);
+                                      lifted_nvars(st), &nb);
       data_lift_init(dlift, (*modgbsp)->ld, ldeg, nb);
       dlift->nthreads = st->nthrds;
       choose_coef_to_lift((*modgbsp), dlift);
@@ -3659,6 +3682,7 @@ gb_modpoly_t *groebner_qq(
       fprintf(ERRSTREAM,"Bad input data, stopped computation.\n");
       exit(1);
   }
+  md->elim_full_basis = gens->elim_full_basis;
 
   md->elim_drl = gens->elim_drl;
   initialize_mstrace(msd, md, bs);
@@ -3699,10 +3723,11 @@ gb_modpoly_t *groebner_qq(
 void print_msolve_gbtrace_qq(data_gens_ff_t *gens,
                             msflags_t flags)
 {
-  /* the options --gb-prime-bits and --local-threads are only known to
-     this lifting, which is used if one of them is given */
+  /* the options --gb-prime-bits, --local-threads and --elim-full-basis
+     are only known to this lifting, which is used if one of them is
+     given */
   if (msolve_gb_lifting != 2 && gens->gb_prime_bits == 0
-      && gens->gb_local_threads == 0) {
+      && gens->gb_local_threads == 0 && !gens->elim_full_basis) {
     /* the lifting of lifting-gb-sig.c, see option --gb-lifting */
     gl_print_msolve_gbtrace_qq(gens, flags);
     return;
@@ -3738,7 +3763,15 @@ void print_msolve_gbtrace_qq(data_gens_ff_t *gens,
     fprintf(ofile, "%s, ", gens->vnames[i]);
   }
   fprintf(ofile, "%s\n", gens->vnames[gens->nvars-1]);
-  fprintf(ofile, "#monomial order:       graded reverse lexicographical\n");
+  if (gens->elim_full_basis && flags->elim_block_len > 0) {
+    if (flags->elim_block_len == 1) {
+      fprintf(ofile, "#monomial order:       eliminating first variable, blocks: graded reverse lexicographical\n");
+    } else {
+      fprintf(ofile, "#monomial order:       eliminating first %d variables, blocks: graded reverse lexicographical\n", flags->elim_block_len);
+    }
+  } else {
+    fprintf(ofile, "#monomial order:       graded reverse lexicographical\n");
+  }
   if ((*modgbsp)->ld == 1) {
     fprintf(ofile, "#length of basis:      1 element\n");
   } else {

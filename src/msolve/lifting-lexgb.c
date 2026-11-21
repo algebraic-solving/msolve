@@ -269,6 +269,7 @@ typedef struct {
   rrec_data_t rd1, rd2;
   mpz_t mod_p, prod_p;
   double st_crt, st_rrec, st_wit;
+  double pcost;       // cost of a prime bounding LLL (see ratrecon_gb)
   uint32_t nprimes;   // primes used to lift them
   fmpz *num;          // once lifted: nrows * D numerators
   fmpz *den;          // and one denominator per row
@@ -386,7 +387,7 @@ static int lexgb_matlift_add(lexgb_matlift_t *ML, const CF_t *dm, uint32_t p){
     return 0;
   }
   ratrecon_gb(m, ML->dl, ML->mod_p, ML->prod_p, ML->rd1, ML->rd2, 1,
-              &ML->st_crt, &ML->st_rrec, &ML->st_wit);
+              &ML->st_crt, &ML->st_rrec, &ML->st_wit, ML->pcost);
   int32_t rr = 1;
   while(2 * rr <= (int32_t)m->nprimes / RR_PERIOD_DIV){
     rr *= 2;
@@ -778,6 +779,9 @@ static int print_msolve_lexgb_qq(data_gens_ff_t *gens, msflags_t flags){
     lexgb_matlift_t ML;
     if(use_ml){
       lexgb_matlift_init(&ML, &tr);
+      /* the LLL attempts of the lifting are bounded by a share of the
+       * cost of the primes, here the one of the F4 trace (lower bound) */
+      ML.pcost = lll_prime_cost(md);
       lexgb_matlift_add(&ML, M->dense_mat, p0);
     }
     free_sp_multimat_fglm(M);
@@ -964,7 +968,7 @@ static int print_msolve_lexgb_qq(data_gens_ff_t *gens, msflags_t flags){
         lexgb_modpoly_add(modgbs, &tr.lex, ri, bprimes[i]);
         /* one new prime: the checks use the last prime only (thrds = 1) */
         ratrecon_gb(modgbs, dl, mod_p, prod_p, rd1, rd2, 1,
-                    &st_crt, &st_rrec, &st_wit);
+                    &st_crt, &st_rrec, &st_wit, lll_prime_cost(md));
         /* same period of reconstruction attempts as in lifting-gb.c */
         int32_t rr = 1;
         while(2 * rr <= (int32_t)modgbs->nprimes / RR_PERIOD_DIV){

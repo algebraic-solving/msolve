@@ -920,13 +920,25 @@ static bs_t *run_f4(
         print_round_timings(VERBSTREAM, md, rrt, crt);
     }
     if (md->zz_nonunit != 0) {
-        gmd->zz_nonunit = 1;
         /* rd is not counted when the trace is applied: the trace keeps
          * only the rounds with new elements, so that the number of its
          * rounds applied is at most the number of F4 rounds done before
          * the lead coefficient other than +-1 occurred */
-        gmd->zz_rd      = md->trace_level == APPLY_TRACER
-            ? (int32_t)md->trace_rd : rd;
+        if (md->trace_level == APPLY_TRACER) {
+            /* several primes may apply the trace at the same time with
+             * the same gmd (see core_groebner_qq, which sets gmd->zz_rd
+             * to INT32_MAX before): the smallest number of rounds is
+             * kept, independently of the order of the threads */
+            const int32_t r = (int32_t)md->trace_rd;
+            int32_t cur = __atomic_load_n(&gmd->zz_rd, __ATOMIC_RELAXED);
+            while (r < cur && !__atomic_compare_exchange_n(&gmd->zz_rd,
+                        &cur, r, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            }
+            __atomic_store_n(&gmd->zz_nonunit, 1, __ATOMIC_RELEASE);
+        } else {
+            gmd->zz_nonunit = 1;
+            gmd->zz_rd      = rd;
+        }
     }
     if (*errp > 0) {
         /* when learning the trace the basis shares the hash table of the

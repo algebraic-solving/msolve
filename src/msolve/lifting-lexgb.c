@@ -46,8 +46,12 @@ static void lexgb_modpoly_init(gb_modpoly_t modgbs,
   modgbs->nprimes = 0;
   modgbs->primes = calloc(alloc, sizeof(mp_limb_t));
   modgbs->pinvs = calloc(alloc, sizeof(mp_limb_t));
-  /* the primes have 31 bits: the images are stored in cf_32 */
+  /* the primes have 31 bits: the images are stored in cf_32, by rows
+   * allocated in blocks of primes (see gb_modpoly_init) */
   modgbs->wide = 0;
+  modgbs->blk = malloc(sizeof(uint32_t));
+  modgbs->blk[0] = 0;
+  modgbs->nblk = 1;
   modgbs->cf_64 = calloc(alloc, sizeof(mp_limb_t));
   modgbs->ld = ld;
   modgbs->nv = nv;
@@ -60,8 +64,11 @@ static void lexgb_modpoly_init(gb_modpoly_t modgbs,
   for(uint32_t i = 0; i < ld; i++){
     const uint32_t len = lex->g_ntail[i];
     modgbs->modpolys[i]->len = len;
-    modgbs->modpolys[i]->cf_32 = calloc((size_t)len * alloc + 1, sizeof(uint32_t));
+    modgbs->modpolys[i]->cf_32 = NULL;
     modgbs->modpolys[i]->cf_u64 = NULL;
+    if(len > 0){
+      modpoly_alloc_rows(modgbs->modpolys[i], 0, alloc, alloc, 0);
+    }
     modgbs->modpolys[i]->cf_qq = malloc(sizeof(mpz_t) * (len + 1));
     for(uint32_t j = 0; j < len; j++) mpz_init(modgbs->modpolys[i]->cf_qq[j]);
     mpz_init_set_ui(modgbs->modpolys[i]->lm, 1);
@@ -84,7 +91,7 @@ static void lexgb_modpoly_add(gb_modpoly_t modgbs, const fglm_lex_staircase_t *l
     modpolys_struct *pol = modgbs->modpolys[i];
     if(pol->cf_32 != NULL){
       for(uint32_t k = 0; k < len; k++){
-        pol->cf_32[MODCF_IDX(pol, k, np)] = coeffs[off + k];
+        pol->cf_32[np][k] = coeffs[off + k];
       }
     }
     off += len;
@@ -296,6 +303,9 @@ static void lexgb_matlift_init(lexgb_matlift_t *ML, const fglm_trace_t *tr){
   m->primes = calloc(alloc, sizeof(mp_limb_t));
   m->pinvs = calloc(alloc, sizeof(mp_limb_t));
   m->wide = 0;
+  m->blk = malloc(sizeof(uint32_t));
+  m->blk[0] = 0;
+  m->nblk = 1;
   m->cf_64 = calloc(alloc, sizeof(mp_limb_t));
   m->ld = ld;
   m->nv = tr->nvars;
@@ -306,8 +316,11 @@ static void lexgb_matlift_init(lexgb_matlift_t *ML, const fglm_trace_t *tr){
   m->lmps = calloc(ld + 1, sizeof(bl_t));
   for(uint32_t i = 0; i < ld; i++){
     m->modpolys[i]->len = ML->D;
-    m->modpolys[i]->cf_32 = calloc((size_t)ML->D * alloc + 1, sizeof(uint32_t));
+    m->modpolys[i]->cf_32 = NULL;
     m->modpolys[i]->cf_u64 = NULL;
+    if(ML->D > 0){
+      modpoly_alloc_rows(m->modpolys[i], 0, alloc, alloc, 0);
+    }
     m->modpolys[i]->cf_qq = malloc(sizeof(mpz_t) * (ML->D + 1));
     for(szmat_t j = 0; j < ML->D; j++) mpz_init(m->modpolys[i]->cf_qq[j]);
     mpz_init_set_ui(m->modpolys[i]->lm, 1);
@@ -389,7 +402,7 @@ static int lexgb_matlift_add(lexgb_matlift_t *ML, const CF_t *dm, uint32_t p){
     if(pol->cf_32 == NULL) continue;
     const CF_t *row = dm + (uint64_t)ML->rows[i] * ML->D;
     for(szmat_t k = 0; k < ML->D; k++){
-      pol->cf_32[MODCF_IDX(pol, k, np)] = row[k];
+      pol->cf_32[np][k] = row[k];
     }
   }
   m->nprimes++;

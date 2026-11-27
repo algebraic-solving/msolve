@@ -373,6 +373,7 @@ data_gens_ff_t *allocate_data_gens() {
   gens->hensel_cost_scale = 1.0;
   gens->hensel_memory = 0;
   gens->gb_prime_bits = 0;
+  gens->gb_local_threads = 0;
   gens->boolean = 0;
   gens->boolean_zeros = 0;
   gens->zz = 0;
@@ -5683,7 +5684,7 @@ static int zz_modular_groebner_basis(
          * (option --gb-prime-bits); the check of the lead coefficients
          * is done by the same linear algebra for all sizes */
         modgbsp = core_groebner_qq(modgbsp, bs, msd, st, &err, 0, 2,
-                gens->gb_prime_bits);
+                gens->gb_prime_bits, gens->gb_local_threads);
         if (err == 3 || st->zz_nonunit != 0) {
             ok = 0;
             if (st->zz_rd > 0) {

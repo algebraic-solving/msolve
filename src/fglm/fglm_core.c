@@ -822,13 +822,18 @@ static int generate_sequence_verif(sp_matfglm_t *matrix, fglm_data_t * data,
 
 
 
+/* monic minimal polynomial (in data_bms->BMS->V1) of the points added to
+ * data_bms->BMS */
+static inline void reduce_elim_poly(fglm_bms_data_t *data_bms){
+    nmod_berlekamp_massey_reduce(data_bms->BMS);
+    nmod_poly_make_monic(data_bms->BMS->V1, data_bms->BMS->V1);
+}
+
 static inline void compute_elim_poly(fglm_data_t *data,
                                      fglm_bms_data_t *data_bms,
                                      long dimquot){
     nmod_berlekamp_massey_add_points(data_bms->BMS, data->pts, 2*dimquot);
-
-    nmod_berlekamp_massey_reduce(data_bms->BMS);
-    nmod_poly_make_monic(data_bms->BMS->V1, data_bms->BMS->V1);
+    reduce_elim_poly(data_bms);
 }
 
 
@@ -886,8 +891,7 @@ static inline void compute_minpoly_et(param_t *param,
                                       fglm_bms_data_t *data_bms,
                                       long dimquot)
 {
-  nmod_berlekamp_massey_reduce(data_bms->BMS);
-  nmod_poly_make_monic(data_bms->BMS->V1, data_bms->BMS->V1);
+  reduce_elim_poly(data_bms);
   make_square_free_elim_poly(param, data_bms, dimquot);
 }
 

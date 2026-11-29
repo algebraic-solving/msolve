@@ -1192,7 +1192,10 @@ static len_t zz_reduce_rows(
     const len_t cs = 8 * (len_t)nthrds;
     for (len_t c0 = 0; c0 < nr; c0 += cs) {
         const len_t c1 = c0 + cs < nr ? c0 + cs : nr;
-        zz_refresh_stale_pivots(pivs, ds, 0, nc, nthrds, pend, lst);
+        /* with one thread, a row reduces again the pivots it meets */
+        if (nthrds > 1) {
+            zz_refresh_stale_pivots(pivs, ds, 0, nc, nthrds, pend, lst);
+        }
 #pragma omp parallel for num_threads(nthrds) schedule(dynamic) \
     reduction(+:nzero)
         for (i = c0; i < c1; ++i) {

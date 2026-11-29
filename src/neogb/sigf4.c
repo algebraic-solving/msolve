@@ -2104,6 +2104,8 @@ static int64_t sg_round(
                 continue;
             }
             const exp_t * const es = bht->ev[e->sm];
+    const double ct0 = cputime();
+    const len_t npend = sg->pld; /* the pending signatures before the selection */
             if (!sg_divides_exp(es, m, evl)) {
                 continue;
             }
@@ -2157,7 +2159,7 @@ static int64_t sg_round(
     }
     free(sel);
     const len_t nsr = nr; /* S-rows built from the selected signatures */
-    if (md->info_level > 1) {
+    if (md->info_level > 2) {
         fprintf(VERBSTREAM, "pop: selected=%u dedup=%u syzygy=%u els=%u srows=%u\n",
                 (unsigned)ns, (unsigned)t_dedup, (unsigned)t_syz,
                 (unsigned)sg->nearly, (unsigned)nr);
@@ -2343,8 +2345,9 @@ static int64_t sg_round(
         for (i = 0; i < nr; ++i) {
             ne += rows[i].r[LENGTH];
         }
-        fprintf(VERBSTREAM, "%3u %7u sigs %9u x %-9u %6.2f%%", (unsigned)d,
-                (unsigned)ns, (unsigned)nr, (unsigned)nc,
+        /* as the rows of the F4 rounds: deg sel pairs mat density */
+        fprintf(VERBSTREAM, "%3u  %6u %7u %8u x %-9u%7.2f%%", (unsigned)d,
+                (unsigned)ns, (unsigned)npend, (unsigned)nr, (unsigned)nc,
                 100.0 * (double)ne / ((double)nr * (double)nc));
         fflush(VERBSTREAM);
     }
@@ -2814,10 +2817,15 @@ static int64_t sg_round(
     clean_hash_table(sht);
 
     if (md->info_level > 1) {
-        fprintf(VERBSTREAM, " %7u new %7u zero %10.2f sec %lu subs | %u srows %u reds %lu nearly %u smon\n",
+        fprintf(VERBSTREAM, "%9u new %7u zero%13.2f | %-13.2f\n",
                 (unsigned)nn, (unsigned)sg->nzero, realtime()-t0,
-                (unsigned long)sg->nsubs, (unsigned)nsr, (unsigned)(nr-nsr),
-                (unsigned long)(sg->nearly-nly0), (unsigned)smon);
+                cputime()-ct0);
+        if (md->info_level > 2) {
+            fprintf(VERBSTREAM, "          %lu subs | %u srows %u reds "
+                    "%lu nearly %u smon\n",
+                    (unsigned long)sg->nsubs, (unsigned)nsr, (unsigned)(nr-nsr),
+                    (unsigned long)(sg->nearly-nly0), (unsigned)smon);
+        }
         fflush(VERBSTREAM);
     }
     sg->psubs = sg->nsubs;
@@ -2836,7 +2844,7 @@ static int sg_hand_over(
         )
 {
     const char *why = NULL;
-    if (md->info_level > 1) {
+    if (md->info_level > 2) {
         fprintf(VERBSTREAM, "hand-gate: nn=%d nzero=%d ndiv=%d gap=%d ld=%d nsubs=%lu\n",
                 nn, sg->nzero, sg->ndiv, gap, sg->ld, (unsigned long)sg->nsubs);
     }
@@ -3164,7 +3172,7 @@ static int sig_f4(
     free(gi);
 
     if (md->info_level > 1) {
-        fprintf(VERBSTREAM, "signature-based F4\n");
+        print_round_information_header(VERBSTREAM, md);
     }
     int ok = sg.wide == 0;
     while (ok && sg.pld > 0) {
@@ -3207,7 +3215,7 @@ static int sig_f4(
             break;
         }
     }
-    if (md->info_level > 1) {
+    if (md->info_level > 2) {
         len_t ns = 0;
         for (i = 0; i < ng; ++i) {
             ns += sg.syz[i].ld;

@@ -2497,7 +2497,6 @@ static void secondary_modular_steps(sp_matfglm_t **bmatrix,
     double rt = realtime();
     /* tracing phase */
     len_t i;
-    int32_t error = 0;
 
     /* F4 and FGLM are run using a single thread */
     /* st->nthrds is reset to its original value afterwards */
@@ -2510,6 +2509,8 @@ static void secondary_modular_steps(sp_matfglm_t **bmatrix,
     private(i) schedule(static)
     for (i = 0; i < st->nprimes; ++i){
       if (trace_det->mat_lifted < 2 || trace_det->lin_lifted < 2) {
+        /* each thread has its own error flag, core_gba sets it */
+        int32_t error = 0;
         bs[i] = core_gba(bs_qq, st, &error, lp->p[i]);
         *stf4 = realtime()-rt;
         /* printf("F4 trace timing %13.2f\n", *stf4); */

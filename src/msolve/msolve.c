@@ -365,6 +365,7 @@ data_gens_ff_t *allocate_data_gens() {
   gens->hensel_memory = 0;
   gens->boolean = 0;
   gens->boolean_zeros = 0;
+  gens->zz = 0;
   gens->lex = 0;
 
   gens->elim = 0;

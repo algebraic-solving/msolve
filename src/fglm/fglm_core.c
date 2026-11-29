@@ -690,20 +690,34 @@ typedef struct {
  * npts >= 2 L + margin, i.e. the minimal generator predicts the last margin
  * points: very likely, the minimal polynomial has degree L < D. The next
  * check is max(16, npts / 64) points later: O(log D) calls to the half-gcd
- * of FLINT (quasi-linear), at most 1/64 more points than needed. */
+ * of FLINT (quasi-linear), at most 1/64 more points than needed. Since L
+ * does not decrease when points are added, no check can stop the sequence
+ * before 2 L + margin points, and none at all once L >= D or 2 L + margin
+ * > 2 D (the number of points of the sequence): these checks are skipped,
+ * and the first one is made after margin points. */
 static inline int fglm_seq_early_stop(fglm_et_t *et, const CF_t s,
                                       const szmat_t npts, const szmat_t D){
   nmod_berlekamp_massey_add_point(et->B, s);
   if(npts < et->next){
     return 0;
   }
-  et->next = npts + (npts / 64 > 16 ? npts / 64 : 16);
   const double rt = realtime(), ct = cputime();
   nmod_berlekamp_massey_reduce(et->B);
   et->rt_bm += realtime() - rt;
   et->ct_bm += cputime() - ct;
   const slong L = nmod_berlekamp_massey_V_poly(et->B)->length - 1;
-  return L < (slong)D && (slong)npts >= 2 * L + (slong)et->margin;
+  const slong lim = 2 * L + (slong)et->margin;
+  if(L < (slong)D && (slong)npts >= lim){
+    return 1;
+  }
+  if(L >= (slong)D || lim > 2 * (slong)D){
+    et->next = 2 * D + 1;
+  }
+  else{
+    const slong nx = npts + (npts / 64 > 16 ? npts / 64 : 16);
+    et->next = nx > lim ? nx : lim;
+  }
+  return 0;
 }
 
 /* If et != NULL, the scalar sequence is also added to et->B, and the
@@ -1552,7 +1566,7 @@ param_t *nmod_fglm_compute_trace_data(sp_matfglm_t *matrix, mod_t prime,
   }
   /* Berlekamp-Massey data, also used for the early termination */
   *bdata_bms = allocate_fglm_bms_data(dimquot, prime);
-  fglm_et_t et = {(*bdata_bms)->BMS, 16, FGLM_ET_MARGIN, 0.0, 0.0};
+  fglm_et_t et = {(*bdata_bms)->BMS, FGLM_ET_MARGIN, FGLM_ET_MARGIN, 0.0, 0.0};
   generate_sequence_verif(matrix, *bdata, block_size, dimquot,
                           squvars, linvars, nvars, prime, st, &et);
   rt_bm = et.rt_bm;
@@ -1731,7 +1745,7 @@ param_t *nmod_fglm_shape(sp_matfglm_t *matrix, mod_t prime,
     fflush(VERBSTREAM);
   }
   /* margin 32: classical FGLM is the fallback */
-  fglm_et_t et = {bms->BMS, 16, 32, 0.0, 0.0};
+  fglm_et_t et = {bms->BMS, 32, 32, 0.0, 0.0};
   const int full = generate_sequence_verif(matrix, data, block_size, D,
                                            squvars, linvars, nvars, prime,
                                            st, &et);
@@ -1874,7 +1888,7 @@ int nmod_fglm_compute_apply_trace_data(sp_matfglm_t *matrix,
    * degelim = D, as 2 D + margin points are never reached) */
   fglm_bms_data_set_prime(data_bms, prime);
   const szmat_t margin = FGLM_ET_MARGIN;
-  fglm_et_t et = {data_bms->BMS, 16, margin, 0.0, 0.0};
+  fglm_et_t et = {data_bms->BMS, margin, margin, 0.0, 0.0};
   if(degelim > 0){
     et.next = 2 * degelim + margin;
   }

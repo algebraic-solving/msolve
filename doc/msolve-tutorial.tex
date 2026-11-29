@@ -686,6 +686,90 @@ will eliminate $t$ and $w$, yielding
 \end{tcolorbox}
 where we see that only the first polynomial is not in $t$ and $w$.
 
+\subsection{Signature-based F4}\label{sec:sigf4}
+
+For the grevlex order \msolve can run a signature-based variant of F4, i.e. a
+batched F5: each round selects all pending signatures of least degree and
+builds one F4 matrix from them; a row reducing to zero yields a syzygy
+signature and is never computed again.
+\begin{tcolorbox}
+  \begin{verbatim}
+    ./msolve -g 2 --signature-f4 <int> -f in.ms -o out.ms
+  \end{verbatim}
+\end{tcolorbox}
+where \verb+<int>+ is
+\begin{itemize}
+\item \verb+-1+: the signature-based F4 is used over prime fields, but not for
+  learning traces over the rationals,
+\item \verb+0+: never, plain F4 is used,
+\item \verb+1+: also for learning the traces of computations over the
+  rationals,
+\item \verb+2+: as \verb+1+ without handing over to F4 (for testing),
+\item \verb+3+: as \verb+-1+ over prime fields; over the rationals the trace is
+  learned by F4 selecting only the S-pairs which do not reduce to zero in a
+  signature-based run.
+\end{itemize}
+The default is \verb+-1+, and \verb+1+ for Gr\"obner bases over the rationals.
+The computed reduced Gr\"obner basis is the same as with F4.
+
+The signature-based F4 is only used for the grevlex order (not for
+elimination orders, option \verb+-e+, and not in the boolean ring) and for
+prime fields below $2^{31}$. Where it does not pay off it \emph{hands over}: the
+run is stopped and F4 starts again from the input generators. With
+\verb+-v 1+ \msolve prints the reason as \verb+signature-based F4 hands over to F4+
+followed by it, e.g.\ too many S-pairs of an update compared to the work done,
+too few zero reductions or too many divisible new elements in the first rounds
+past the lead degree, a dense matrix, a degree beyond the packed monomials or
+reductions growing too fast. With \verb+--signature-f4 2+ it never hands over.
+
+With \verb+-v 2+ the rounds are printed in the table of the F4 rounds, with one
+legend for the signature-based F4 and the F4 rounds after a hand-over: the column
+\verb+sel+ is the number of signatures of the matrix and \verb+pairs+ the number
+of pending signatures. Details of each round are printed from \verb+-v 3+ on.
+
+\paragraph{Prime fields, $\mathbb{F}_{16}$ and $\mathbb{F}_{256}$.}
+Over prime fields below $2^{31}$ the signature-based F4 is used by default. Over
+$\mathbb{F}_{16}$ and $\mathbb{F}_{256}$ F4 is about as fast on average and much
+faster on some inputs, so the signature-based F4 is only run there with
+\verb+--signature-f4 1+ or \verb+2+. Over $\mathbb{F}_2$ and in the boolean ring
+it is not available.
+
+\paragraph{Over the rationals.}
+\msolve computes the Gr\"obner basis modulo primes: the computation at a first
+prime learns a \emph{trace}, which is applied at further primes, unlucky primes
+being detected and skipped. The coefficients are lifted from the images by the
+Chinese remainder theorem and rational reconstruction and the result is
+verified. With the default \verb+--signature-f4 1+ the trace is the record of the
+signature-based run, which is replayed at the other primes: the rows reducing to
+zero are not computed again. The replay uses $31$ bit primes or, if the first
+applications show that this pays off, $61$ bit primes, which need fewer primes.
+Where many primes are needed the signature-based trace is replaced by a trace
+learned by F4 guided by it, which is cheaper to apply; if the signature-based run
+hands over to F4, the trace is learned by F4 as usual. The value \verb+3+ always
+learns the trace by this guided F4 (costlier where the signature-based run is
+expensive, hence optional), \verb+0+ by plain F4.
+
+The lifting of the coefficients is chosen with
+\begin{tcolorbox}
+  \begin{verbatim}
+    ./msolve -g 2 --gb-lifting <int> -f in.ms -o out.ms
+  \end{verbatim}
+\end{tcolorbox}
+where \verb+0+ reconstructs each coefficient by the Chinese remainder theorem and
+rational reconstruction, and \verb+1+ (default) computes the mixed radix digits
+of the coefficients times their common denominator, so that a coefficient costs
+as many primes as it has bits, and uses rational reconstruction only for new
+denominators.
+
+\paragraph{Linear algebra.}
+The flag \verb+-l <int>+ selects the linear algebra over prime fields: \verb+1+
+exact sparse / dense, \verb+2+ exact sparse (default), \verb+42+ and \verb+44+
+probabilistic, \verb+45+ as \verb+44+ but the basis is proven exactly and
+computed again with \verb+2+ if the proof fails (the result is exact; faster where
+many rows reduce to zero, else up to several times slower; as \verb+2+ over the
+rationals), \verb+46+ as \verb+44+ with blocks of rows growing while they give no
+new pivots when one thread is used (probabilistic).
+
 \section{Parametrizations of (finitely many) solutions}
 \label{sec:param}
 
@@ -1157,6 +1241,21 @@ will display in the \verb+out.ms+ file the following content.
   requirements when the staircase is not generic enough by computing some normal forms:
   \verb+<int>+ can go from \verb+0+ (no normal form computations are computed) to
   \verb+4+ (all the normal forms are computed).
+
+  \hfill \verb+Default value:2+
+
+\item The flag \verb+--signature-f4 <int>+ selects the signature-based F4 for
+  Gr\"obner bases, see Section~\ref{sec:sigf4}.
+
+  \hfill \verb+Default value:-1 (1 over the rationals)+
+
+\item The flag \verb+--gb-lifting <int>+ selects the lifting of the coefficients
+  of Gr\"obner bases over the rationals, see Section~\ref{sec:sigf4}.
+
+  \hfill \verb+Default value:1+
+
+\item The flag \verb+-l <int>+ or \verb+--linear-algebra <int>+ selects the linear
+  algebra, including \verb+45+ and \verb+46+, see Section~\ref{sec:sigf4}.
 
   \hfill \verb+Default value:2+
 

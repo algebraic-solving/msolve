@@ -2520,7 +2520,8 @@ static void secondary_modular_steps(sp_matfglm_t **bmatrix,
                 free(bs[i]);
                 bs[i] = NULL;
             }
-            nmod_params[i] = NULL;
+            /* nmod_params[i] is kept for the next primes of this thread:
+             * the parametrization of a bad prime is not used */
             bad_primes[i] = 1;
             continue;
         }

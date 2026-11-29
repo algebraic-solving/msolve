@@ -2346,7 +2346,7 @@ static int64_t sg_round(
             ne += rows[i].r[LENGTH];
         }
         /* as the rows of the F4 rounds: deg sel pairs mat density */
-        fprintf(VERBSTREAM, "%3u  %6u %7u %8u x %-9u%7.2f%%", (unsigned)d,
+        fprintf(VERBSTREAM, "%3u  %6u %7u%8u x %-9u%7.2f%%", (unsigned)d,
                 (unsigned)ns, (unsigned)npend, (unsigned)nr, (unsigned)nc,
                 100.0 * (double)ne / ((double)nr * (double)nc));
         fflush(VERBSTREAM);
@@ -2885,7 +2885,7 @@ static int sg_hand_over(
         }
     }
     if (why != NULL && md->info_level > 0) {
-        fprintf(VERBSTREAM, "\nsignature-based F4 hands over to F4 (%s)\n", why);
+        fprintf(VERBSTREAM, "\nsignature-based F4 hands over to F4 (%s)\n\n", why);
     }
     return why != NULL;
 }
@@ -3181,14 +3181,14 @@ static int sig_f4(
         const int64_t nn  = sg_round(&sg, md);
         if (nn == -2) {
             if (md->info_level > 0) {
-                fprintf(VERBSTREAM, "\nsignature-based F4 hands over to F4 (dense matrix)\n");
+                fprintf(VERBSTREAM, "\nsignature-based F4 hands over to F4 (dense matrix)\n\n");
             }
             ok = 0;
             break;
         }
         if (nn == -3) {
             if (md->info_level > 0) {
-                fprintf(VERBSTREAM, "\nsignature-based F4 hands over to F4 (work)\n");
+                fprintf(VERBSTREAM, "\nsignature-based F4 hands over to F4 (work)\n\n");
             }
             ok = 0;
             break;
@@ -3209,7 +3209,7 @@ static int sig_f4(
         if (sg.wide) {
             /* a degree passes what the packed monomials can hold */
             if (md->info_level > 0) {
-                fprintf(VERBSTREAM, "\nsignature-based F4 hands over to F4 (degree)\n");
+                fprintf(VERBSTREAM, "\nsignature-based F4 hands over to F4 (degree)\n\n");
             }
             ok = 0;
             break;

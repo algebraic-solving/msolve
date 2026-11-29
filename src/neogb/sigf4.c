@@ -3270,6 +3270,7 @@ static int sig_f4(
  * here in echelon form, too.
  *
  * The core is instantiated for both supported coefficient widths: the
+        fprintf(VERBSTREAM, "\nsignature-based F4");
  * classic lazy representation for p < 2^32 and the redundant [0, 2p)
  * representation with Shoup-precomputed pivot factors for wide primes
  * p < 2^62. */

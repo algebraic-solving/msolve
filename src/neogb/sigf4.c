@@ -2885,7 +2885,7 @@ static int sg_hand_over(
         }
     }
     if (why != NULL && md->info_level > 0) {
-        fprintf(VERBSTREAM, "signature-based F4 hands over to F4 (%s)\n", why);
+        fprintf(VERBSTREAM, "\nsignature-based F4 hands over to F4 (%s)\n", why);
     }
     return why != NULL;
 }
@@ -3181,14 +3181,14 @@ static int sig_f4(
         const int64_t nn  = sg_round(&sg, md);
         if (nn == -2) {
             if (md->info_level > 0) {
-                fprintf(VERBSTREAM, "signature-based F4 hands over to F4 (dense matrix)\n");
+                fprintf(VERBSTREAM, "\nsignature-based F4 hands over to F4 (dense matrix)\n");
             }
             ok = 0;
             break;
         }
         if (nn == -3) {
             if (md->info_level > 0) {
-                fprintf(VERBSTREAM, "signature-based F4 hands over to F4 (work)\n");
+                fprintf(VERBSTREAM, "\nsignature-based F4 hands over to F4 (work)\n");
             }
             ok = 0;
             break;
@@ -3209,7 +3209,7 @@ static int sig_f4(
         if (sg.wide) {
             /* a degree passes what the packed monomials can hold */
             if (md->info_level > 0) {
-                fprintf(VERBSTREAM, "signature-based F4 hands over to F4 (degree)\n");
+                fprintf(VERBSTREAM, "\nsignature-based F4 hands over to F4 (degree)\n");
             }
             ok = 0;
             break;
@@ -3270,10 +3270,8 @@ static int sig_f4(
  * here in echelon form, too.
  *
  * The core is instantiated for both supported coefficient widths: the
-        fprintf(VERBSTREAM, "\nsignature-based F4: sel is the number of signatures "
-                "in the matrix, pairs the pending signatures\n");
-        fprintf(VERBSTREAM, "\nsignature-based F4");
  * classic lazy representation for p < 2^32 and the redundant [0, 2p)
+        md->sig_legend = 1;
  * representation with Shoup-precomputed pivot factors for wide primes
  * p < 2^62. */
 

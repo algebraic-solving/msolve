@@ -1420,7 +1420,9 @@ static bs_t *run_f4(
 
     /* let's start the f4 rounds, we are done when no more spairs
        are left in the pairset or if we found a constant in the basis. */
-    print_round_information_header(VERBSTREAM, md);
+    if (md->sig_legend == 0) {
+        print_round_information_header(VERBSTREAM, md);
+    }
 
     while (!done) {
         rrt = realtime();

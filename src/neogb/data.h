@@ -536,6 +536,7 @@ struct md_t
     int32_t mo; /* monomial ordering: 0=DRL, 1=LEX*/
     int32_t laopt;
     int32_t sig_f4;   /* 1 if the signature-based F4 is tried first */
+    int32_t sig_legend; /* 1 if the legend of the rounds is printed already */
     /* if not NULL, F4 is guided by a known reduced Groebner basis: its
      * ngref lead terms are in gref, gcov marks the ones divisible by the
      * lead term of an element of the basis of F4 among the first gchk

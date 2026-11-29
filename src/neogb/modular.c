@@ -766,7 +766,7 @@ bs_t *f4sat_trace_application_phase(
     update_lm(bs, bht, st);
 
     if(st->info_level>1){
-        fprintf(VERBSTREAM, "Application phase with prime p = %d\n%u f4 rounds and %u saturation rounds\n",
+        fprintf(VERBSTREAM, "Application phase with prime p = %d\n%u F4 rounds and %u saturation rounds\n",
                 fc, trace->ltd, trace->rld);
     }
     /* let's start the f4 rounds,  we are done when no more spairs

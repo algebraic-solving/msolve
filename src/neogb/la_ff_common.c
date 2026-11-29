@@ -1448,7 +1448,7 @@ static hm_t *LA_FF(reduce_sparse_row_by_pivots)(
 /* For strong Groebner bases over the integers the computation modulo a
  * prime is the image of the integer computation as long as all pivots have
  * lead coefficients +-1, see st->zz_unit. lc is the lead coefficient of a
- * new pivot before its normalization. */
+ * row which has become a pivot, before its normalization. */
 static inline void LA_FF(check_unit_lead_coefficient)(
         md_t *st,
         const LA_CF_T lc
@@ -1705,13 +1705,17 @@ static void LA_FF(exact_sparse_reduced_echelon_form)(
                      * NOTE: this has to be done here, otherwise the reduction may
                      * lead to wrong results in a parallel computation since other
                      * threads might directly use the new pivot once it is synced. */
-                    LA_FF(check_unit_lead_coefficient)(
-                            st, mat->LA_CF[npiv[COEFFS]][0]);
-                    if (mat->LA_CF[npiv[COEFFS]][0] != 1) {
+                    const LA_CF_T lc = mat->LA_CF[npiv[COEFFS]][0];
+                    if (lc != 1) {
                         LA_FF(normalize_sparse_matrix_row)(
                                 mat->LA_CF[npiv[COEFFS]], npiv[PRELOOP], npiv[LENGTH], st->fc);
                     }
                     k   = __sync_bool_compare_and_swap(&pivs[npiv[OFFSET]], NULL, npiv);
+                    /* only a row which becomes a pivot counts: a row which
+                     * loses the race for its column is reduced further */
+                    if (k) {
+                        LA_FF(check_unit_lead_coefficient)(st, lc);
+                    }
                     cfs = mat->LA_CF[npiv[COEFFS]];
                 }
             } while (!k);
@@ -2044,13 +2048,17 @@ static int LA_FF(exact_application_sparse_reduced_echelon_form)(
                  * NOTE: this has to be done here, otherwise the reduction may
                  * lead to wrong results in a parallel computation since other
                  * threads might directly use the new pivot once it is synced. */
-                LA_FF(check_unit_lead_coefficient)(
-                        st, mat->LA_CF[npiv[COEFFS]][0]);
-                if (mat->LA_CF[npiv[COEFFS]][0] != 1) {
+                const LA_CF_T lc = mat->LA_CF[npiv[COEFFS]][0];
+                if (lc != 1) {
                     LA_FF(normalize_sparse_matrix_row)(
                             mat->LA_CF[npiv[COEFFS]], npiv[PRELOOP], npiv[LENGTH], st->fc);
                 }
                 k   = __sync_bool_compare_and_swap(&pivs[npiv[OFFSET]], NULL, npiv);
+                /* only a row which becomes a pivot counts: a row which
+                 * loses the race for its column is reduced further */
+                if (k) {
+                    LA_FF(check_unit_lead_coefficient)(st, lc);
+                }
                 cfs = mat->LA_CF[npiv[COEFFS]];
             } while (!k);
         }

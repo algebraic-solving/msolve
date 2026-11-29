@@ -808,11 +808,9 @@ static int generate_sequence_verif(sp_matfglm_t *matrix, fglm_data_t * data,
 #endif
   }
 
-  /* now res contains our generating sequence */
-
-  for(ulong i = 0; i < 2 * dimquot; i++){
-    data->pts[i] = data->res[i*block_size];
-  }
+  /* now res contains our generating sequence; its points are also in
+     et->B when et != NULL, data->pts is only used by the colon ideals
+     (guess_sequence_colon) */
   return 1;
 }
 

@@ -167,6 +167,7 @@ AC_CONFIG_LINKS([
  test/diff/diff_katsura4-zz.sh:test/diff/diff_katsura4-zz.sh
  input_files/quadrics3-zz.ms:input_files/quadrics3-zz.ms
  output_files/quadrics3-zz.g2.res:output_files/quadrics3-zz.g2.res
+ output_files/quadrics3-zz.g1.res:output_files/quadrics3-zz.g1.res
  test/diff/diff_quadrics3-zz.sh:test/diff/diff_quadrics3-zz.sh
  input_files/binomial7-zz.ms:input_files/binomial7-zz.ms
  output_files/binomial7-zz.g2.res:output_files/binomial7-zz.g2.res

@@ -5190,6 +5190,24 @@ static void free_zz_lifted(
     free(lb->lens);
 }
 
+/* frees the coefficients and monomials of the nel elements lifted by
+ * zz_lift_intermediate_basis, but not the arrays cf, mon and len */
+static void zz_clear_lifted_elements(
+        mpz_t **cf,
+        hm_t **mon,
+        const len_t *len,
+        const len_t nel
+        )
+{
+    for (len_t i = 0; i < nel; ++i) {
+        for (len_t j = 0; j < len[i]; ++j) {
+            mpz_clear(cf[i][j]);
+        }
+        free(cf[i]);
+        free(mon[i]);
+    }
+}
+
 /* After rounds rounds of F4 over the integers all pivots have had lead
  * coefficients +-1, so the basis at this point is the integer lift of the
  * one computed modulo a prime. We compute it modulo primes, stopping F4
@@ -5251,19 +5269,14 @@ static int32_t zz_lift_intermediate_basis(
             /* the lift so far is not valid anymore */
             rounds = st->zz_rd;
             bad    = 1;
-            for (i = 0; i < nel; ++i) {
-                for (j = 0; j < len[i]; ++j) {
-                    mpz_clear(cf[i][j]);
-                }
-                free(cf[i]);
-                free(mon[i]);
-            }
+            zz_clear_lifted_elements(cf, mon, len, nel);
             nel = nprimes = stable = 0;
         }
         if (bad == 0 && nprimes > 0) {
             /* the elements must be the same modulo all primes */
+            int differ = 0;
             len_t k = 0;
-            for (i = 0; bad == 0 && i < lbs->ld; ++i) {
+            for (i = 0; differ == 0 && i < lbs->ld; ++i) {
                 const hm_t * const row = lbs->hm[i];
                 if (row == NULL) {
                     continue;
@@ -5271,12 +5284,22 @@ static int32_t zz_lift_intermediate_basis(
                 if (k >= nel || row[LENGTH] != len[k]
                         || memcmp(row + OFFSET, mon[k],
                             (uint64_t)len[k] * sizeof(hm_t)) != 0) {
-                    bad = 1;
+                    differ = 1;
                 }
                 k++;
             }
             if (k != nel) {
-                bad = 1;
+                differ = 1;
+            }
+            /* either the primes lifted so far or this one are unlucky:
+             * the lift starts again with this prime, so that an unlucky
+             * first prime does not make all the next ones bad */
+            if (differ != 0) {
+                zz_clear_lifted_elements(cf, mon, len, nel);
+                nel = nprimes = stable = 0;
+                if (++nbad > 10) {
+                    rounds = 0;
+                }
             }
         }
         if (bad == 0 && nprimes == 0) {
@@ -5396,13 +5419,7 @@ static int32_t zz_lift_intermediate_basis(
             fprintf(VERBSTREAM, "%u elements, %d primes.\n", nel, nprimes);
         }
     }
-    for (i = 0; i < nel; ++i) {
-        for (j = 0; j < len[i]; ++j) {
-            mpz_clear(cf[i][j]);
-        }
-        free(cf[i]);
-        free(mon[i]);
-    }
+    zz_clear_lifted_elements(cf, mon, len, nel);
     free(cf);
     free(mon);
     free(len);

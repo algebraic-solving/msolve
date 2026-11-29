@@ -920,7 +920,12 @@ static bs_t *run_f4(
     }
     if (md->zz_nonunit != 0) {
         gmd->zz_nonunit = 1;
-        gmd->zz_rd      = rd;
+        /* rd is not counted when the trace is applied: the trace keeps
+         * only the rounds with new elements, so that the number of its
+         * rounds applied is at most the number of F4 rounds done before
+         * the lead coefficient other than +-1 occurred */
+        gmd->zz_rd      = md->trace_level == APPLY_TRACER
+            ? (int32_t)md->trace_rd : rd;
     }
     if (*errp > 0) {
         /* when learning the trace the basis shares the hash table of the

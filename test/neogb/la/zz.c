@@ -517,10 +517,13 @@ int main(void)
     /* small and large instances, with coefficients of up to 32 bits and
      * beyond, each with 1 and 8 threads; the results must agree. Random
      * lattices of lower rank have huge entries in their non-pivot columns,
-     * so the large instances have more rows than columns. */
+     * so the large instances have more rows than columns. The large
+     * instances whose coefficients are shifted by 20 to 80 bits (k % 5 ==
+     * 4) have at most 60 columns: with up to 120, a few of them took most
+     * of the time of the test, without covering more of la_zz.c. */
     for (int k = 0; k < 300; ++k, ++it) {
         const int large = k % 4 == 3;
-        const len_t nc  = 1 + rnd() % (large ? 120 : 40);
+        const len_t nc  = 1 + rnd() % (large ? (k % 5 == 4 ? 60 : 120) : 40);
         const len_t ncl = rnd() % (nc + 1);
         const len_t nrl = large ? nc + rnd() % 150 : rnd() % 30;
         const long ml   = 1 + rnd() % (k % 3 == 0 ? 60 : 1000000);
@@ -537,7 +540,7 @@ int main(void)
     }
     for (int k = 0; k < 300; ++k, ++it) {
         const int large = k % 4 == 3;
-        const len_t nc  = 1 + rnd() % (large ? 120 : 40);
+        const len_t nc  = 1 + rnd() % (large ? (k % 5 == 4 ? 60 : 120) : 40);
         const len_t n   = large ? 2 * nc + rnd() % 150 : 1 + rnd() % 30;
         const long ml   = 1 + rnd() % (k % 3 == 0 ? 60 : 1000000);
         const long mt   = 1 + rnd() % (k % 3 == 0 ? 30 : 1000000);

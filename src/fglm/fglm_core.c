@@ -673,6 +673,7 @@ typedef struct {
   nmod_berlekamp_massey_struct *B; /* receives the points */
   szmat_t next;                    /* number of points of the next check */
   szmat_t margin;                  /* points predicted beyond 2 L */
+  int timed;                       /* 1 if rt_bm and ct_bm are measured */
   double rt_bm, ct_bm;             /* time in Berlekamp-Massey (real|cpu) */
 } fglm_et_t;
 
@@ -701,10 +702,15 @@ static inline int fglm_seq_early_stop(fglm_et_t *et, const CF_t s,
   if(npts < et->next){
     return 0;
   }
-  const double rt = realtime(), ct = cputime();
-  nmod_berlekamp_massey_reduce(et->B);
-  et->rt_bm += realtime() - rt;
-  et->ct_bm += cputime() - ct;
+  if(et->timed){
+    const double rt = realtime(), ct = cputime();
+    nmod_berlekamp_massey_reduce(et->B);
+    et->rt_bm += realtime() - rt;
+    et->ct_bm += cputime() - ct;
+  }
+  else{
+    nmod_berlekamp_massey_reduce(et->B);
+  }
   const slong L = nmod_berlekamp_massey_V_poly(et->B)->length - 1;
   const slong lim = 2 * L + (slong)et->margin;
   if(L < (slong)D && (slong)npts >= lim){
@@ -1564,7 +1570,7 @@ param_t *nmod_fglm_compute_trace_data(sp_matfglm_t *matrix, mod_t prime,
   }
   /* Berlekamp-Massey data, also used for the early termination */
   *bdata_bms = allocate_fglm_bms_data(dimquot, prime);
-  fglm_et_t et = {(*bdata_bms)->BMS, FGLM_ET_MARGIN, FGLM_ET_MARGIN, 0.0, 0.0};
+  fglm_et_t et = {(*bdata_bms)->BMS, FGLM_ET_MARGIN, FGLM_ET_MARGIN, 1, 0.0, 0.0};
   generate_sequence_verif(matrix, *bdata, block_size, dimquot,
                           squvars, linvars, nvars, prime, st, &et);
   rt_bm = et.rt_bm;
@@ -1743,7 +1749,7 @@ param_t *nmod_fglm_shape(sp_matfglm_t *matrix, mod_t prime,
     fflush(VERBSTREAM);
   }
   /* margin 32: classical FGLM is the fallback */
-  fglm_et_t et = {bms->BMS, 32, 32, 0.0, 0.0};
+  fglm_et_t et = {bms->BMS, 32, 32, 0, 0.0, 0.0};
   const int full = generate_sequence_verif(matrix, data, block_size, D,
                                            squvars, linvars, nvars, prime,
                                            st, &et);
@@ -1886,7 +1892,7 @@ int nmod_fglm_compute_apply_trace_data(sp_matfglm_t *matrix,
    * degelim = D, as 2 D + margin points are never reached) */
   fglm_bms_data_set_prime(data_bms, prime);
   const szmat_t margin = FGLM_ET_MARGIN;
-  fglm_et_t et = {data_bms->BMS, margin, margin, 0.0, 0.0};
+  fglm_et_t et = {data_bms->BMS, margin, margin, 0, 0.0, 0.0};
   if(degelim > 0){
     et.next = 2 * degelim + margin;
   }

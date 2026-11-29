@@ -334,6 +334,22 @@ static void zz_retire(
     d->ret[d->nret++] = p;
 }
 
+/* frees the pivots retired in the 2 * nthrds dense rows ds; this is only
+ * done when no thread reduces a row, since the other threads may still
+ * read a pivot while it is replaced */
+static void zz_free_retired(
+        zz_dense_t *ds,
+        const int nthrds
+        )
+{
+    for (int t = 0; t < 2 * nthrds; ++t) {
+        for (len_t i = 0; i < ds[t].nret; ++i) {
+            zz_row_free(ds[t].ret[i]);
+        }
+        ds[t].nret = 0;
+    }
+}
+
 /* sets the 32 bit coefficients of r if all coefficients in cf fit */
 static void zz_set_c32(
         zz_row_t *r,
@@ -1192,6 +1208,9 @@ static len_t zz_reduce_rows(
     const len_t cs = 8 * (len_t)nthrds;
     for (len_t c0 = 0; c0 < nr; c0 += cs) {
         const len_t c1 = c0 + cs < nr ? c0 + cs : nr;
+        /* the pivots replaced while handling the previous chunk are not
+         * read anymore */
+        zz_free_retired(ds, nthrds);
         /* with one thread, a row reduces again the pivots it meets */
         if (nthrds > 1) {
             zz_refresh_stale_pivots(pivs, ds, 0, nc, nthrds, pend, lst);
@@ -1234,6 +1253,7 @@ static len_t zz_reduce_rows(
             }
         }
     }
+    zz_free_retired(ds, nthrds);
     free(lst);
     free(pend);
     free(red);

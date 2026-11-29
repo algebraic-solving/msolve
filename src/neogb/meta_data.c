@@ -112,6 +112,7 @@ void print_initial_statistics(
         }
         fprintf(file, "homogeneous input?     %11d\n", st->homogeneous);
         fprintf(file, "signature-based computation %6d\n", st->use_signatures);
+        fprintf(file, "signature-based F4          %6d\n", (int)(neogb_sig_f4 == SIG_F4_DEFAULT ? -1 : neogb_sig_f4));
         if (st->mo == 0 && st->nev == 0) {
             fprintf(file, "monomial order                 DRL\n");
         }

@@ -2043,6 +2043,8 @@ static int64_t sg_round(
     const uint64_t p = sg->fc;
 
     const double t0 = realtime();
+    const double ct0 = cputime();
+    const len_t npend = sg->pld; /* the pending signatures before the selection */
     clean_hash_table(rst);
     const uint64_t nly0 = sg->nearly;
     /* select the pending signatures of least degree */
@@ -2104,8 +2106,6 @@ static int64_t sg_round(
                 continue;
             }
             const exp_t * const es = bht->ev[e->sm];
-    const double ct0 = cputime();
-    const len_t npend = sg->pld; /* the pending signatures before the selection */
             if (!sg_divides_exp(es, m, evl)) {
                 continue;
             }
@@ -3173,6 +3173,7 @@ static int sig_f4(
 
     if (md->info_level > 1) {
         print_round_information_header(VERBSTREAM, md);
+        md->sig_legend = 1;
     }
     int ok = sg.wide == 0;
     while (ok && sg.pld > 0) {
@@ -3271,7 +3272,6 @@ static int sig_f4(
  *
  * The core is instantiated for both supported coefficient widths: the
  * classic lazy representation for p < 2^32 and the redundant [0, 2p)
-        md->sig_legend = 1;
  * representation with Shoup-precomputed pivot factors for wide primes
  * p < 2^62. */
 

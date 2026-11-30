@@ -2965,8 +2965,11 @@ restart:
           /* the primes are not applied in a parallel region: the parallel
              regions of F4 would be nested in it, and libgomp starts new
              threads for each nested region instead of reusing them. Each
-             prime is applied by a thread of its own (the first one by this
-             thread), whose parallel regions are not nested. */
+             prime is applied by a thread of its own, whose parallel regions
+             are not nested. This thread only waits: running F4 here on
+             lthrds threads would shrink its pool of nthreads threads, and
+             libgomp ends the threads in excess, losing their FLINT
+             caches. */
           pthread_t *th = (pthread_t *)malloc(nb * sizeof(pthread_t));
           int *started = (int *)calloc(nb, sizeof(int));
           gb_apply_arg_t *args = (gb_apply_arg_t *)malloc(nb * sizeof(gb_apply_arg_t));
@@ -2982,12 +2985,11 @@ restart:
             args[i].res = bbs + i;
             args[i].time = bstf4 + i;
           }
-          for(int i = 1; i < nb; i++){
+          for(int i = 0; i < nb; i++){
             started[i] = pthread_create(th + i, NULL, gb_apply_worker,
                                         args + i) == 0;
           }
-          gb_apply_worker(args);
-          for(int i = 1; i < nb; i++){
+          for(int i = 0; i < nb; i++){
             if(started[i]){
               pthread_join(th[i], NULL);
             }

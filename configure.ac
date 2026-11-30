@@ -42,7 +42,7 @@ AC_CHECK_HEADERS([flint/nmod.h])
 
 # check if we want OpenMP support
 AC_ARG_ENABLE([openmp],
-	[  --enable-openmp         Enable OpenMP support],
+	[AS_HELP_STRING([--enable-openmp], [require OpenMP support (default: auto-detect)])],
 	[case "${enableval}" in
 		yes) 	openmp=true ;;
 		no)		openmp=false ;;
@@ -50,8 +50,11 @@ AC_ARG_ENABLE([openmp],
 	esac],[openmp=true])
 
 if test x$openmp = xtrue ; then
-		AC_OPENMP
+    AC_OPENMP
+    AS_IF([test "x$enable_openmp" = xyes && test "x$ac_cv_prog_c_openmp" = xunsupported],
+          [AC_MSG_ERROR([OpenMP was requested but could not be compiled and linked; see INSTALL for macOS flags])])
 fi
+AM_CONDITIONAL([REQUIRE_OPENMP], [test "x$enable_openmp" = xyes])
 
 # Checks for header files.
 AC_CHECK_HEADERS([inttypes.h stdint.h])

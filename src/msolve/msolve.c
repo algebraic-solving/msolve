@@ -1786,7 +1786,7 @@ static inline int rational_reconstruction_param(
      && (trace_det->mat_lifted == 2
          || (trace_det->nlins && trace_det->lin_lifted == 2))
      && !check_lifted_data(trace_det, mat, lineqs, prime)){
-    trace_det->mat_lifted = -1;
+    trace_det_give_up_lifting(trace_det);
     trace_det->lin_lifted = 2;
     if(info_level){
       fprintf(VERBSTREAM, "<-L given up>");

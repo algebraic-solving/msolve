@@ -242,6 +242,40 @@ static inline void trace_det_initset(trace_det_fglm_mat_t trace_det,
   }
 }
 
+/* gives up -L (see check_lifted_data): the lifted matrix, the modular
+ * matrices kept to lift it and the data of its sparse structure are
+ * freed, and the rest of the computation goes on as without -L
+ * (lift_matrix = 0); mat_lifted = -1 keeps every prime running F4 */
+static inline void trace_det_give_up_lifting(trace_det_fglm_mat_t trace_det) {
+  if(!trace_det->lift_matrix){
+    return;
+  }
+  free(trace_det->triv_idx);
+  free(trace_det->dense_idx);
+  free(trace_det->triv_pos);
+  free(trace_det->dst);
+  trace_det->triv_idx = NULL;
+  trace_det->dense_idx = NULL;
+  trace_det->triv_pos = NULL;
+  trace_det->dst = NULL;
+  free(trace_det->modular_matrices);
+  trace_det->modular_matrices = NULL;
+  const int32_t nrows = trace_det->nrows;
+  const int64_t ncols = trace_det->ncols;
+  for(int32_t i = 0; i < nrows; i++){
+    mpz_clear(trace_det->mat_denoms[i]);
+  }
+  free(trace_det->mat_denoms);
+  trace_det->mat_denoms = NULL;
+  for(int64_t i = 0; i < (int64_t)nrows * ncols; i++){
+    mpz_clear(trace_det->dense_mat[i]);
+  }
+  free(trace_det->dense_mat);
+  trace_det->dense_mat = NULL;
+  trace_det->mat_lifted = -1;
+  trace_det->lift_matrix = 0;
+}
+
 static inline void trace_det_clear(trace_det_fglm_mat_t trace_det) {
   int lift_matrix = trace_det->lift_matrix;
   mpz_clear(trace_det->trace_crt);

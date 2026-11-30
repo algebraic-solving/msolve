@@ -529,6 +529,26 @@ static inline int check_lifted_coeff(mpz_t num, mpz_t den,
   return (c == mod);
 }
 
+/* 1 if the n lifted coefficients num[0], ..., num[n-1] with denominator
+ * den agree with mod[0], ..., mod[n-1] modulo prime, 0 if not, -1 if den
+ * vanishes modulo prime (they cannot be checked); the inverse of den is
+ * computed once */
+static inline int check_lifted_row(mpz_t *num, mpz_t den, const uint32_t *mod,
+        const int64_t n, const uint32_t prime){
+  const uint32_t d = mpz_fdiv_ui(den, prime);
+  if(d == 0){
+    return -1;
+  }
+  const uint64_t inv = mod_p_inverse_32(d, prime);
+  for(int64_t j = 0; j < n; j++){
+    const uint64_t c = mpz_fdiv_ui(num[j], prime);
+    if((c * inv) % prime != mod[j]){
+      return 0;
+    }
+  }
+  return 1;
+}
+
 static inline int check_trace_det_data(trace_det_fglm_mat_t trace_det,
         deg_t *maxrec,
         uint32_t trace_mod,
@@ -561,16 +581,12 @@ static inline int check_trace_det_data(trace_det_fglm_mat_t trace_det,
       if(trace_det->lin_lifted < 2){
           nvars_t sz = trace_det->nv + 1;
           for(int i = 0; i < trace_det->nlins; i++){
-              nvars_t n = i * sz;
-              nvars_t n2 = i * (sz + 1);
-              for(nvars_t j = 0; j < sz; j++){
-                  if(!check_lifted_coeff(trace_det->mpz_linear_forms[n2+j],
-                             trace_det->mpz_linear_forms[n2+sz],
-                             modular_linear_forms[n+j],
-                             prime)){
-                      trace_det->lin_lifted = 0;
-                      return 0;
-                  }
+              mpz_t *lf = trace_det->mpz_linear_forms + (int64_t)i * (sz + 1);
+              if(check_lifted_row(lf, lf[sz],
+                                  modular_linear_forms + (int64_t)i * sz,
+                                  sz, prime) != 1){
+                  trace_det->lin_lifted = 0;
+                  return 0;
               }
           }
           trace_det->lin_lifted = 2;
@@ -609,13 +625,10 @@ static inline int check_lifted_data(trace_det_fglm_mat_t trace_det,
   if(trace_det->nlins && trace_det->lin_lifted == 2){
     nvars_t sz = trace_det->nv + 1;
     for(int i = 0; i < trace_det->nlins; i++){
-      mpz_t *lf = trace_det->mpz_linear_forms + i * (sz + 1);
-      if(mpz_fdiv_ui(lf[sz], prime) == 0) return 0;
-      for(nvars_t j = 0; j < sz; j++){
-        if(!check_lifted_coeff(lf[j], lf[sz],
-                               modular_linear_forms[i * sz + j], prime)){
-          return 0;
-        }
+      mpz_t *lf = trace_det->mpz_linear_forms + (int64_t)i * (sz + 1);
+      if(check_lifted_row(lf, lf[sz], modular_linear_forms + (int64_t)i * sz,
+                          sz, prime) != 1){
+        return 0;
       }
     }
   }
@@ -623,14 +636,10 @@ static inline int check_lifted_data(trace_det_fglm_mat_t trace_det,
     int32_t nrows = trace_det->nrows;
     int32_t ncols = trace_det->ncols;
     for(int32_t row = 0; row < nrows; row++){
-      if(mpz_fdiv_ui(trace_det->mat_denoms[row], prime) == 0) return 0;
-      int64_t sz = (int64_t)row * ncols;
-      for(int32_t col = 0; col < ncols; col++){
-        if(!check_lifted_coeff(trace_det->dense_mat[sz + col],
-                               trace_det->mat_denoms[row],
-                               mod_mat->dense_mat[sz + col], prime)){
-          return 0;
-        }
+      const int64_t sz = (int64_t)row * ncols;
+      if(check_lifted_row(trace_det->dense_mat + sz, trace_det->mat_denoms[row],
+                          mod_mat->dense_mat + sz, ncols, prime) != 1){
+        return 0;
       }
     }
   }
@@ -643,16 +652,12 @@ static inline void check_matrix(trace_det_fglm_mat_t trace_det,
     int32_t nrows = trace_det->nrows;
     int32_t ncols = trace_det->ncols;
     for(int32_t row = 0; row < nrows; row++){
-        int32_t sz = row * ncols;
-        for(int32_t col = 0; col < ncols; col++){
-            int b = check_lifted_coeff(trace_det->dense_mat[sz + col],
-                    trace_det->mat_denoms[row],
-                    mod_mat->dense_mat[sz + col],
-                    prime);
-            if(!b){
-                trace_det->mat_lifted = 0;
-                return;
-            }
+        const int64_t sz = (int64_t)row * ncols;
+        if(check_lifted_row(trace_det->dense_mat + sz,
+                            trace_det->mat_denoms[row],
+                            mod_mat->dense_mat + sz, ncols, prime) != 1){
+            trace_det->mat_lifted = 0;
+            return;
         }
     }
     trace_det->mat_lifted = 2;

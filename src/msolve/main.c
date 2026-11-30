@@ -545,6 +545,11 @@ static void getoptions(
       break;
     case LOCAL_THREADS_OPTION:
       *gb_local_threads = strtol(optarg, NULL, 10);
+      if (*gb_local_threads < 1) {
+          fprintf(ERRSTREAM, "Warning: --local-threads must be a positive ");
+          fprintf(ERRSTREAM, "integer, got \"%s\": it is ignored.\n", optarg);
+          *gb_local_threads = 0;
+      }
       break;
     case 't':
       *nthreads = strtol(optarg, NULL, 10);

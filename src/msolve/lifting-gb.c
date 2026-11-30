@@ -2708,6 +2708,8 @@ gb_modpoly_t *core_groebner_qq(
      disagrees with it on every prime, the computation would restart
      forever, so that the next attempts use primes of 31 bits */
   int wide_restarts = 0;
+  /* the warning about local_threads is printed once, not at each restart */
+  int lthrds_warned = 0;
 
 restart:
 
@@ -2900,10 +2902,11 @@ restart:
       if(nthreads % local_threads == 0){
         lthrds = local_threads;
       }
-      else{
+      else if(!lthrds_warned){
         fprintf(ERRSTREAM, "Warning: %d local threads do not divide %d "
                 "threads, the tracer is applied with one thread per "
                 "prime.\n", local_threads, nthreads);
+        lthrds_warned = 1;
       }
     }
     if(info_level && lthrds > 1){

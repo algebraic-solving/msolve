@@ -530,6 +530,8 @@ static void getoptions(
     case GB_PRIME_BITS_OPTION:
       *gb_prime_bits = strtol(optarg, NULL, 10);
       if (*gb_prime_bits != 31 && *gb_prime_bits != 52) {
+          fprintf(ERRSTREAM, "Warning: --gb-prime-bits must be 31 or 52, ");
+          fprintf(ERRSTREAM, "got \"%s\": the default is used.\n", optarg);
           *gb_prime_bits = 0;
       }
       break;

@@ -63,7 +63,16 @@ void free_rrec_data(rrec_data_t recdata);
 #include "univariate.c"
 #include "hensel.c"
 #include "boolean-zeros.c"
+#include "lifting-lexgb.c"
 #include "streams.h"
+
+/* internal values of print_gb for option -x (lex Gb by FGLM):
+ * 3, leading ideal only
+ * 4, full basis;
+ * 5, full basis in the default output format (default call over prime
+ *    fields of characteristic < 2^15) */
+#define PRINT_LEX_DEFAULT 5
+#define PRINT_LEX_GB(pg) ((pg) >= 3 && (pg) <= PRINT_LEX_DEFAULT)
 
 #ifndef MAX
 #define MAX(a, b) (((a) > (b)) ? (a) : (b))
@@ -365,6 +374,7 @@ data_gens_ff_t *allocate_data_gens() {
   gens->hensel_memory = 0;
   gens->boolean = 0;
   gens->boolean_zeros = 0;
+  gens->zz = 0;
   gens->lex = 0;
 
   gens->elim = 0;
@@ -2017,7 +2027,7 @@ static inline void print_groebner_basis(files_gb *files,
                                         const data_gens_ff_t *gens,
                                         const bs_t *const bs, md_t *md,
                                         const int32_t fc) {
-  if (md->print_gb) {
+  if (md->print_gb == 1 || md->print_gb == 2) {
     int32_t gfc = md->gfc;
     md->gfc = fc;
     output_timer_t ot;
@@ -2072,6 +2082,81 @@ static int equal_param(param_t *param, param_t *test_param){
   return 1;
 }
 
+/* Lex Gb in shape position from nmod_fglm_shape: f(x_n), then
+ * x_i + coords_i(x_n) for i = n-2, ..., 0 (increasing leading monomials,
+ * terms by decreasing lex order, zero terms skipped). If lead_only, only the
+ * leading terms. */
+static fglm_gb_t *shape_lexgb_from_param(const param_t *par, const int32_t nv,
+                                         const int lead_only){
+    const nmod_poly_struct *f = par->elim;
+    const slong D = f->length - 1;
+    int32_t nterms = 0;
+    for (slong k = 0; k <= D; k++) {
+        nterms += (f->coeffs[k] != 0 && (!lead_only || k == D));
+    }
+    for (int32_t i = 0; i < nv - 1; i++) {
+        nterms++;
+        if (!lead_only) {
+            for (slong k = 0; k < par->coords[i]->length; k++) {
+                nterms += (par->coords[i]->coeffs[k] != 0);
+            }
+        }
+    }
+    fglm_gb_t *G = malloc(sizeof(fglm_gb_t));
+    G->charac = par->charac;
+    G->nvars  = nv;
+    G->ngens  = nv;
+    G->nterms = nterms;
+    G->lens   = malloc(nv * sizeof(int32_t));
+    G->exps   = calloc((uint64_t)nterms * nv, sizeof(int32_t));
+    G->cfs    = malloc((uint64_t)nterms * sizeof(CF_t));
+    int32_t pos = 0;
+    for (slong k = D; k >= 0; k--) {
+        if (f->coeffs[k] != 0 && (!lead_only || k == D)) {
+            G->exps[(uint64_t)pos * nv + nv - 1] = k;
+            G->cfs[pos++] = f->coeffs[k];
+        }
+    }
+    G->lens[0] = pos;
+    for (int32_t i = nv - 2; i >= 0; i--) {
+        const int32_t start = pos;
+        G->exps[(uint64_t)pos * nv + i] = 1;
+        G->cfs[pos++] = 1;
+        const nmod_poly_struct *c = par->coords[i];
+        for (slong k = lead_only ? -1 : c->length - 1; k >= 0; k--) {
+            if (c->coeffs[k] != 0) {
+                G->exps[(uint64_t)pos * nv + nv - 1] = k;
+                G->cfs[pos++] = c->coeffs[k];
+            }
+        }
+        G->lens[nv - 1 - i] = pos - start;
+    }
+    return G;
+}
+
+/* Lex Gb by sparse-FGLM if the ideal is in shape position, NULL otherwise
+ * (classical FGLM is used then). T_n is taken from the matrices mm. */
+static fglm_gb_t *shape_lexgb(const sp_multimatfglm_t *mm, int32_t *lmb,
+                              const long dquot, md_t *md, const uint32_t fc,
+                              const nvars_t nlins, nvars_t *linvars,
+                              uint32_t *lineqs, nvars_t *squvars,
+                              const int lead_only){
+    const int nv = mm->nvars;
+    sp_matfglm_t *mat = matrixn_from_multimat(mm);
+    check_and_set_vars_squared_in_monomial_basis(squvars, lmb, dquot, nv);
+    param_t *par = nmod_fglm_shape(mat, fc, nv, nv - nlins, nlins, linvars,
+                                   lineqs, squvars, lead_only,
+                                   md->info_level, md);
+    fglm_gb_t *G = NULL;
+    if (par != NULL) {
+        G = shape_lexgb_from_param(par, nv, lead_only);
+        print_fglm_data(VERBSTREAM, md, mat, par, 0, G->ngens, G->nterms);
+        free_fglm_param(par);
+    }
+    free_sp_mat_fglm(mat);
+    return G;
+}
+
 static int32_t *initial_modular_step(
                                      sp_matfglm_t **bmatrix,
                                      int32_t **bdiv_xn,
@@ -2124,6 +2209,35 @@ static int32_t *initial_modular_step(
                                                                  md);
 
     if (empty_solution_set == 1) {
+        if (PRINT_LEX_GB(print_gb)) {
+            /* create the lex Gb [1] (default output: [-1]) */
+            output_timer_t ot;
+            output_timer_start(&ot);
+            FILE *of = (files->out_file != NULL) ?
+                fopen(files->out_file, "ab") : OUTSTREAM;
+            if (print_gb == PRINT_LEX_DEFAULT) {
+                fprintf(of, "[-1]:\n");
+            } else {
+                fglm_gb_t *one= malloc(sizeof(fglm_gb_t));
+                const int32_t nv = gens->nvars;
+                one->charac = fc;
+                one->nvars = nv;
+                one->ngens = 1;
+                one->nterms = 1;
+                one->lens = malloc(1 * sizeof(int32_t));
+                one->exps = calloc(1 * nv, sizeof(int32_t)); //all exponents to 0
+                one->cfs  = malloc(1 * sizeof(CF_t));
+                one->lens[0] = 1;
+                one->cfs[0] = 1;
+                print_lex_basis(of, one, gens->vnames,
+                                print_gb == 3);
+                free_fglm_gb(one);
+            }
+            if(files->out_file != NULL){
+                fclose(of);
+            }
+            output_timer_stop(files, &ot);
+        }
         free_basis_without_hash_table(&(bs));
         free(bs);
         return NULL;
@@ -2139,6 +2253,53 @@ static int32_t *initial_modular_step(
         /* if(md->info_level){ */
         /*     fprintf(ERRSTREAM, "Dimension of quotient: %ld\n", dquot); */
         /* } */
+        if(PRINT_LEX_GB(print_gb)){
+            md->fglm_rtime = realtime();
+            md->fglm_ctime = cputime();
+            print_fglm_header(VERBSTREAM,md);
+            /* LEX basis by sparse-FGLM in shape position, else by
+             * classical FGLM */
+            fglmc_rows_t rp;
+            memset(&rp, 0, sizeof(rp));
+            szmat_t dmin = 0;
+            sp_multimatfglm_t *mm =
+                build_multiplication_matrices_from_bs(lmb, dquot, bs, bs->ht,
+                                                      leadmons[0], md,
+                                                      bs->ht->nv, fc,
+                                                      md->info_level, NULL, &rp,
+                                                      &dmin);
+            /* if(md->info_level){ */
+            /*     fprintf(VERBSTREAM, "Mul Mat    %.2f sec\n", realtime() - rt_fglm); */
+            /* } */
+            mm->nthreads = md->nthrds;   /* all threads are used */
+            fglm_gb_t *lexgb = shape_lexgb(mm, lmb, dquot, md, fc, *nlins_ptr,
+                                           linvars, lineqs_ptr[0], squvars,
+                                           print_gb == 3);
+            if (lexgb == NULL) {
+                lexgb = fglm_classic(mm, FGLM_ORDER_LEX, &rp, dmin, md);
+            }
+            mm_rows_clear(&rp);
+            if(lexgb == NULL){
+                fprintf(ERRSTREAM, "FGLM failed.\n");
+                *success = 0;
+            } else {
+                output_timer_t ot;
+                output_timer_start(&ot);
+                FILE *of = (files->out_file != NULL) ?
+                    fopen(files->out_file, "ab") : OUTSTREAM;
+                if (print_gb == PRINT_LEX_DEFAULT) {
+                    print_lex_basis_default(of, lexgb, gens->vnames, dquot);
+                } else {
+                    print_lex_basis(of, lexgb, gens->vnames, print_gb == 3);
+                }
+                if(files->out_file != NULL){
+                    fclose(of);
+                }
+                output_timer_stop(files, &ot);
+            }
+            free_fglm_gb(lexgb);
+            free_sp_multimat_fglm(mm);
+        }
         if(print_gb==0){
             /* *bmatrix = build_matrixn_from_bs_trace(bdiv_xn, */
             /* 					 blen_gb_xn, */
@@ -2149,7 +2310,8 @@ static int32_t *initial_modular_step(
             /* 					 md->info_level); */
             md->fglm_rtime = realtime();
             md->fglm_ctime = cputime();
-            print_fglm_header (VERBSTREAM,md);
+            print_fglm_header(VERBSTREAM,md);
+            szmat_t dmin = 0;
             *bmatrix = build_matrixn_unstable_from_bs_trace(bdiv_xn,
                                                             blen_gb_xn,
                                                             bstart_cf_gb_xn,
@@ -2162,7 +2324,7 @@ static int32_t *initial_modular_step(
                                                             bs->ht->nv,
                                                             fc, unstable_staircase,
                                                             md->info_level,
-                                                            files);
+                                                            files, &dmin);
 
             if(*bmatrix == NULL){
                 *success = 0;
@@ -2184,7 +2346,7 @@ static int32_t *initial_modular_step(
             *bparam = nmod_fglm_compute_trace_data(*bmatrix, fc, bs->ht->nv,
                                                    *bsz, *nlins_ptr, linvars,
                                                    lineqs_ptr[0], squvars,
-                                                   md->info_level, bdata_fglm,
+                                                   dmin, md->info_level, bdata_fglm,
                                                    bdata_bms, success, md);
             if (*bparam == NULL) {
                 *success = 0;
@@ -2211,7 +2373,7 @@ static int32_t *initial_modular_step(
                     nmod_fglm_compute_trace_data(*bmatrix, fc, bs->ht->nv,
                                                  *bsz, *nlins_ptr, linvars,
                                                  lineqs_ptr[0], squvars,
-                                                 0, bdata_fglm, bdata_bms,
+                                                 dmin, 0, bdata_fglm, bdata_bms,
                                                  success, md);
                 if(*test_nmod_param == NULL){
                     *success = 0;
@@ -2268,6 +2430,18 @@ static int32_t *initial_modular_step(
         return lmb;
     }
     else{
+        if(PRINT_LEX_GB(print_gb)){
+            /* positive dimension: same output as the default call */
+            output_timer_t ot;
+            output_timer_start(&ot);
+            FILE *of = (files->out_file != NULL) ?
+                fopen(files->out_file, "ab") : OUTSTREAM;
+            fprintf(of, "[1, %d, -1, []]:\n", gens->nvars);
+            if(files->out_file != NULL){
+                fclose(of);
+            }
+            output_timer_stop(files, &ot);
+        }
         *dim  = 1;
         *dquot_ori = -1;
         free_basis_without_hash_table(&(bs));
@@ -2315,6 +2489,7 @@ static void secondary_modular_steps(sp_matfglm_t **bmatrix,
 				    data_gens_ff_t *gens,
 				    double *stf4,
 				    const long nbsols,
+				    const long degelim,
 				    uint32_t *bad_primes,
                     trace_det_fglm_mat_t trace_det) {
     st->info_level  = 0;
@@ -2323,7 +2498,6 @@ static void secondary_modular_steps(sp_matfglm_t **bmatrix,
     double rt = realtime();
     /* tracing phase */
     len_t i;
-    int32_t error = 0;
 
     /* F4 and FGLM are run using a single thread */
     /* st->nthrds is reset to its original value afterwards */
@@ -2336,6 +2510,8 @@ static void secondary_modular_steps(sp_matfglm_t **bmatrix,
     private(i) schedule(static)
     for (i = 0; i < st->nprimes; ++i){
       if (trace_det->mat_lifted < 2 || trace_det->lin_lifted < 2) {
+        /* each thread has its own error flag, core_gba sets it */
+        int32_t error = 0;
         bs[i] = core_gba(bs_qq, st, &error, lp->p[i]);
         *stf4 = realtime()-rt;
         /* printf("F4 trace timing %13.2f\n", *stf4); */
@@ -2345,7 +2521,8 @@ static void secondary_modular_steps(sp_matfglm_t **bmatrix,
                 free(bs[i]);
                 bs[i] = NULL;
             }
-            nmod_params[i] = NULL;
+            /* nmod_params[i] is kept for the next primes of this thread:
+             * the parametrization of a bad prime is not used */
             bad_primes[i] = 1;
             continue;
         }
@@ -2405,7 +2582,9 @@ static void secondary_modular_steps(sp_matfglm_t **bmatrix,
             bad_primes[i] = 1;
             }
      }
-        if(nmod_fglm_compute_apply_trace_data(bmatrix[i], lp->p[i],
+        /* bmatrix[i] is the one of a previous prime */
+        if(bad_primes[i] == 0
+           && nmod_fglm_compute_apply_trace_data(bmatrix[i], lp->p[i],
                                               nmod_params[i],
                                               bs_qq->ht->nv,
                                               bsz,
@@ -2414,6 +2593,7 @@ static void secondary_modular_steps(sp_matfglm_t **bmatrix,
                                               bdata_fglm[i],
                                               bdata_bms[i],
                                               nbsols,
+                                              degelim,
                                               info_level,
                                               st)){
                 bad_primes[i] = 1;
@@ -3258,6 +3438,9 @@ int msolve_trace_qq(mpz_param_t *mpz_paramp,
   vec_wit_init(vec_wit, nmod_params[0]->elim, tridx, detidx);
 
   deg_t nsols = (*mpz_paramp)->nsols;
+  /* degree of the minimal polynomial on the first prime: length of the
+   * sequences on the other ones (early termination of sparse-FGLM) */
+  const long degelim0 = nmod_params[0]->degelimpol;
 
   mpz_upoly_t numer;
   mpz_upoly_init2(numer, (nsols + 1), prealloc ? 32 * (nsols + 1) : 0);
@@ -3449,7 +3632,7 @@ int msolve_trace_qq(mpz_param_t *mpz_paramp,
 			    bs_qq, st,
 			    field_char, unstable_staircase, 0, /* info_level, */
 			    bs, lmb_ori, *dquot_ptr, lp,
-			    gens, &stf4, nsols, bad_primes,
+			    gens, &stf4, nsols, degelim0, bad_primes,
                 trace_det);
     double ca1 = realtime() - ca0;
     tmm += ca1;
@@ -3733,7 +3916,7 @@ int msolve_trace_qq(mpz_param_t *mpz_paramp,
         (nbdoit != 1 && (nprimes % (lpow2 + 1) == 0))) {
       if (info_level) {
         fprintf(VERBSTREAM, "{%d}", nprimes);
-	fflush(VERBSTREAM);
+        fflush(VERBSTREAM);
       }
       clog++;
       lpow2 = 2 * lpow2;
@@ -5085,6 +5268,469 @@ void manage_output(int b, int dim, int dquot, files_gb *files,
   }
 }
 
+/* prints the reduced strong Groebner basis over the integers computed by
+ * zz_modular_groebner_basis in the format of print_msolve_polynomials_ff */
+static void print_zz_modular_basis(
+        FILE *file,
+        gb_modpoly_t modgbs,
+        const data_gens_ff_t *gens
+        )
+{
+    len_t i, j, k;
+
+    const ht_t * const ht = modgbs->bht;
+    const len_t nv  = ht->nv;
+    const len_t ebl = ht->ebl;
+    const len_t evl = ht->evl;
+
+    fprintf(file, "#Reduced strong Groebner basis data\n");
+    fprintf(file, "#---\n");
+    fprintf(file, "#coefficient ring:     integers\n");
+    fprintf(file, "#variable order:       ");
+    for (i = 0; i < nv-1; ++i) {
+        fprintf(file, "%s, ", gens->vnames[i]);
+    }
+    fprintf(file, "%s\n", gens->vnames[nv-1]);
+    fprintf(file, "#monomial order:       graded reverse lexicographical\n");
+    if (modgbs->ld == 1) {
+        fprintf(file, "#length of basis:      1 element\n");
+    } else {
+        fprintf(file, "#length of basis:      %u elements sorted by increasing leading monomials\n", modgbs->ld);
+    }
+    fprintf(file, "#---\n");
+
+    int *evi    =   (int *)malloc((unsigned long)nv * sizeof(int));
+    if (ebl == 0) {
+        for (i = 1; i < evl; ++i) {
+            evi[i-1]    =   i;
+        }
+    } else {
+        for (i = 1; i < ebl; ++i) {
+            evi[i-1]    =   i;
+        }
+        for (i = ebl+1; i < evl; ++i) {
+            evi[i-2]    =   i;
+        }
+    }
+    fprintf(file, "[");
+    for (i = 0; i < modgbs->ld; ++i) {
+        /* the lead coefficient is 1, the coefficient of the j-th term
+         * after the lead term is cf_qq[len-j] */
+        const len_t len         = modgbs->modpolys[i]->len;
+        const hm_t * const hm   = modgbs->hm[i] + OFFSET;
+        const mpz_t * const cf  = modgbs->modpolys[i]->cf_qq;
+        fprintf(file, "1");
+        for (k = 0; k < nv; ++k) {
+            if (modgbs->ldm[i*nv+k] > 0) {
+                fprintf(file, "*%s^%u", gens->vnames[k], modgbs->ldm[i*nv+k]);
+            }
+        }
+        for (j = 1; j <= len; ++j) {
+            const mpz_t *c = &(cf[len-j]);
+            if (mpz_sgn(*c) == 0) {
+                continue;
+            }
+            gmp_fprintf(file, mpz_sgn(*c) < 0 ? "%Zd" : "+%Zd", *c);
+            for (k = 0; k < nv; ++k) {
+                if (ht->ev[hm[j]][evi[k]] > 0) {
+                    fprintf(file, "*%s^%u", gens->vnames[k], ht->ev[hm[j]][evi[k]]);
+                }
+            }
+        }
+        if (i < modgbs->ld-1) {
+            fprintf(file, ",\n");
+        } else {
+            fprintf(file, "]:\n");
+        }
+    }
+    free(evi);
+}
+
+/* intermediate basis over the integers, lifted by zz_lift_intermediate_basis,
+ * in the input format of initialize_gba_input_data_zz */
+typedef struct {
+    int32_t ngens;
+    int32_t *lens;
+    int32_t *exps;
+    mpz_t **cfs;  /* numerator and denominator of each term */
+    mpz_t *num;   /* the numerators */
+    mpz_t one;    /* the common denominator */
+    int64_t nterms;
+} zz_lifted_t;
+
+static void free_zz_lifted(
+        zz_lifted_t *lb
+        )
+{
+    for (int64_t i = 0; i < lb->nterms; ++i) {
+        mpz_clear(lb->num[i]);
+    }
+    mpz_clear(lb->one);
+    free(lb->num);
+    free(lb->cfs);
+    free(lb->exps);
+    free(lb->lens);
+}
+
+/* frees the coefficients and monomials of the nel elements lifted by
+ * zz_lift_intermediate_basis, but not the arrays cf, mon and len */
+static void zz_clear_lifted_elements(
+        mpz_t **cf,
+        hm_t **mon,
+        const len_t *len,
+        const len_t nel
+        )
+{
+    for (len_t i = 0; i < nel; ++i) {
+        for (len_t j = 0; j < len[i]; ++j) {
+            mpz_clear(cf[i][j]);
+        }
+        free(cf[i]);
+        free(mon[i]);
+    }
+}
+
+/* After rounds rounds of F4 over the integers all pivots have had lead
+ * coefficients +-1, so the basis at this point is the integer lift of the
+ * one computed modulo a prime. We compute it modulo primes, stopping F4
+ * after rounds rounds and keeping all elements, also the redundant ones,
+ * and lift its coefficients via the Chinese remainder theorem until the
+ * lift does not change for two more primes. If some lead coefficient
+ * other than +-1 occurs modulo a prime before, rounds is decreased.
+ * Returns the number of rounds of the lifted basis, 0 if nothing has been
+ * lifted. */
+static int32_t zz_lift_intermediate_basis(
+        zz_lifted_t *lb,
+        bs_t *bs,
+        md_t *st,
+        int32_t rounds,
+        const int32_t info_level
+        )
+{
+    len_t i, j;
+
+    const ht_t * const ht = bs->ht;
+    const len_t nv  = ht->nv;
+    const len_t ebl = ht->ebl;
+    const len_t evl = ht->evl;
+
+    /* lifted elements: lengths, monomials and coefficients */
+    len_t nel   = 0;
+    len_t *len  = NULL;
+    hm_t **mon  = NULL;
+    mpz_t **cf  = NULL;
+    mpz_t m, t;
+    mpz_inits(m, t, NULL);
+
+    const int32_t info = st->info_level;
+    st->info_level = 0;
+    st->reduce_gb  = 0;
+
+    uint32_t prime = next_prime(rand() % (1303905301 - (1<<30) + 1) + (1<<30));
+    int32_t nprimes = 0, stable = 0, nbad = 0;
+    while (rounds > 0 && stable < 2) {
+        prime = next_prime(prime);
+        if (prime >= 1303905299) {
+            prime = next_prime(1<<30);
+        }
+        if (is_lucky_prime_ui(prime, bs)) {
+            continue;
+        }
+        st->zz_max_rd   = rounds;
+        st->zz_nonunit  = 0;
+        st->f4_qq_round = 1;
+        st->trace_level = NO_TRACER;
+        int32_t err = 0;
+        bs_t *lbs   = core_gba(bs, st, &err, prime);
+        if (st->tr != NULL) {
+            free_trace(&st->tr);
+        }
+        st->trace_level = NO_TRACER;
+        int bad = err != 0 || lbs == NULL;
+        if (st->zz_nonunit != 0) {
+            /* the lift so far is not valid anymore */
+            rounds = st->zz_rd;
+            bad    = 1;
+            zz_clear_lifted_elements(cf, mon, len, nel);
+            nel = nprimes = stable = 0;
+        }
+        if (bad == 0 && nprimes > 0) {
+            /* the elements must be the same modulo all primes */
+            int differ = 0;
+            len_t k = 0;
+            for (i = 0; differ == 0 && i < lbs->ld; ++i) {
+                const hm_t * const row = lbs->hm[i];
+                if (row == NULL) {
+                    continue;
+                }
+                if (k >= nel || row[LENGTH] != len[k]
+                        || memcmp(row + OFFSET, mon[k],
+                            (uint64_t)len[k] * sizeof(hm_t)) != 0) {
+                    differ = 1;
+                }
+                k++;
+            }
+            if (k != nel) {
+                differ = 1;
+            }
+            /* either the primes lifted so far or this one are unlucky:
+             * the lift starts again with this prime, so that an unlucky
+             * first prime does not make all the next ones bad */
+            if (differ != 0) {
+                zz_clear_lifted_elements(cf, mon, len, nel);
+                nel = nprimes = stable = 0;
+                if (++nbad > 10) {
+                    rounds = 0;
+                }
+            }
+        }
+        if (bad == 0 && nprimes == 0) {
+            nel = 0;
+            for (i = 0; i < lbs->ld; ++i) {
+                nel += lbs->hm[i] != NULL;
+            }
+            len = realloc(len, (uint64_t)nel * sizeof(len_t));
+            mon = realloc(mon, (uint64_t)nel * sizeof(hm_t *));
+            cf  = realloc(cf, (uint64_t)nel * sizeof(mpz_t *));
+            len_t k = 0;
+            for (i = 0; i < lbs->ld; ++i) {
+                const hm_t * const row = lbs->hm[i];
+                if (row == NULL) {
+                    continue;
+                }
+                len[k] = row[LENGTH];
+                mon[k] = malloc((uint64_t)len[k] * sizeof(hm_t));
+                memcpy(mon[k], row + OFFSET, (uint64_t)len[k] * sizeof(hm_t));
+                cf[k]  = malloc((uint64_t)len[k] * sizeof(mpz_t));
+                const cf32_t * const c = lbs->cf_32[row[COEFFS]];
+                for (j = 0; j < len[k]; ++j) {
+                    mpz_init_set_ui(cf[k][j], c[j]);
+                    if (c[j] > prime / 2) {
+                        mpz_sub_ui(cf[k][j], cf[k][j], prime);
+                    }
+                }
+                k++;
+            }
+            mpz_set_ui(m, prime);
+            nprimes = 1;
+        } else if (bad == 0) {
+            /* x + m * ((c - x) / m mod p), in the symmetric range */
+            int changed = 0;
+            const uint64_t mi = mpz_fdiv_ui(m, prime);
+            const uint64_t inv = mod_p_inverse_32((uint32_t)mi, prime);
+            len_t k = 0;
+            for (i = 0; i < lbs->ld; ++i) {
+                const hm_t * const row = lbs->hm[i];
+                if (row == NULL) {
+                    continue;
+                }
+                const cf32_t * const c = lbs->cf_32[row[COEFFS]];
+                for (j = 0; j < len[k]; ++j) {
+                    const uint64_t x = mpz_fdiv_ui(cf[k][j], prime);
+                    if (x == c[j]) {
+                        continue;
+                    }
+                    changed = 1;
+                    const uint64_t d = ((uint64_t)c[j] + prime - x) % prime;
+                    mpz_addmul_ui(cf[k][j], m, (d * inv) % prime);
+                }
+                k++;
+            }
+            mpz_mul_ui(m, m, prime);
+            if (changed != 0) {
+                mpz_fdiv_q_2exp(t, m, 1);
+                for (k = 0; k < nel; ++k) {
+                    for (j = 0; j < len[k]; ++j) {
+                        if (mpz_cmp(cf[k][j], t) > 0) {
+                            mpz_sub(cf[k][j], cf[k][j], m);
+                        }
+                    }
+                }
+            }
+            nprimes++;
+            stable = changed ? 0 : stable + 1;
+        }
+        if (lbs != NULL) {
+            free_basis_without_hash_table(&lbs);
+        }
+        if (bad != 0 && ++nbad > 10) {
+            rounds = 0;
+        }
+    }
+    st->info_level = info;
+    if (rounds > 0) {
+        int *evi = (int *)malloc((unsigned long)nv * sizeof(int));
+        if (ebl == 0) {
+            for (i = 1; i < evl; ++i) {
+                evi[i-1] = i;
+            }
+        } else {
+            for (i = 1; i < ebl; ++i) {
+                evi[i-1] = i;
+            }
+            for (i = ebl+1; i < evl; ++i) {
+                evi[i-2] = i;
+            }
+        }
+        lb->ngens  = nel;
+        lb->nterms = 0;
+        for (i = 0; i < nel; ++i) {
+            lb->nterms += len[i];
+        }
+        lb->lens = malloc((uint64_t)nel * sizeof(int32_t));
+        lb->exps = malloc((uint64_t)lb->nterms * nv * sizeof(int32_t));
+        lb->cfs  = malloc((uint64_t)lb->nterms * 2 * sizeof(mpz_t *));
+        lb->num  = malloc((uint64_t)lb->nterms * sizeof(mpz_t));
+        mpz_init_set_ui(lb->one, 1);
+        int64_t l = 0;
+        for (i = 0; i < nel; ++i) {
+            lb->lens[i] = len[i];
+            for (j = 0; j < len[i]; ++j) {
+                for (len_t k = 0; k < nv; ++k) {
+                    lb->exps[l*nv+k] = ht->ev[mon[i][j]][evi[k]];
+                }
+                mpz_init_set(lb->num[l], cf[i][j]);
+                lb->cfs[2*l]   = &(lb->num[l]);
+                lb->cfs[2*l+1] = &(lb->one);
+                l++;
+            }
+        }
+        free(evi);
+        if (info_level > 0) {
+            fprintf(VERBSTREAM, "Lifted the basis after %d rounds, ", rounds);
+            fprintf(VERBSTREAM, "%u elements, %d primes.\n", nel, nprimes);
+        }
+    }
+    zz_clear_lifted_elements(cf, mon, len, nel);
+    free(cf);
+    free(mon);
+    free(len);
+    mpz_clears(m, t, NULL);
+
+    return rounds;
+}
+
+/* As long as all pivots have lead coefficients +-1, F4 over the integers
+ * does no gcd steps, and its computation modulo a prime is the image of the
+ * integer computation. Its reduced basis is then monic and integral, and it
+ * is the reduced strong Groebner basis. So we first try the multi-modular
+ * computation over the rationals, checking modulo every prime used that all
+ * new pivots have lead coefficients +-1, see st->zz_unit.
+ * bs, bht and st are the input data initialized for the integers, they are
+ * freed. Returns 1 if the basis has been computed and printed, 0 if some
+ * lead coefficient is not +-1 and F4 over the integers has to be used.
+ * If this happens only after some rounds, the basis after these rounds is
+ * lifted to lb, then 2 is returned and F4 over the integers starts with
+ * the elements of lb. */
+static int zz_modular_groebner_basis(
+        zz_lifted_t *lb,
+        bs_t *bs,
+        ht_t *bht,
+        md_t *st,
+        const files_gb * const files,
+        data_gens_ff_t *gens,
+        const int32_t info_level
+        )
+{
+    len_t i, j;
+    int ok = 1;
+
+    /* the input elements need lead coefficients +-1, they are made
+     * positive during the initialization */
+    for (i = 0; i < bs->ld; ++i) {
+        if (mpz_cmp_ui(bs->cf_qq[bs->hm[i][COEFFS]][0], 1) != 0) {
+            ok = 0;
+            break;
+        }
+    }
+    gb_modpoly_t *modgbsp = NULL;
+    mstrace_t msd;
+    if (ok == 1) {
+        if (info_level > 0) {
+            fprintf(VERBSTREAM, "\nAll input lead coefficients are +-1, ");
+            fprintf(VERBSTREAM, "trying a multi-modular computation.\n");
+        }
+        st->zz         = 0;
+        st->zz_unit    = 1;
+        st->zz_nonunit = 0;
+        st->zz_rd      = 0;
+        st->zz_max_rd  = 0;
+        /* the check needs the exact sparse linear algebra */
+        st->laopt      = 2;
+        initialize_mstrace(msd, st, bs);
+        int32_t err = 0;
+        modgbsp = calloc(1, sizeof(gb_modpoly_t));
+        modgbsp = core_groebner_qq(modgbsp, bs, msd, st, &err, 0, 2);
+        if (err == 3 || st->zz_nonunit != 0) {
+            ok = 0;
+            if (st->zz_rd > 0) {
+                if (info_level > 0) {
+                    fprintf(VERBSTREAM, "\nSome lead coefficient is not +-1 ");
+                    fprintf(VERBSTREAM, "after %d rounds.\n", st->zz_rd);
+                }
+                free_mstrace(msd, st);
+                free_trace(&st->tr);
+                if ((*modgbsp)->modpolys != NULL) {
+                    gb_modpoly_without_hash_table_clear((*modgbsp));
+                }
+                free(modgbsp);
+                modgbsp = NULL;
+                st->trace_level = NO_TRACER;
+                if (zz_lift_intermediate_basis(lb, bs, st, st->zz_rd,
+                            info_level) > 0) {
+                    ok = 2;
+                }
+            }
+        } else {
+            if (err) {
+                fprintf(ERRSTREAM,"Problem with groebner_qq, stopped computation (%d).\n", err);
+                exit(1);
+            }
+            /* the basis is monic and integral, the common denominator is
+             * stored in lm */
+            gb_modpoly_array_struct *gb = (*modgbsp);
+            for (i = 0; ok == 1 && i < gb->ld; ++i) {
+                for (j = 0; j < gb->modpolys[i]->len; ++j) {
+                    if (!mpz_divisible_p(gb->modpolys[i]->cf_qq[j],
+                                gb->modpolys[i]->lm)) {
+                        ok = 0;
+                        break;
+                    }
+                    mpz_divexact(gb->modpolys[i]->cf_qq[j],
+                            gb->modpolys[i]->cf_qq[j], gb->modpolys[i]->lm);
+                }
+                mpz_set_ui(gb->modpolys[i]->lm, 1);
+            }
+        }
+        if (ok != 1 && info_level > 0) {
+            fprintf(VERBSTREAM, "\nSome lead coefficient is not +-1, ");
+            fprintf(VERBSTREAM, "switching to F4 over the integers.\n");
+        }
+        if (ok == 1) {
+            if (files->out_file != NULL) {
+                FILE *ofile = fopen(files->out_file, "ab");
+                print_zz_modular_basis(ofile, (*modgbsp), gens);
+                fclose(ofile);
+            } else {
+                print_zz_modular_basis(OUTSTREAM, (*modgbsp), gens);
+            }
+        }
+        if (modgbsp != NULL) {
+            free_mstrace(msd, st);
+            free_trace(&st->tr);
+            if ((*modgbsp)->modpolys != NULL) {
+                gb_modpoly_without_hash_table_clear((*modgbsp));
+            }
+            free(modgbsp);
+        }
+    }
+    free_shared_hash_data(bht);
+    free_basis(&bs);
+    free(st);
+
+    return ok;
+}
+
 int core_msolve(
   int32_t la_option,
   int32_t use_signatures,
@@ -5142,14 +5788,105 @@ restart:
     bcf   = malloc(sizeof(void *));
     b     = 0;
 
+    if (gens->zz != 0) {
+        /* strong Groebner bases over the integers are computed directly by
+         * F4 with integer coefficients */
+        int ok = 1;
+        if (print_gb == 0 || use_signatures > 0 || saturate > 0
+                || colon > 0 || normal_form > 0) {
+            fprintf(ERRSTREAM, "Over the integers msolve only computes ");
+            fprintf(ERRSTREAM, "strong Groebner bases (option -g).\n");
+            ok = 0;
+        }
+        for (int64_t i = 0; ok && i < gens->nterms; ++i) {
+            if (mpz_cmp_ui(*(gens->mpz_cfs[2*i+1]), 1) != 0) {
+                fprintf(ERRSTREAM, "Over the integers all coefficients ");
+                fprintf(ERRSTREAM, "must be integers.\n");
+                ok = 0;
+            }
+        }
+        if (ok == 0) {
+            free(bld);
+            free(blen);
+            free(bexp);
+            free(bcf);
+            return -1;
+        }
+        bs_t *bs    = NULL;
+        ht_t *bht   = NULL;
+        md_t *st    = NULL;
+        int32_t err = 0;
+
+        int success = initialize_gba_input_data_zz(&bs, &bht, &st,
+                gens->lens, gens->exps, (void *)gens->mpz_cfs,
+                0, 0 /* DRL order */, elim_block_len,
+                gens->nvars, gens->ngens, 0 /* # normal forms */,
+                initial_hts, nr_threads, max_pairs, update_ht, la_option,
+                0 /* use_signatures */, 1 /* reduce_gb */, 0,
+                0 /* truncate_lifting */, info_level);
+        if (success != 1) {
+            fprintf(ERRSTREAM,"Bad input data, stopped computation.\n");
+            exit(1);
+        }
+        if (print_gb == 2 && elim_block_len == 0) {
+            zz_lifted_t lb;
+            const int mod = zz_modular_groebner_basis(&lb, bs, bht, st,
+                    files, gens, info_level);
+            if (mod == 1) {
+                free(bld);
+                free(blen);
+                free(bexp);
+                free(bcf);
+                return 0;
+            }
+            /* F4 over the integers starts with the lifted basis or with
+             * the input generators */
+            success = initialize_gba_input_data_zz(&bs, &bht, &st,
+                    mod == 2 ? lb.lens : gens->lens,
+                    mod == 2 ? lb.exps : gens->exps,
+                    mod == 2 ? (void *)lb.cfs : (void *)gens->mpz_cfs,
+                    0, 0 /* DRL order */, elim_block_len,
+                    gens->nvars, mod == 2 ? lb.ngens : gens->ngens,
+                    0 /* # normal forms */,
+                    initial_hts, nr_threads, max_pairs, update_ht, la_option,
+                    0 /* use_signatures */, 1 /* reduce_gb */, 0,
+                    0 /* truncate_lifting */, info_level);
+            if (mod == 2) {
+                free_zz_lifted(&lb);
+            }
+            if (success != 1) {
+                fprintf(ERRSTREAM,"Bad input data, stopped computation.\n");
+                exit(1);
+            }
+        }
+        bs = core_gba(bs, st, &err, 0);
+        if (err) {
+            fprintf(ERRSTREAM,"Problem with F4, stopped computation.\n");
+            exit(1);
+        }
+        print_ff_basis_data(files->out_file, "ab", bs, bs->ht, st, gens,
+                print_gb);
+
+        free_shared_hash_data(bht);
+        free_basis(&bs);
+        free(st);
+        free(bld);
+        free(blen);
+        free(bexp);
+        free(bcf);
+        return 0;
+    }
+
     if(gens->field_char > INT32_MAX || is_gf2_ext(gens->field_char)
             || gens->boolean){
         /* for field characteristics >= 2^31 only Groebner bases can be
          * computed, F4 works with 64 bit coefficients then. The same
          * holds for GF(16) and GF(256) given by the field characteristics
          * 16 and 256, and for the Boolean ring over GF(2). */
-        if (print_gb == 0 || use_signatures > 0 || saturate > 0
-                || colon > 0 || normal_form > 0) {
+        /* no change of order (-g 3) either: FGLM needs a prime field of
+         * characteristic < 2^31 */
+        if (print_gb == 0 || PRINT_LEX_GB(print_gb) || use_signatures > 0
+                || saturate > 0 || colon > 0 || normal_form > 0) {
             if (gens->boolean) {
                 fprintf(ERRSTREAM, "In the boolean ring msolve ");
             } else if (is_gf2_ext(gens->field_char)) {
@@ -5157,7 +5894,7 @@ restart:
             } else {
                 fprintf(ERRSTREAM, "For field characteristics >= 2^31 msolve ");
             }
-            fprintf(ERRSTREAM, "only computes Groebner bases (option -g).\n");
+            fprintf(ERRSTREAM, "only computes Groebner bases (option -g 1 or -g 2).\n");
             free(bld);
             free(blen);
             free(bexp);
@@ -5540,7 +6277,7 @@ restart:
 
             /* compute normal form of last element in tbr */
 
-            tbr = core_nf(tbr, st, mul, bs, &err);
+            tbr = core_nf(tbr, st, mul, bs, &err, 0);
 
             if (err) {
                 fprintf(ERRSTREAM,"Problem with normalform, stopped computation.\n");
@@ -5740,10 +6477,15 @@ restart:
 	  int dim = - 2;
 	  long dquot = -1;
 
-      if(elim_block_len > 0 && print_gb == 0){
-          fprintf(ERRSTREAM, "Warning: elim order not available for rational parametrizations\n");
+      if(elim_block_len && (print_gb == 0 || PRINT_LEX_GB(print_gb))){
+          fprintf(ERRSTREAM, "Warning: elim order not available for ");
+          if(print_gb == 0){
+              fprintf(ERRSTREAM, "rational parametrizations\n");
+          } else {
+              fprintf(ERRSTREAM, "lexicographic Groebner basis\n");
+          }
           fprintf(ERRSTREAM, "Computing Groebner basis\n");
-          print_gb=2;
+          print_gb = (print_gb == 3) ? 1 : 2;
       }
 	  b = real_msolve_qq(mpz_paramp,
                        paramp,
@@ -5933,7 +6675,7 @@ restart:
              * to be reduced by basis */
             exp_t *mul  = (exp_t *)calloc(bht->evl, sizeof(exp_t));
             /* compute normal form of last element in tbr */
-            tbr = core_nf(tbr, st, mul, bs, &err);
+            tbr = core_nf(tbr, st, mul, bs, &err, 1);
 
             if (err) {
                 fprintf(ERRSTREAM,"Problem with normalform, stopped computation.\n");
@@ -6425,10 +7167,15 @@ restart:
             int dim = - 2;
             long dquot = -1;
 
-            if(elim_block_len && print_gb == 0){
-                fprintf(ERRSTREAM, "Warning: elim order not available for rational parametrizations\n");
+            if(elim_block_len && (print_gb == 0 || PRINT_LEX_GB(print_gb))){
+                fprintf(ERRSTREAM, "Warning: elim order not available for ");
+                if(print_gb == 0){
+                    fprintf(ERRSTREAM, "rational parametrizations\n");
+                } else {
+                    fprintf(ERRSTREAM, "lexicographic Groebner basis\n");
+                }
                 fprintf(ERRSTREAM, "Computing Groebner basis\n");
-                print_gb=2;
+                print_gb = (print_gb == 3) ? 1 : 2;
             }
 
             if(print_gb){
@@ -6446,16 +7193,24 @@ restart:
               flags->info_level = info_level;
               flags->pbm_file = generate_pbm;
               flags->print_gb = print_gb;
+              flags->lift_matrix = lift_matrix;
               flags->files = files;
 
-              print_msolve_gbtrace_qq(gens, flags);
+              int ret_gb = 0;
+              if(PRINT_LEX_GB(print_gb)){
+                  /* lex Gb by multi-modular FGLM (-x 1: leading ideal
+                   * computed on one prime, as -g 1) */
+                  ret_gb = print_msolve_lexgb_qq(gens, flags);
+              } else {
+                  print_msolve_gbtrace_qq(gens, flags);
+              }
 
               free(bld);
               free(blen);
               free(bexp);
               free(bcf);
 
-              return 0;
+              return ret_gb;
             }
 
             b = real_msolve_qq(mpz_paramp,
@@ -6582,7 +7337,7 @@ restart:
 		  } else if (oldminpolydeg == minpolydeg) {
 		    /* same degree for both random linear forms */
 		    if (info_level > 0) {
-		      printf ("\nRestarting with a non-random linear form");
+		        fprintf (VERBSTREAM,"\nRestarting with a non-random linear form");
 		    }
 		    /* set back the base coefficient to its previous form
 		       before introducing the random linear form.
@@ -6608,7 +7363,7 @@ restart:
 		       another 2nd time */
 		  minpolydeg = -1;
 		  if (info_level > 0) {
-		    printf ("\nRestarting with another random linear form");
+		      fprintf (VERBSTREAM,"\nRestarting with another random linear form");
 		  }
 		  /* set back the base coefficient to its previous form
 		     before introducing the random linear form.

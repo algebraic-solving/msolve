@@ -599,8 +599,10 @@ static inline int check_trace_det_data(trace_det_fglm_mat_t trace_det,
 }
 
 /* 1 if the lifted linear forms and matrix (those with state 2) agree with
- * the ones given by F4 modulo prime; coefficients whose denominator
- * vanishes modulo prime are not checked */
+ * the ones given by F4 modulo prime; 0 also when the denominator of a
+ * lifted row or linear form vanishes modulo prime, since its coefficients
+ * cannot be checked: a wrong lifted matrix would otherwise pass the check
+ * when it is only wrong in such rows */
 static inline int check_lifted_data(trace_det_fglm_mat_t trace_det,
         sp_matfglm_t *mod_mat, uint32_t *modular_linear_forms,
         uint32_t prime){
@@ -608,7 +610,7 @@ static inline int check_lifted_data(trace_det_fglm_mat_t trace_det,
     nvars_t sz = trace_det->nv + 1;
     for(int i = 0; i < trace_det->nlins; i++){
       mpz_t *lf = trace_det->mpz_linear_forms + i * (sz + 1);
-      if(mpz_fdiv_ui(lf[sz], prime) == 0) continue;
+      if(mpz_fdiv_ui(lf[sz], prime) == 0) return 0;
       for(nvars_t j = 0; j < sz; j++){
         if(!check_lifted_coeff(lf[j], lf[sz],
                                modular_linear_forms[i * sz + j], prime)){
@@ -621,7 +623,7 @@ static inline int check_lifted_data(trace_det_fglm_mat_t trace_det,
     int32_t nrows = trace_det->nrows;
     int32_t ncols = trace_det->ncols;
     for(int32_t row = 0; row < nrows; row++){
-      if(mpz_fdiv_ui(trace_det->mat_denoms[row], prime) == 0) continue;
+      if(mpz_fdiv_ui(trace_det->mat_denoms[row], prime) == 0) return 0;
       int64_t sz = (int64_t)row * ncols;
       for(int32_t col = 0; col < ncols; col++){
         if(!check_lifted_coeff(trace_det->dense_mat[sz + col],

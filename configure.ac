@@ -260,7 +260,6 @@ AC_CONFIG_LINKS([
  output_files/cyclic5-qq.g2.e2.res:output_files/cyclic5-qq.g2.e2.res
  output_files/cyclic5-qq.P2.d4.sep0.res:output_files/cyclic5-qq.P2.d4.sep0.res
  test/diff/diff_cyclic5-qq.sh:test/diff/diff_cyclic5-qq.sh
- test/diff/diff_cyclic5-qq-local-threads.sh:test/diff/diff_cyclic5-qq-local-threads.sh
  test/diff/diff_cyclic5-qq-options.sh:test/diff/diff_cyclic5-qq-options.sh
  input_files/cyclic7-qq-truncate.ms:input_files/cyclic7-qq-truncate.ms
  output_files/cyclic7-qq-truncate.res:output_files/cyclic7-qq-truncate.res

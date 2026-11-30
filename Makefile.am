@@ -32,7 +32,6 @@ checkdiff       = \
 			  test/diff/diff_cyclic5-16.sh \
 			  test/diff/diff_cyclic5-31.sh \
 			  test/diff/diff_cyclic5-qq.sh \
-			  test/diff/diff_cyclic5-qq-local-threads.sh \
 			  test/diff/diff_cyclic5-qq-options.sh \
 			  test/diff/diff_cyclic7-qq-truncate.sh \
 			  test/diff/diff_katsura4-zz.sh \

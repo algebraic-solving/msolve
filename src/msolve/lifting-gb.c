@@ -2173,6 +2173,11 @@ gb_modpoly_t *core_groebner_qq(
         const int prime_bits
         )
 {
+  /* number of restarts after too many bad primes of 52 bits: the trace
+     is learned modulo a prime of 31 bits, and if the F4 of 64 bits
+     disagrees with it on every prime, the computation would restart
+     forever, so that the next attempts use primes of 31 bits */
+  int wide_restarts = 0;
 
 restart:
 
@@ -2329,6 +2334,13 @@ restart:
     if(fc == 0){
       pbits = (prime_bits == 31 || prime_bits == 52) ? prime_bits
         : GB_PRIME_BITS_DEFAULT;
+      if(pbits == 52 && wide_restarts > 0){
+        pbits = 31;
+        if(info_level){
+          fprintf(VERBSTREAM, "Too many bad primes of 52 bits, ");
+          fprintf(VERBSTREAM, "falling back to primes of 31 bits\n");
+        }
+      }
     }
     if(pbits == 52){
       gb_modpoly_widen((*modgbsp));
@@ -2449,6 +2461,9 @@ restart:
         free_rrec_data(recdata2);
         /* reset info_level to previous setting */
         st->info_level = info_level;
+        if(pbits == 52){
+          wide_restarts++;
+        }
         /* return core_groebner_qq(modgbsp, bs, msd, st, errp, fc, print_gb); */
         goto restart;
 

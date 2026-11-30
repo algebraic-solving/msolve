@@ -222,6 +222,7 @@ static inline void trace_det_initset(trace_det_fglm_mat_t trace_det,
       copy_modular_matrix(trace_det, mod_mat, newalloc, prime);
   }
   trace_det->mat_lifted = 0;
+  trace_det->f4_batch = 1;
   if(lift_matrix){
       trace_det->mat_denoms = (mpz_t *)malloc(nrows * sizeof(mpz_t));
       for(int32_t i = 0; i < nrows; i++){
@@ -239,6 +240,40 @@ static inline void trace_det_initset(trace_det_fglm_mat_t trace_det,
       trace_det->mat_denoms = NULL;
       trace_det->dense_mat = NULL;
   }
+}
+
+/* gives up -L (see check_lifted_data): the lifted matrix, the modular
+ * matrices kept to lift it and the data of its sparse structure are
+ * freed, and the rest of the computation goes on as without -L
+ * (lift_matrix = 0); mat_lifted = -1 keeps every prime running F4 */
+static inline void trace_det_give_up_lifting(trace_det_fglm_mat_t trace_det) {
+  if(!trace_det->lift_matrix){
+    return;
+  }
+  free(trace_det->triv_idx);
+  free(trace_det->dense_idx);
+  free(trace_det->triv_pos);
+  free(trace_det->dst);
+  trace_det->triv_idx = NULL;
+  trace_det->dense_idx = NULL;
+  trace_det->triv_pos = NULL;
+  trace_det->dst = NULL;
+  free(trace_det->modular_matrices);
+  trace_det->modular_matrices = NULL;
+  const int32_t nrows = trace_det->nrows;
+  const int64_t ncols = trace_det->ncols;
+  for(int32_t i = 0; i < nrows; i++){
+    mpz_clear(trace_det->mat_denoms[i]);
+  }
+  free(trace_det->mat_denoms);
+  trace_det->mat_denoms = NULL;
+  for(int64_t i = 0; i < (int64_t)nrows * ncols; i++){
+    mpz_clear(trace_det->dense_mat[i]);
+  }
+  free(trace_det->dense_mat);
+  trace_det->dense_mat = NULL;
+  trace_det->mat_lifted = -1;
+  trace_det->lift_matrix = 0;
 }
 
 static inline void trace_det_clear(trace_det_fglm_mat_t trace_det) {
@@ -528,6 +563,26 @@ static inline int check_lifted_coeff(mpz_t num, mpz_t den,
   return (c == mod);
 }
 
+/* 1 if the n lifted coefficients num[0], ..., num[n-1] with denominator
+ * den agree with mod[0], ..., mod[n-1] modulo prime, 0 if not, -1 if den
+ * vanishes modulo prime (they cannot be checked); the inverse of den is
+ * computed once */
+static inline int check_lifted_row(mpz_t *num, mpz_t den, const uint32_t *mod,
+        const int64_t n, const uint32_t prime){
+  const uint32_t d = mpz_fdiv_ui(den, prime);
+  if(d == 0){
+    return -1;
+  }
+  const uint64_t inv = mod_p_inverse_32(d, prime);
+  for(int64_t j = 0; j < n; j++){
+    const uint64_t c = mpz_fdiv_ui(num[j], prime);
+    if((c * inv) % prime != mod[j]){
+      return 0;
+    }
+  }
+  return 1;
+}
+
 static inline int check_trace_det_data(trace_det_fglm_mat_t trace_det,
         deg_t *maxrec,
         uint32_t trace_mod,
@@ -560,16 +615,12 @@ static inline int check_trace_det_data(trace_det_fglm_mat_t trace_det,
       if(trace_det->lin_lifted < 2){
           nvars_t sz = trace_det->nv + 1;
           for(int i = 0; i < trace_det->nlins; i++){
-              nvars_t n = i * sz;
-              nvars_t n2 = i * (sz + 1);
-              for(nvars_t j = 0; j < sz; j++){
-                  if(!check_lifted_coeff(trace_det->mpz_linear_forms[n2+j],
-                             trace_det->mpz_linear_forms[n2+sz],
-                             modular_linear_forms[n+j],
-                             prime)){
-                      trace_det->lin_lifted = 0;
-                      return 0;
-                  }
+              mpz_t *lf = trace_det->mpz_linear_forms + (int64_t)i * (sz + 1);
+              if(check_lifted_row(lf, lf[sz],
+                                  modular_linear_forms + (int64_t)i * sz,
+                                  sz, prime) != 1){
+                  trace_det->lin_lifted = 0;
+                  return 0;
               }
           }
           trace_det->lin_lifted = 2;
@@ -597,22 +648,50 @@ static inline int check_trace_det_data(trace_det_fglm_mat_t trace_det,
   return 0;
 }
 
+/* 1 if the lifted linear forms and matrix (those with state 2) agree with
+ * the ones given by F4 modulo prime; 0 also when the denominator of a
+ * lifted row or linear form vanishes modulo prime, since its coefficients
+ * cannot be checked: a wrong lifted matrix would otherwise pass the check
+ * when it is only wrong in such rows */
+static inline int check_lifted_data(trace_det_fglm_mat_t trace_det,
+        sp_matfglm_t *mod_mat, uint32_t *modular_linear_forms,
+        uint32_t prime){
+  if(trace_det->nlins && trace_det->lin_lifted == 2){
+    nvars_t sz = trace_det->nv + 1;
+    for(int i = 0; i < trace_det->nlins; i++){
+      mpz_t *lf = trace_det->mpz_linear_forms + (int64_t)i * (sz + 1);
+      if(check_lifted_row(lf, lf[sz], modular_linear_forms + (int64_t)i * sz,
+                          sz, prime) != 1){
+        return 0;
+      }
+    }
+  }
+  if(trace_det->mat_lifted == 2){
+    int32_t nrows = trace_det->nrows;
+    int32_t ncols = trace_det->ncols;
+    for(int32_t row = 0; row < nrows; row++){
+      const int64_t sz = (int64_t)row * ncols;
+      if(check_lifted_row(trace_det->dense_mat + sz, trace_det->mat_denoms[row],
+                          mod_mat->dense_mat + sz, ncols, prime) != 1){
+        return 0;
+      }
+    }
+  }
+  return 1;
+}
+
 static inline void check_matrix(trace_det_fglm_mat_t trace_det,
         sp_matfglm_t *mod_mat,
         int32_t prime){
     int32_t nrows = trace_det->nrows;
     int32_t ncols = trace_det->ncols;
     for(int32_t row = 0; row < nrows; row++){
-        int32_t sz = row * ncols;
-        for(int32_t col = 0; col < ncols; col++){
-            int b = check_lifted_coeff(trace_det->dense_mat[sz + col],
-                    trace_det->mat_denoms[row],
-                    mod_mat->dense_mat[sz + col],
-                    prime);
-            if(!b){
-                trace_det->mat_lifted = 0;
-                return;
-            }
+        const int64_t sz = (int64_t)row * ncols;
+        if(check_lifted_row(trace_det->dense_mat + sz,
+                            trace_det->mat_denoms[row],
+                            mod_mat->dense_mat + sz, ncols, prime) != 1){
+            trace_det->mat_lifted = 0;
+            return;
         }
     }
     trace_det->mat_lifted = 2;

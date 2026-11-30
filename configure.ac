@@ -261,6 +261,9 @@ AC_CONFIG_LINKS([
  output_files/cyclic5-qq.P2.d4.sep0.res:output_files/cyclic5-qq.P2.d4.sep0.res
  test/diff/diff_cyclic5-qq.sh:test/diff/diff_cyclic5-qq.sh
  test/diff/diff_cyclic5-qq-options.sh:test/diff/diff_cyclic5-qq-options.sh
+ input_files/cyclic7-qq-truncate.ms:input_files/cyclic7-qq-truncate.ms
+ output_files/cyclic7-qq-truncate.res:output_files/cyclic7-qq-truncate.res
+ test/diff/diff_cyclic7-qq-truncate.sh:test/diff/diff_cyclic7-qq-truncate.sh
  input_files/katsura4-zz.ms:input_files/katsura4-zz.ms
  output_files/katsura4-zz.g2.res:output_files/katsura4-zz.g2.res
  test/diff/diff_katsura4-zz.sh:test/diff/diff_katsura4-zz.sh

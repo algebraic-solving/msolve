@@ -47,7 +47,9 @@ jobs:
               grep -Fx "/* #undef HAVE_$feature */" config.h
             fi
           done
-      - run: make -j2
+      - name: Build library and test programs
+        # Compile check_PROGRAMS even when the CPU cannot run the SIMD target.
+        run: make -j2 check TESTS=
       - name: Run tests if the CPU supports the target
         env:
           TARGET_FLAGS: ${{ matrix.flags }}

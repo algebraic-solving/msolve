@@ -73,7 +73,7 @@
 #include "data.h"
 #include "../msolve/streams.h"
 
-#if defined HAVE_AVX2
+#if defined HAVE_AVX2 || defined HAVE_AVX512_F
 #include <immintrin.h>
 #elif defined __aarch64__
 #include <arm_neon.h>

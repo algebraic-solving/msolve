@@ -91,6 +91,7 @@ AC_DEFUN([MSOLVE_AVX_OPTION], [
       [], [enable_$1=auto])
   AS_CASE([$enable_$1], [yes|no|auto], [],
       [AC_MSG_ERROR([bad value $enable_$1 for --enable-$1])])
+  msolve_$1_requested=$enable_$1
   AS_IF([test "x$enable_$1" != xno], [
     AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[
 #if !($4)
@@ -575,3 +576,16 @@ AC_CONFIG_LINKS([
 ])
 AC_OUTPUT
 AC_MSG_NOTICE([SIMD kernels:${msolve_simd_kernels:- none}])
+AS_IF([test "x$enable_avx2" = xno && test "x$enable_avx512f" = xno &&
+       test "x$msolve_avx2_requested" = xauto &&
+       test "x$msolve_avx512f_requested" = xauto], [
+  AC_COMPILE_IFELSE([AC_LANG_SOURCE([[
+#if !defined(__x86_64__) && !defined(_M_X64)
+#error Not an x86-64 compiler target
+#endif
+int main(void) { return 0; }
+  ]])], [
+    AC_MSG_NOTICE([No AVX2 or AVX-512 kernels selected for this compiler target.])
+    AC_MSG_NOTICE([For an optimized local build, try CFLAGS="-O2 -march=native"; use explicit target flags for portable or cross builds.])
+  ])
+])

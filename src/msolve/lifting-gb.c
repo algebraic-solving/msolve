@@ -2885,9 +2885,10 @@ restart:
     }
     /* The trace is applied to batches of nthreads primes in parallel (one
      * prime per thread); the images are then copied and the lifting steps
-     * applied prime by prime, in the order of the primes, exactly as with
-     * one thread, so that the primes used and the output do not depend on
-     * the number of threads (only the end of the last batch is wasted). */
+     * applied prime by prime, in the order of the primes, as with one
+     * thread, so that the output does not depend on the number of threads.
+     * The primes used do: the reconstruction attempts are spaced by the
+     * batches, and the end of the last batch is wasted. */
     const int nthreads = st->nthrds;
     /* With lthrds local threads, the batches have nthreads / lthrds primes,
      * each computed by lthrds threads: the F4 applications in progress, the

@@ -7,6 +7,88 @@ on:
     branches: [ "master" ]
 
 jobs:
+  simd:
+    name: SIMD (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: AVX2 and FMA (x86-64-v3)
+            flags: -march=x86-64-v3
+            options: ''
+            features: AVX2 FMA3
+            # Linux reports the LZCNT feature as abm.
+            cpu_flags: >-
+              cx16 lahf_lm popcnt ssse3 sse4_1 sse4_2
+              avx avx2 bmi1 bmi2 f16c fma abm movbe xsave
+          - target: AVX-512 IFMA (x86-64-v4)
+            flags: -march=x86-64-v4 -mavx512ifma
+            options: ''
+            features: AVX2 FMA3 AVX512_F AVX512_BW AVX512_DQ AVX512_IFMA
+            cpu_flags: >-
+              cx16 lahf_lm popcnt ssse3 sse4_1 sse4_2
+              avx avx2 bmi1 bmi2 f16c fma abm movbe xsave
+              avx512f avx512bw avx512cd avx512dq avx512vl avx512ifma
+          - target: AVX-512F without BW
+            flags: -mavx2 -mfma -mavx512f
+            options: ''
+            features: AVX2 FMA3 AVX512_F
+            cpu_flags: avx2 fma avx512f
+          - target: AVX-512 extensions with AVX2 kernels disabled
+            flags: -mavx512f -mavx512bw -mavx512dq -mavx512ifma
+            options: --disable-avx2
+            features: AVX512_F AVX512_BW AVX512_DQ AVX512_IFMA
+            cpu_flags: avx512f avx512bw avx512dq avx512ifma
+          - target: BW and AVX2 kernels disabled
+            flags: -mavx2 -mfma -mavx512f -mavx512bw
+            options: --disable-avx512bw --disable-avx2
+            features: AVX512_F
+            cpu_flags: avx2 fma avx512f avx512bw
+    env:
+      CFLAGS: -O2 -march=x86-64 ${{ matrix.flags }}
+    steps:
+      - uses: actions/checkout@v6
+      - run: sudo apt-get install -y libgmp-dev libflint-dev libmpfr-dev
+      - run: ./autogen.sh
+      - name: Check kernel selection
+        env:
+          OPTIONS: ${{ matrix.options }}
+          FEATURES: ${{ matrix.features }}
+        run: |
+          read -ra options <<< "$OPTIONS"
+          ./configure "${options[@]}"
+          for feature in AVX2 FMA3 AVX512_F AVX512_BW AVX512_DQ AVX512_IFMA; do
+            if [[ " $FEATURES " == *" $feature "* ]]; then
+              grep -Fx "#define HAVE_$feature 1" config.h
+            else
+              grep -Fx "/* #undef HAVE_$feature */" config.h
+            fi
+          done
+      - name: Build library and test programs
+        # Compile check_PROGRAMS even when the CPU cannot run the SIMD target.
+        run: make -j2 check TESTS=
+      - name: Run tests if the CPU supports the target
+        env:
+          CPU_FLAGS: ${{ matrix.cpu_flags }}
+        run: |
+          for flag in $CPU_FLAGS; do
+            if ! grep -qw "$flag" /proc/cpuinfo; then
+              echo "Build passed. Skipping execution because the CPU lacks $flag."
+              exit 0
+            fi
+          done
+          SEED=1617753600 make -j2 check
+      - name: Reject explicitly requested BW on an F-only target
+        if: matrix.target == 'AVX-512F without BW'
+        run: |
+          if ./configure --enable-avx512bw > explicit-bw.log 2>&1; then
+            echo "Unexpectedly enabled AVX-512BW"
+            exit 1
+          fi
+          grep -F -- '--enable-avx512bw requires' explicit-bw.log
+
   build:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -124,6 +206,9 @@ jobs:
                     echo "$RUNNER_OS not supported"
                     exit 1
                fi
+      - name: Exercise the native SIMD kernels on x86-64
+        if: runner.arch == 'X64'
+        run: echo 'CFLAGS=-O2 -march=native' >> "$GITHUB_ENV"
       - name: autogen
         run: ./autogen.sh
       - name: configure
@@ -132,7 +217,7 @@ jobs:
                     ./configure
                elif [ "$RUNNER_OS" == "macOS" ]; then
                     ./configure LDFLAGS="-L$(brew --prefix)/lib/" \
-                    CFLAGS="-g -O2 -I$(brew --prefix)/include/"
+                    CFLAGS="${CFLAGS:--g -O2} -I$(brew --prefix)/include/"
                else
                     echo "$RUNNER_OS not supported"
                     exit 1
@@ -150,7 +235,7 @@ jobs:
                     SEED=1617753600 make distcheck
                elif [ "$RUNNER_OS" == "macOS" ]; then
                     SEED=1617753600 make distcheck LDFLAGS="-L$(brew --prefix)/lib/" \
-                    CFLAGS="-g -O2 -I$(brew --prefix)/include/"
+                    CFLAGS="${CFLAGS:--g -O2} -I$(brew --prefix)/include/"
                else
                     echo "$RUNNER_OS not supported"
                     exit 1

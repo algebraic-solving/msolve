@@ -550,6 +550,9 @@ struct md_t
     int32_t split_deg;
     int32_t split_sel;
     int32_t split_closed;
+    int32_t split_pend;   /* the last round was a piece, its new elements
+                           * are not read yet */
+    int32_t split_cont;   /* the last piece asks for another one */
     /* if not NULL, F4 is guided by a known reduced Groebner basis: its
      * ngref lead terms are in gref, gcov marks the ones divisible by the
      * lead term of an element of the basis of F4 among the first gchk

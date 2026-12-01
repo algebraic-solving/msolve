@@ -464,31 +464,43 @@ static int32_t select_spairs_by_minimal_degree(
          * elements (more than 80% of the 3000 pairs of a round of
          * bivium-114 do), the pieces lose the criteria between the new
          * elements of one matrix and the pair set grows by a factor of 30. */
-        int split = 0;
-        if (npd > GF2_SPLIT_LEAST && md->split_closed != mdeg) {
-            if (md->split_deg != mdeg) {
-                split = 1;
-            } else {
-                int fell = 0;
-                const bl_t nn = md->np;
-                for (bl_t q = bs->ld - nn; q < bs->ld; ++q) {
-                    if (bht->hd[bs->hm[q][OFFSET]].deg < mdeg) {
-                        fell = 1;
-                        break;
-                    }
+        /* the new elements of the last piece, which the rounds of other
+         * degrees in between may have followed */
+        if (md->split_pend) {
+            int fell = 0;
+            const bl_t nn = md->np;
+            for (bl_t q = bs->ld - nn; q < bs->ld; ++q) {
+                if (bht->hd[bs->hm[q][OFFSET]].deg < md->split_deg) {
+                    fell = 1;
+                    break;
                 }
-                split = npd > GF2_SPLIT_TAKE && 2 * npd >= psl->ld
-                    && (2 * (int32_t)nn < md->split_sel || fell);
+            }
+            md->split_cont = 2 * (int32_t)nn < md->split_sel || fell;
+            md->split_pend = 0;
+        }
+        /* no pair of the degree split before is left */
+        if (md->split_deg != 0 && mdeg > md->split_deg) {
+            md->split_deg = 0;
+        }
+        int split = 0;
+        if (md->split_closed != mdeg) {
+            if (md->split_deg == mdeg) {
+                /* the degree is being split */
+                if (npd > GF2_SPLIT_TAKE && 2 * npd >= psl->ld
+                        && md->split_cont) {
+                    split = 1;
+                } else {
+                    md->split_closed = mdeg;
+                    md->split_deg    = 0;
+                }
+            } else if (md->split_deg == 0 && npd > GF2_SPLIT_LEAST) {
+                split = 1;
             }
         }
         if (split) {
-            msel          = GF2_SPLIT_TAKE;
-            md->split_deg = mdeg;
-        } else {
-            if (md->split_deg == mdeg) {
-                md->split_closed = mdeg;
-            }
-            md->split_deg = 0;
+            msel           = GF2_SPLIT_TAKE;
+            md->split_deg  = mdeg;
+            md->split_pend = 1;
         }
     }
     if (npd > msel) {

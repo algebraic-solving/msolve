@@ -627,6 +627,16 @@ static inline void gl_display_gbmodpoly_cf_qq(FILE *file,
       }
       pt[np++] = (out_part_t){i, 0, hi, head, i < p-1};
     }
+#if defined(_WIN32) || defined(GL_NO_OPEN_MEMSTREAM)
+    /* no open_memstream(): the parts are written one after the other */
+    for(int64_t i = 0; i < np; i++){
+      display_modpoly_part(file, modgbs, pt[i].pos, gens, pt[i].lo,
+                           pt[i].hi, pt[i].head);
+      if(pt[i].last){
+        fprintf(file, ", \n");
+      }
+    }
+#else
     const int64_t cs = (int64_t)GL_OUT_CHUNK * nthrds;
     char **buf  = (char **)calloc((size_t)cs, sizeof(char *));
     size_t *len = (size_t *)calloc((size_t)cs, sizeof(size_t));
@@ -650,6 +660,7 @@ static inline void gl_display_gbmodpoly_cf_qq(FILE *file,
     }
     free(buf);
     free(len);
+#endif
     free(pt);
   }
   fprintf(file, "]:\n");

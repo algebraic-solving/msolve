@@ -732,6 +732,285 @@ static void select_tbr(
 }
 
 
+/* The index for finding reducers over fields: a scan of the lead
+ * monomials filtered by their masks, see fr_find_reducer(). Over the
+ * integers the trie below is used, which orders the reducers by their
+ * lead coefficients. */
+/* Index for finding reducers: the lead monomials of the basis sorted by
+ * increasing length of their elements and, for equal lengths, from the
+ * newest element to the oldest one. Among all divisors of a monomial we
+ * choose one of shortest length: this leads to sparser matrices. In the
+ * order of the index the divisors of shortest length come first, see
+ * fr_find_reducer() for the choice among them. The lead monomials are
+ * filtered by their short divisor masks and by the masks of their
+ * variables in blocks before their exponents are compared. */
+typedef struct
+{
+    sdm_t *sdm;         /* short divisor masks */
+    uint64_t *vm;       /* masks of the variables, folded to 64 bits */
+    len_t *pos;         /* positions of the lead monomials in bs->lm */
+    exp_t *ev;          /* exponent vectors of the lead monomials */
+    len_t n;
+    len_t evl;
+    len_t ebl;
+} fr_red_idx_t;
+
+/* mask of the variables of the monomial with exponents e, the variable
+ * of index i, i.e. exponent e[i], gives bit (i-1) mod 64 */
+static inline uint64_t fr_reducer_variable_mask(
+        const exp_t * const e,
+        const len_t evl,
+        const len_t ebl
+        )
+{
+    len_t i;
+    uint64_t m = 0;
+    for (i = 1; i < evl; ++i) {
+        if (e[i] != 0 && i != ebl) {
+            m |= (uint64_t)1 << ((i - 1) & 63);
+        }
+    }
+    return m;
+}
+
+typedef struct
+{
+    len_t len;
+    bl_t idx;
+    len_t pos;
+} fr_red_key_t;
+
+static int fr_red_key_cmp(
+        const void *a,
+        const void *b
+        )
+{
+    const fr_red_key_t *x = (const fr_red_key_t *)a;
+    const fr_red_key_t *y = (const fr_red_key_t *)b;
+    if (x->len != y->len) {
+        return x->len < y->len ? -1 : 1;
+    }
+    return x->idx > y->idx ? -1 : (x->idx < y->idx);
+}
+
+static void fr_initialize_reducer_index(
+        fr_red_idx_t *ri,
+        const bs_t * const bs
+        )
+{
+    len_t i;
+
+    const len_t n   = bs->lml;
+    const len_t evl = bs->ht->evl;
+    ri->n   = n;
+    ri->evl = evl;
+    ri->ebl = bs->ht->ebl;
+    ri->sdm = (sdm_t *)malloc((unsigned long)(n + 1) * sizeof(sdm_t));
+    ri->vm  = (uint64_t *)malloc((unsigned long)(n + 1) * sizeof(uint64_t));
+    ri->pos = (len_t *)malloc((unsigned long)(n + 1) * sizeof(len_t));
+    ri->ev  = (exp_t *)malloc((unsigned long)(n + 1) * evl * sizeof(exp_t));
+    fr_red_key_t *k = (fr_red_key_t *)malloc((unsigned long)(n + 1) * sizeof(fr_red_key_t));
+    for (i = 0; i < n; ++i) {
+        const hm_t *b = bs->hm[bs->lmps[i]];
+        k[i].len = b[LENGTH];
+        k[i].idx = bs->lmps[i];
+        k[i].pos = i;
+    }
+    qsort(k, (unsigned long)n, sizeof(fr_red_key_t), fr_red_key_cmp);
+    for (i = 0; i < n; ++i) {
+        const exp_t * const e = bs->ht->ev[bs->hm[k[i].idx][OFFSET]];
+        ri->pos[i] = k[i].pos;
+        ri->sdm[i] = bs->lm[k[i].pos];
+        ri->vm[i]  = fr_reducer_variable_mask(e, evl, ri->ebl);
+        memcpy(ri->ev + (unsigned long)i * evl, e,
+                (unsigned long)evl * sizeof(exp_t));
+    }
+    free(k);
+}
+
+static void fr_free_reducer_index(
+        fr_red_idx_t *ri
+        )
+{
+    free(ri->sdm);
+    free(ri->vm);
+    free(ri->pos);
+    free(ri->ev);
+    ri->sdm = NULL;
+    ri->vm  = NULL;
+    ri->pos = NULL;
+    ri->ev  = NULL;
+    ri->n   = 0;
+}
+
+/* bit l - l0 is set for each l = l0, ..., l1-1, l1 - l0 <= 64, where the
+ * masks of the l-th lead monomial have no bit outside of the complements
+ * ns and nv of the masks of the monomial */
+static inline uint64_t fr_reducer_candidates(
+        const fr_red_idx_t * const ri,
+        const len_t l0,
+        const len_t l1,
+        const sdm_t ns,
+        const uint64_t nv
+        )
+{
+    len_t l = l0;
+    uint64_t bits = 0;
+#if defined(__AVX512F__) && defined(__AVX512VL__)
+    const __m512i vv = _mm512_set1_epi64((long long)nv);
+    const __m256i vs = _mm256_set1_epi32((int)ns);
+    for (; l + 8 <= l1; l += 8) {
+        const __mmask8 a = _mm512_testn_epi64_mask(
+                _mm512_loadu_si512((const void *)(ri->vm + l)), vv);
+        const __mmask8 c = _mm256_testn_epi32_mask(
+                _mm256_loadu_si256((const __m256i *)(ri->sdm + l)), vs);
+        bits |= (uint64_t)(a & c) << (l - l0);
+    }
+#endif
+    for (; l < l1; ++l) {
+        bits |= (uint64_t)(((ri->vm[l] & nv) | (ri->sdm[l] & ns)) == 0)
+            << (l - l0);
+    }
+    return bits;
+}
+
+/* returns the position of the reducer of the monomial with exponents e
+ * and short divisor mask ms in bs->lm plus one, 0 if it is not divisible
+ * by any lead monomial of bs. Does not change any data, so it can be
+ * called in parallel. */
+static len_t fr_search_reducer(
+        const fr_red_idx_t * const ri,
+        const sdm_t ms,
+        const exp_t * const e
+        )
+{
+    len_t l0, k;
+
+    const len_t n     = ri->n;
+    const len_t evl   = ri->evl;
+    const sdm_t ns    = ~ms;
+    const uint64_t nv = ~fr_reducer_variable_mask(e, evl, ri->ebl);
+
+    for (l0 = 0; l0 < n; l0 += 64) {
+        uint64_t bits = fr_reducer_candidates(ri, l0,
+                n - l0 < 64 ? n : l0 + 64, ns, nv);
+        while (bits != 0) {
+            const len_t l = l0 + (len_t)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            const exp_t * const f = ri->ev + (unsigned long)l * evl;
+            for (k = 0; k < evl; ++k) {
+                if (e[k] < f[k]) {
+                    break;
+                }
+            }
+            if (k == evl) {
+                return ri->pos[l] + 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* the terms of a reducer, the highest ones, looked up in sht to compare
+ * it with the other reducers of the same length, see fr_find_reducer() */
+#define RED_TERMS 32
+
+/* number of the first RED_TERMS terms of the multiple of b with lead
+ * monomial m which are not in sht, counting stops at bound */
+static len_t fr_new_terms_of_multiple(
+        const hm_t *b,
+        const hm_t m,
+        const ht_t * const sht,
+        const ht_t * const bht,
+        exp_t *em,
+        const len_t bound
+        )
+{
+    len_t k, n = 0;
+    const len_t evl = bht->evl;
+    const exp_t *e  = sht->ev[m];
+    const exp_t *f  = bht->ev[b[OFFSET]];
+    for (k = 0; k < evl; ++k) {
+        em[k] = (exp_t)(e[k] - f[k]);
+    }
+    const val_t h  = sht->hd[m].val - bht->hd[b[OFFSET]].val;
+    const len_t len = b[LENGTH] < RED_TERMS ? b[LENGTH] + OFFSET
+        : RED_TERMS + OFFSET;
+    for (k = OFFSET + 1; k < len && n < bound; ++k) {
+        if (find_multiplied_in_hash_table(h + bht->hd[b[k]].val, em,
+                    bht->ev[b[k]], sht) == 0) {
+            n++;
+        }
+    }
+    return n;
+}
+
+/* the most divisors of the shortest length compared for a column, see
+ * fr_find_reducer() */
+#define FR_TIES 8
+
+static inline len_t fr_find_reducer(
+        const bs_t * const bs,
+        const fr_red_idx_t * const ri,
+        const hm_t m,
+        const ht_t * const sht
+        )
+{
+    if (sht->cl != NULL) {
+        return fr_search_reducer(ri, sht->hd[m].sdm, sht->ev[m]);
+    }
+    /* the divisors of the shortest length, up to FR_TIES of them; of
+     * these the one whose multiple adds the fewest monomials new to the
+     * matrix, ties to the newest one. Which of equally short reducers is
+     * best differs from system to system (the newest one, the oldest
+     * one), the number of new monomials decides it for each column. */
+    len_t l0, k;
+    const len_t n     = ri->n;
+    const len_t evl   = ri->evl;
+    const sdm_t ns    = ~sht->hd[m].sdm;
+    const exp_t *e    = sht->ev[m];
+    const uint64_t nv = ~fr_reducer_variable_mask(e, evl, ri->ebl);
+    len_t cand[FR_TIES];
+    len_t nc = 0, clen = 0;
+    for (l0 = 0; l0 < n && nc < FR_TIES; l0 += 64) {
+        uint64_t bits = fr_reducer_candidates(ri, l0,
+                n - l0 < 64 ? n : l0 + 64, ns, nv);
+        while (bits != 0 && nc < FR_TIES) {
+            const len_t l = l0 + (len_t)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            const exp_t * const f = ri->ev + (unsigned long)l * evl;
+            for (k = 0; k < evl; ++k) {
+                if (e[k] < f[k]) {
+                    break;
+                }
+            }
+            if (k == evl) {
+                const len_t len = bs->hm[bs->lmps[ri->pos[l]]][LENGTH];
+                if (nc > 0 && len != clen) {
+                    l0 = n;
+                    break;
+                }
+                clen = len;
+                cand[nc++] = ri->pos[l];
+            }
+        }
+    }
+    if (nc <= 1) {
+        return nc == 0 ? 0 : cand[0] + 1;
+    }
+    exp_t em[evl];
+    len_t best = cand[0], bn = (len_t)-1;
+    for (k = 0; k < nc; ++k) {
+        const len_t c = fr_new_terms_of_multiple(bs->hm[bs->lmps[cand[k]]],
+                m, sht, bs->ht, em, bn);
+        if (c < bn) {
+            bn   = c;
+            best = cand[k];
+        }
+    }
+    return best + 1;
+}
+
 /* Index for finding reducers: the positions of the lead monomials of
  * the basis sorted by their short divisor masks, together with a binary
  * trie on the sorted masks. Each node of the trie stores the bits which
@@ -1017,7 +1296,12 @@ static void symbolic_preprocessing(
     exp_t *ems    = NULL;
 
     red_idx_t ri;
-    initialize_reducer_index(&ri, bs, md->zz);
+    fr_red_idx_t fri;
+    if (md->zz != 0) {
+        initialize_reducer_index(&ri, bs, md->zz);
+    } else {
+        fr_initialize_reducer_index(&fri, bs);
+    }
 
     hl_t lo = ncl ? 0 : 1;
     while (lo < (ncl ? sht->cld : sht->eld)) {
@@ -1052,7 +1336,8 @@ static void symbolic_preprocessing(
 #pragma omp parallel for num_threads(md->nthrds) \
         private(j) schedule(dynamic, 32) if (md->nthrds > 1 && nc > 64)
         for (j = 0; j < nc; ++j) {
-            red[j]  = find_reducer(bs, &ri, cols[j], sht);
+            red[j]  = md->zz != 0 ? find_reducer(bs, &ri, cols[j], sht)
+                : fr_find_reducer(bs, &fri, cols[j], sht);
         }
         len_t nr = 0;
         for (j = 0; j < nc; ++j) {
@@ -1117,7 +1402,11 @@ static void symbolic_preprocessing(
         nrr +=  nr;
         lo  =   hi;
     }
-    free_reducer_index(&ri);
+    if (md->zz != 0) {
+        free_reducer_index(&ri);
+    } else {
+        fr_free_reducer_index(&fri);
+    }
     free(cols);
     free(red);
     free(polys);

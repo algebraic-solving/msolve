@@ -229,7 +229,16 @@ where `GBL=0` reconstructs each coefficient by CRT and rational
 reconstruction, and `GBL=1` (default) computes the mixed radix digits of the
 coefficients times their common denominator, so that a coefficient costs as
 many primes as it has bits, and uses rational reconstruction only for new
-denominators.
+denominators. `GBL=2` selects the lifting of the multi-threaded version of
+`msolve`, which is also used for the strong Groebner bases over the integers:
+the traces are learned by F4 (the signature-based F4 is not used for them
+unless `--signature-f4` asks for it), the coefficients are reconstructed by
+CRT and rational reconstruction, or by LLL for the coefficients missed by the
+witness denominators, with primes of 31 or 52 bits (`--gb-prime-bits`), and
+the primes of a batch can be applied on threads of their own
+(`--local-threads`). Both options are only known to this lifting, which is
+used whenever one of them is given. All values of `GBL` give the same
+Groebner basis.
 
 ## Linear algebra
 

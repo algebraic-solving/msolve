@@ -323,6 +323,10 @@ static len_t zz_equal_lcm_criterion(
     return nrm;
 }
 
+/* the splitting of a degree over GF(2) */
+#define GF2_SPLIT_LEAST 4096
+#define GF2_SPLIT_TAKE  512
+
 /* selection of spairs, at the moment only selection
 by minial degree of the spairs is supported
 
@@ -443,8 +447,52 @@ static int32_t select_spairs_by_minimal_degree(
 
     /* if we stopped due to maximal selection size we still get the following
      * pairs of the same lcm in this matrix */
-    if (npd > md->mnsel) {
-        nps = md->mnsel;
+    len_t msel = (len_t)md->mnsel;
+    if (md->mnsel == 2147483647 && md->fc == 2 && md->nev == 0
+            && bs->ht->mo == 0 && !bs->ht->boolean) {
+        /* Over GF(2) a degree with more than GF2_SPLIT_LEAST pairs is
+         * reduced in pieces of the GF2_SPLIT_TAKE pairs of least lcms, the
+         * other pairs stay in the pair set, where the new elements may
+         * remove them before a later round takes them. The next piece is
+         * taken while the degree holds more than GF2_SPLIT_TAKE pairs and
+         * at least half of the pair set, and the last piece made new
+         * elements from less than half of its pairs (most rows of the
+         * degree would reduce to zero) or an element of lower degree (the
+         * pairs of its degree will remove most of the rest). Otherwise the
+         * rest is taken whole, and the degree is not split again. Only
+         * degrees of many pairs are split: where most pairs make new
+         * elements (more than 80% of the 3000 pairs of a round of
+         * bivium-114 do), the pieces lose the criteria between the new
+         * elements of one matrix and the pair set grows by a factor of 30. */
+        int split = 0;
+        if (npd > GF2_SPLIT_LEAST && md->split_closed != mdeg) {
+            if (md->split_deg != mdeg) {
+                split = 1;
+            } else {
+                int fell = 0;
+                const bl_t nn = md->np;
+                for (bl_t q = bs->ld - nn; q < bs->ld; ++q) {
+                    if (bht->hd[bs->hm[q][OFFSET]].deg < mdeg) {
+                        fell = 1;
+                        break;
+                    }
+                }
+                split = npd > GF2_SPLIT_TAKE && 2 * npd >= psl->ld
+                    && (2 * (int32_t)nn < md->split_sel || fell);
+            }
+        }
+        if (split) {
+            msel          = GF2_SPLIT_TAKE;
+            md->split_deg = mdeg;
+        } else {
+            if (md->split_deg == mdeg) {
+                md->split_closed = mdeg;
+            }
+            md->split_deg = 0;
+        }
+    }
+    if (npd > msel) {
+        nps = msel;
         lcm = ps[nps].lcm;
         while (nps < npd && ps[nps+1].lcm == lcm) {
             nps++;
@@ -452,6 +500,7 @@ static int32_t select_spairs_by_minimal_degree(
     } else {
         nps = npd;
     }
+    md->split_sel = (int32_t)nps;
     if (md->info_level > 1) {
         fprintf(VERBSTREAM, "%3d  %6d %7d", mdeg, nps, psl->ld);
         fflush(VERBSTREAM);

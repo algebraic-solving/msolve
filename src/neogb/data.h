@@ -543,6 +543,13 @@ struct md_t
     int32_t laopt;
     int32_t sig_f4;   /* 1 if the signature-based F4 is tried first */
     int32_t sig_legend; /* 1 if the legend of the rounds is printed already */
+    /* splitting of a degree with many pairs over GF(2), see
+     * select_spairs_by_minimal_degree(): the degree of the last split piece
+     * (0 if there is none), the number of its pairs, and the degree closed
+     * for further splitting */
+    int32_t split_deg;
+    int32_t split_sel;
+    int32_t split_closed;
     /* if not NULL, F4 is guided by a known reduced Groebner basis: its
      * ngref lead terms are in gref, gcov marks the ones divisible by the
      * lead term of an element of the basis of F4 among the first gchk

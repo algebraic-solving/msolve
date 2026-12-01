@@ -113,6 +113,8 @@ typedef struct{
   int32_t linear_form_base_coef;
   /* set to 1 if a linear form is chosen randomly */
   int32_t rand_linear;
+  /* set to 1 for strong Groebner bases over the integers */
+  int32_t zz;
   int32_t *random_linear_form;
   /* separating element found from the multiplication matrices modulo
    * a prime, see separating.c: SEP_NONE (not searched yet), SEP_FAILED,
@@ -153,6 +155,10 @@ typedef struct{
   int32_t hensel_prec;
   double hensel_cost_scale;
   double hensel_memory;
+  /* bitsize of the primes of the multi-modular computation of Groebner
+   * bases over the rationals (-g 2): 31 or 52, 0 for the default of the
+   * build (see GB_PRIME_BITS_DEFAULT in lifting-gb.c) */
+  int32_t gb_prime_bits;
   char **vnames;
   int32_t *lens;
   int32_t *exps;
@@ -420,7 +426,8 @@ typedef struct{
   mp_limb_t *residues;
   fmpz_comb_t comb;
   fmpz_comb_temp_t comb_temp;
-  int32_t mat_lifted;
+  int32_t mat_lifted; /* -1: lifting given up (see check_lifted_data) */
+  int32_t f4_batch; /* current primes ran F4 */
 
   mpz_t *mat_denoms;
   mpz_t *dense_mat;

@@ -45,6 +45,9 @@ static void lexgb_modpoly_init(gb_modpoly_t modgbs,
   modgbs->alloc = alloc;
   modgbs->nprimes = 0;
   modgbs->primes = calloc(alloc, sizeof(mp_limb_t));
+  modgbs->pinvs = calloc(alloc, sizeof(mp_limb_t));
+  /* the primes have 31 bits: the images are stored in cf_32 */
+  modgbs->wide = 0;
   modgbs->cf_64 = calloc(alloc, sizeof(mp_limb_t));
   modgbs->ld = ld;
   modgbs->nv = nv;
@@ -58,6 +61,7 @@ static void lexgb_modpoly_init(gb_modpoly_t modgbs,
     const uint32_t len = lex->g_ntail[i];
     modgbs->modpolys[i]->len = len;
     modgbs->modpolys[i]->cf_32 = calloc((size_t)len * alloc + 1, sizeof(uint32_t));
+    modgbs->modpolys[i]->cf_u64 = NULL;
     modgbs->modpolys[i]->cf_qq = malloc(sizeof(mpz_t) * (len + 1));
     for(uint32_t j = 0; j < len; j++) mpz_init(modgbs->modpolys[i]->cf_qq[j]);
     mpz_init_set_ui(modgbs->modpolys[i]->lm, 1);
@@ -73,12 +77,14 @@ static void lexgb_modpoly_add(gb_modpoly_t modgbs, const fglm_lex_staircase_t *l
     gb_modpoly_realloc(modgbs, MAX(4, np / 16));
   }
   modgbs->primes[np] = p;
+  modgbs->pinvs[np] = n_preinvert_limb(p);
   uint64_t off = 0;
   for(int32_t i = 0; i < lex->ngens; i++){
     const uint32_t len = lex->g_ntail[i];
-    if(modgbs->modpolys[i]->cf_32 != NULL){
+    modpolys_struct *pol = modgbs->modpolys[i];
+    if(pol->cf_32 != NULL){
       for(uint32_t k = 0; k < len; k++){
-        MODCF(modgbs->modpolys[i], k, np) = coeffs[off + k];
+        pol->cf_32[MODCF_IDX(pol, k, np)] = coeffs[off + k];
       }
     }
     off += len;
@@ -269,6 +275,7 @@ typedef struct {
   rrec_data_t rd1, rd2;
   mpz_t mod_p, prod_p;
   double st_crt, st_rrec, st_wit;
+  double pcost;       // cost of a prime bounding LLL (see ratrecon_gb)
   uint32_t nprimes;   // primes used to lift them
   fmpz *num;          // once lifted: nrows * D numerators
   fmpz *den;          // and one denominator per row
@@ -287,6 +294,8 @@ static void lexgb_matlift_init(lexgb_matlift_t *ML, const fglm_trace_t *tr){
   m->alloc = alloc;
   m->nprimes = 0;
   m->primes = calloc(alloc, sizeof(mp_limb_t));
+  m->pinvs = calloc(alloc, sizeof(mp_limb_t));
+  m->wide = 0;
   m->cf_64 = calloc(alloc, sizeof(mp_limb_t));
   m->ld = ld;
   m->nv = tr->nvars;
@@ -298,6 +307,7 @@ static void lexgb_matlift_init(lexgb_matlift_t *ML, const fglm_trace_t *tr){
   for(uint32_t i = 0; i < ld; i++){
     m->modpolys[i]->len = ML->D;
     m->modpolys[i]->cf_32 = calloc((size_t)ML->D * alloc + 1, sizeof(uint32_t));
+    m->modpolys[i]->cf_u64 = NULL;
     m->modpolys[i]->cf_qq = malloc(sizeof(mpz_t) * (ML->D + 1));
     for(szmat_t j = 0; j < ML->D; j++) mpz_init(m->modpolys[i]->cf_qq[j]);
     mpz_init_set_ui(m->modpolys[i]->lm, 1);
@@ -372,12 +382,14 @@ static int lexgb_matlift_add(lexgb_matlift_t *ML, const CF_t *dm, uint32_t p){
     gb_modpoly_realloc(m, MAX(4, np / 16));
   }
   m->primes[np] = p;
+  m->pinvs[np] = n_preinvert_limb(p);
   for(szmat_t i = 0; i < ML->nrows; i++){
     /* residues freed by ratrecon_gb once the row is lifted and checked */
-    if(m->modpolys[i]->cf_32 == NULL) continue;
+    modpolys_struct *pol = m->modpolys[i];
+    if(pol->cf_32 == NULL) continue;
     const CF_t *row = dm + (uint64_t)ML->rows[i] * ML->D;
     for(szmat_t k = 0; k < ML->D; k++){
-      MODCF(m->modpolys[i], k, np) = row[k];
+      pol->cf_32[MODCF_IDX(pol, k, np)] = row[k];
     }
   }
   m->nprimes++;
@@ -386,7 +398,7 @@ static int lexgb_matlift_add(lexgb_matlift_t *ML, const CF_t *dm, uint32_t p){
     return 0;
   }
   ratrecon_gb(m, ML->dl, ML->mod_p, ML->prod_p, ML->rd1, ML->rd2, 1,
-              &ML->st_crt, &ML->st_rrec, &ML->st_wit);
+              &ML->st_crt, &ML->st_rrec, &ML->st_wit, ML->pcost);
   int32_t rr = 1;
   while(2 * rr <= (int32_t)m->nprimes / RR_PERIOD_DIV){
     rr *= 2;
@@ -778,6 +790,9 @@ static int print_msolve_lexgb_qq(data_gens_ff_t *gens, msflags_t flags){
     lexgb_matlift_t ML;
     if(use_ml){
       lexgb_matlift_init(&ML, &tr);
+      /* the LLL attempts of the lifting are bounded by a share of the
+       * cost of the primes, here the one of the F4 trace (lower bound) */
+      ML.pcost = lll_prime_cost(md);
       lexgb_matlift_add(&ML, M->dense_mat, p0);
     }
     free_sp_multimat_fglm(M);
@@ -964,7 +979,7 @@ static int print_msolve_lexgb_qq(data_gens_ff_t *gens, msflags_t flags){
         lexgb_modpoly_add(modgbs, &tr.lex, ri, bprimes[i]);
         /* one new prime: the checks use the last prime only (thrds = 1) */
         ratrecon_gb(modgbs, dl, mod_p, prod_p, rd1, rd2, 1,
-                    &st_crt, &st_rrec, &st_wit);
+                    &st_crt, &st_rrec, &st_wit, lll_prime_cost(md));
         /* same period of reconstruction attempts as in lifting-gb.c */
         int32_t rr = 1;
         while(2 * rr <= (int32_t)modgbs->nprimes / RR_PERIOD_DIV){

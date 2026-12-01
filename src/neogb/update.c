@@ -422,8 +422,12 @@ static void remove_pairs_by_new_elements(
                     const deg_t d2  = pair_degree(&l2, g2, n,
                             g2 < bl ? mby[g2] <= k : nby[g2-bl] <= k,
                             vm, bs, bht, st);
-                    if (d1 <= p[i].deg && d2 <= p[i].deg
-                            && l1 != ld && l2 != ld) {
+                    /* a pair of coprime lead monomials is settled by the
+                     * product criterion alone, so it also counts where its
+                     * lcm is the one of the pair (Roune, 2012, D.1) */
+                    const int s1 = l1 != ld || d1 == -2;
+                    const int s2 = l2 != ld || d2 == -2;
+                    if (d1 <= p[i].deg && d2 <= p[i].deg && s1 && s2) {
                         p[i].deg  = -1;
                         /* no later new element looks at the pair */
                         nm[i]     = ~(sdm_t)0;

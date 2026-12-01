@@ -282,6 +282,9 @@ struct mat_t
     len_t ncr;          /* number of right columns (in ABCD splicing) */
     len_t rbal;         /* length of reducer binary array */
     deg_t cd;           /* current degree */
+    double deadline;    /* the CPU time after which the linear algebra stops,
+                         * 0 for none */
+    int32_t work_stop;  /* 1 if the deadline is passed */
 };
 
 /* signature matrix stuff, stores information from previous and current step */
@@ -553,6 +556,16 @@ struct md_t
     int32_t split_pend;   /* the last round was a piece, its new elements
                            * are not read yet */
     int32_t split_cont;   /* the last piece asks for another one */
+    /* the CPU time after which the run stops with the error 5, 0 for none,
+     * see core_f4() */
+    double run_deadline;
+    double round_base;    /* if > 0 a round may take at most this many
+                           * seconds of CPU time or the double of the time of
+                           * the run so far, see run_f4() */
+    int32_t deadline_hit;
+    /* over GF(2): an element is also redundant if the lead monomial of an
+     * earlier new element divides its own, see insert_and_update_spairs() */
+    int32_t crit_early;
     /* if not NULL, F4 is guided by a known reduced Groebner basis: its
      * ngref lead terms are in gref, gcov marks the ones divisible by the
      * lead term of an element of the basis of F4 among the first gchk

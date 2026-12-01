@@ -987,7 +987,23 @@ static int32_t compute_new_elements(
     if (md->zz != 0 && md->tc_state != 1) {
         zr = zz_matrix_rows(mat, &nzr);
     }
+    mat->deadline  = md->run_deadline;
+    mat->work_stop = 0;
     linear_algebra(mat, bs, bs, md);
+    if (mat->work_stop) {
+        /* the run is given up, the rows made so far are not used */
+        free_new_matrix_rows(mat, md);
+        clear_matrix(mat);
+        md->tc_state = 0;
+        if (sht == ht) {
+            reset_matrix_columns(sht);
+        } else {
+            clean_hash_table(sht);
+        }
+        free(zr);
+        *errp = 5;
+        return 1;
+    }
     if (zr != NULL) {
         zz_rows_of_new_elements(md, mat, zr, nzr);
         free(zr);
@@ -1322,22 +1338,6 @@ static void reduce_final_basis(
     }
 }
 
-static void free_local_data(
-        mat_t **matp,
-        md_t **mdp
-        )
-{
-    free_meta_data(mdp);
-
-    free(*matp);
-    *matp = NULL;
-}
-
-static void finalize_f4(
-        md_t *gmd,
-        bs_t *gbs,
-        bs_t **bsp,
-        md_t **lmdp,
 /* monomials in decreasing order, graded reverse lexicographical order: the
  * exponent vectors are compared from the last variable on in words of 8
  * entries */
@@ -1645,6 +1645,22 @@ static void reduce_tails_by_linear_elements(
     md->update_rtime += realtime() - rt;
 }
 
+static void free_local_data(
+        mat_t **matp,
+        md_t **mdp
+        )
+{
+    free_meta_data(mdp);
+
+    free(*matp);
+    *matp = NULL;
+}
+
+static void finalize_f4(
+        md_t *gmd,
+        bs_t *gbs,
+        bs_t **bsp,
+        md_t **lmdp,
         mat_t **matp,
         int32_t err
         )
@@ -1861,7 +1877,36 @@ static bs_t *run_f4(
         md->max_bht_size = md->max_bht_size > bs->ht->esz ?
             md->max_bht_size : bs->ht->esz;
 
+        if (md->round_base > 0) {
+            /* a round which takes much longer than the run so far ends the
+             * run */
+            const double now = cputime();
+            const double el  = now - ct;
+            md->run_deadline = now + (2 * el > md->round_base ? 2 * el
+                    : md->round_base);
+        }
         done = preprocessing(mat, bs, md);
+        if (md->deadline_hit) {
+            /* the matrix grows past the bound on the row work: the run is
+             * given up, its rows are not used */
+            ht_t *sht = round_hash_table(bs, md);
+            len_t q;
+            for (q = 0; q < mat->nru; ++q) {
+                free(mat->rr[q]);
+            }
+            for (q = 0; q < mat->nrl; ++q) {
+                free(mat->tr[q]);
+            }
+            clear_matrix(mat);
+            md->tc_state = 0;
+            if (sht == bs->ht) {
+                reset_matrix_columns(sht);
+            } else {
+                clean_hash_table(sht);
+            }
+            *errp = 5;
+            break;
+        }
 
         if (!done) {
             done = compute_new_elements(mat, bs, md, errp);
@@ -1871,6 +1916,11 @@ static bs_t *run_f4(
             rd++;
             if (md->zz_max_rd > 0 && rd >= md->zz_max_rd) {
                 done = 1;
+            }
+            if (!done && md->trace_level == NO_TRACER && md->nev == 0
+                    && md->fc == 2 && bs->ht->mo == 0
+                    && !bs->ht->boolean) {
+                reduce_tails_by_linear_elements(bs, md, bs->ld - (len_t)md->np);
             }
         }
 
@@ -2224,11 +2274,6 @@ static bs_t *initialize_drl_basis(
         )
 {
     len_t i;
-            if (!done && md->trace_level == NO_TRACER && md->nev == 0
-                    && md->fc == 2 && bs->ht->mo == 0
-                    && !bs->ht->boolean) {
-                reduce_tails_by_linear_elements(bs, md, bs->ld - (len_t)md->np);
-            }
 
     bl_t *idx = (bl_t *)malloc((unsigned long)gbs->ld * sizeof(bl_t));
     for (i = 0; i < gbs->ld; ++i) {
@@ -2440,6 +2485,9 @@ static bs_t *core_f4_elim_via_drl(
     return bs;
 }
 
+/* the CPU time of the first turn of F4 over GF(2) in seconds, see core_f4() */
+#define GF2_TIME_FIRST 0.15
+
 bs_t *core_f4(
         bs_t *gbs,
         md_t *gmd,
@@ -2449,6 +2497,45 @@ bs_t *core_f4(
 {
     if (use_drl_for_elimination(gmd)) {
         return core_f4_elim_via_drl(gbs, gmd, errp, fc);
+    }
+    if (gmd->fc == 2 && gmd->round_base == 0 && gmd->trace_level == NO_TRACER
+            && gmd->nev == 0 && gmd->mo == 0 && gmd->ff_bits == 8
+            && !gbs->ht->boolean) {
+        /* Over GF(2) the update of the pairs also takes an element as
+         * redundant if the lead monomial of an earlier new element divides
+         * its own. This takes much fewer pairs on most inputs, but where it
+         * makes the matrices much larger the run without it ends first. So
+         * the run starts with it under a bound on its row work, the entries
+         * of its matrices and its searches of the reducers, and starts
+         * again from the input without it where it passes the bound. */
+        const double limit = GF2_TIME_FIRST;
+        bs_t *bs = NULL;
+        for (int turn = 0; turn < 2; ++turn) {
+            /* a run changes the basis it starts from: it takes a copy of
+             * the input generators, the result replaces them in the end */
+            bs_t *in = copy_input_generators(gbs, gmd);
+            gmd->crit_early = turn == 0;
+            gmd->round_base   = turn == 0 ? limit : 0;
+            bs = run_f4(in, gmd, errp, fc);
+            if (*errp != 5) {
+                if (bs != NULL) {
+                    bs_t tmp = *gbs;
+                    *gbs     = *bs;
+                    *bs      = tmp;
+                    free_basis_without_hash_table(&bs);
+                    bs = gbs;
+                }
+                break;
+            }
+            *errp = 0;
+            if (gmd->info_level > 1) {
+                fprintf(VERBSTREAM, "\n%.2f seconds passed, F4 starts again "
+                        "without the redundancy by earlier elements\n", limit);
+            }
+        }
+        gmd->crit_early = 0;
+        gmd->round_base = 0;
+        return bs;
     }
     return run_f4(gbs, gmd, errp, fc);
 }

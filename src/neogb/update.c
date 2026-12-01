@@ -569,6 +569,25 @@ static void insert_and_update_spairs(
         }
         const sdm_t ns  = ~bht->hd[nch[k]].sdm;
         const deg_t d   = ndeg[k] - bht->hd[nch[k]].deg;
+        if (st->crit_early) {
+            /* over GF(2) the new elements enter by increasing lead
+             * monomial, so an element is also redundant if the lead
+             * monomial of an earlier one divides its own: its pair with it
+             * is the only one that its criteria keep, and the elements
+             * entering later form no pairs with it */
+            for (len_t l = 0; l < k; ++l) {
+                if (marks[l] && (bht->hd[nch[l]].sdm & ns) == 0
+                        && check_monomial_division(nch[k], nch[l], bht)
+                        && d >= ndeg[l] - bht->hd[nch[l]].deg) {
+                    nby[k] = l + 1;
+                    nred++;
+                    break;
+                }
+            }
+            if (nby[k] != npivs + 1) {
+                continue;
+            }
+        }
         for (len_t l = k + 1; l < npivs; ++l) {
             if (marks[l] && (bht->hd[nch[l]].sdm & ns) == 0
                     && check_monomial_division(nch[k], nch[l], bht)

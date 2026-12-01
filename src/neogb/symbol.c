@@ -1394,11 +1394,32 @@ static void symbolic_preprocessing(
                 }
             }
         }
+        if (md->run_deadline != 0 && cputime() > md->run_deadline) {
+            md->deadline_hit = 1;
+            break;
+        }
+        int hit = 0;
 #pragma omp parallel for num_threads(md->nthrds) \
         private(j) schedule(dynamic, 32) if (md->nthrds > 1 && nc > 64)
         for (j = 0; j < nc; ++j) {
+            if (md->run_deadline != 0) {
+                /* the run is given up past its deadline */
+                if (__atomic_load_n(&hit, __ATOMIC_RELAXED)) {
+                    red[j] = 0;
+                    continue;
+                }
+                if ((j & 255) == 0 && cputime() > md->run_deadline) {
+                    __atomic_store_n(&hit, 1, __ATOMIC_RELAXED);
+                    red[j] = 0;
+                    continue;
+                }
+            }
             red[j]  = md->zz != 0 ? find_reducer(bs, &ri, cols[j], sht)
                 : fr_find_reducer(bs, &fri, cols[j], sht);
+        }
+        if (hit) {
+            md->deadline_hit = 1;
+            break;
         }
         len_t nr = 0;
         for (j = 0; j < nc; ++j) {
@@ -1446,12 +1467,22 @@ static void symbolic_preprocessing(
 #endif
             }
         }
+        if (md->run_deadline != 0 && cputime() > md->run_deadline) {
+            /* the wave is not built */
+            md->deadline_hit = 1;
+            break;
+        }
         multiplied_polys_to_matrix_rows(mat->rr + nrr, nr, hs, ems, polys,
                 sht, bht, md->nthrds);
         if (md->zz != 0) {
             for (j = 0; j < nr; ++j) {
                 mat->rr[nrr+j][BINDEX]  = red[j];
             }
+        }
+        if (md->run_deadline != 0 && cputime() > md->run_deadline) {
+            md->deadline_hit = 1;
+            nrr += nr;
+            break;
         }
         if (md->trace_level == LEARN_TRACER) {
             for (j = 0; j < nr; ++j) {

@@ -6,18 +6,18 @@ The current version of `msolve` does not support 32 bit architectures.
 OpenMP support
 ==============
 
-By default, `./configure` tries to compile and link an OpenMP program. If
-the probe succeeds, msolve uses OpenMP. If it fails, msolve builds in
-serial mode.
+Both `./configure` and `./configure --enable-openmp` try to compile and
+link an OpenMP program. If the probe succeeds, msolve uses OpenMP. If it
+fails, msolve builds in serial mode.
 
 On Linux, GCC uses `libgomp` and LLVM Clang normally uses `libomp`.
 The MSYS2 UCRT64 GCC toolchain on Windows includes `libgomp`. With the
 matching headers and runtime installed, configure normally selects
 `-fopenmp` for these compilers.
 
-Use `./configure --enable-openmp` to require OpenMP. A failed probe then
-stops configuration, and a successful build includes a `make check` test
-that verifies two threads execute a parallel region.
+Use `./configure --enable-openmp=force` to require OpenMP. A failed probe
+then stops configuration. Only this mode adds a `make check` test that
+requires two threads to execute a parallel region.
 
 For a serial build, use `./configure --disable-openmp` and omit any OpenMP
 flags from your compiler and linker settings.
@@ -106,7 +106,7 @@ export CPPFLAGS="-Xpreprocessor -fopenmp $CPPFLAGS"
 export LIBS="-lomp${LIBS:+ $LIBS}"
 ```
 
-Then run `./configure --enable-openmp` and `make check`. With the Apple
+Then run `./configure --enable-openmp=force` and `make check`. With the Apple
 Clang flags above, the OpenMP probe reports `none needed` because the
 supplied flags already enable OpenMP and link its runtime.
 

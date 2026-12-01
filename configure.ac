@@ -40,21 +40,16 @@ AC_SEARCH_LIBS([fmpz_add_ui],[flint],
 
 AC_CHECK_HEADERS([flint/nmod.h])
 
-# check if we want OpenMP support
 AC_ARG_ENABLE([openmp],
-	[AS_HELP_STRING([--enable-openmp], [require OpenMP support (default: auto-detect)])],
-	[case "${enableval}" in
-		yes) 	openmp=true ;;
-		no)		openmp=false ;;
-		*)		AC_MSG_ERROR([bad value ${enableval} for --enable-openmp]) ;;
-	esac],[openmp=true])
-
-if test x$openmp = xtrue ; then
-    AC_OPENMP
-    AS_IF([test "x$enable_openmp" = xyes && test "x$ac_cv_prog_c_openmp" = xunsupported],
-          [AC_MSG_ERROR([OpenMP was requested but could not be compiled and linked; see INSTALL for macOS flags])])
-fi
-AM_CONDITIONAL([REQUIRE_OPENMP], [test "x$enable_openmp" = xyes])
+    [AS_HELP_STRING([--enable-openmp@<:@=yes|no|force@:>@],
+        [use OpenMP if available (default: yes), or require it with force])],
+    [], [enable_openmp=yes])
+AS_CASE([$enable_openmp], [yes|no|force], [],
+    [AC_MSG_ERROR([bad value '$enable_openmp' for --enable-openmp (expected yes, no or force)])])
+AC_OPENMP
+AS_IF([test "x$enable_openmp" = xforce && test "x$ac_cv_prog_c_openmp" = xunsupported],
+    [AC_MSG_ERROR([--enable-openmp=force requires OpenMP to compile and link. See INSTALL for macOS flags.])])
+AM_CONDITIONAL([REQUIRE_OPENMP], [test "x$enable_openmp" = xforce])
 
 # Checks for header files.
 AC_CHECK_HEADERS([inttypes.h stdint.h])

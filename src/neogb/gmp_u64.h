@@ -69,6 +69,12 @@ static inline void mpz_addmul_u64(mpz_t r, const mpz_t a, const uint64_t v)
     mpz_addmul(r, a, t);
 }
 
+/* the absolute value of a, which has to fit in 64 bits (as mpz_get_ui) */
+static inline uint64_t mpz_get_u64(const mpz_t a)
+{
+    return mpz_size(a) == 0 ? 0 : (uint64_t)mpz_getlimbn(a, 0);
+}
+
 /* a mod d in [0, d), for d > 0 (as mpz_fdiv_ui) */
 static inline uint64_t mpz_fdiv_u64(const mpz_t a, const uint64_t d)
 {

@@ -19,6 +19,7 @@
  * Mohab Safey El Din */
 
 #include<flint/fmpz.h>
+#include "../neogb/gmp_u64.h"
 #include "streams.h"
 
 #define GL_NBCHECK 2
@@ -1567,7 +1568,7 @@ static inline void gl_incremental_dlift_crt(gl_gb_modpoly_t modgbs, gl_data_lift
                                          int thrds){
 
   /* all primes are assumed to be good primes */
-  mpz_mul_ui(prod_p[0], mod_p[0], modgbs->primes[modgbs->nprimes - 1 ]);
+  mpz_mul_u64(prod_p[0], mod_p[0], modgbs->primes[modgbs->nprimes - 1 ]);
   for(int32_t k = dlift->lstart; k <= dlift->lend; k++){
       if(modgbs->modpolys[k]->len){
         uint64_t c = modgbs->wide ?
@@ -1590,7 +1591,7 @@ static inline void gl_incremental_dlift_crt_full(gl_gb_modpoly_t modgbs, gl_data
 
   mp_limb_t newprime = modgbs->primes[modgbs->nprimes - 1 ];
   /* all primes are assumed to be good primes */
-  mpz_mul_ui(prod_p, mod_p, newprime);
+  mpz_mul_u64(prod_p, mod_p, newprime);
   for(int32_t k = dl->S; k < dl->end; k++){
       if(modgbs->modpolys[k]->len){
         uint64_t c = modgbs->wide ?
@@ -1873,7 +1874,7 @@ static int lift_poly_mr(gl_gb_modpoly_t modgbs, gl_data_lift_t dl, const int32_t
   /* the lcm of the witness denominators is the first guess */
   mpz_set(sc->d, dl->cden[k]);
   for(uint32_t i = 0; i < np; i++){
-    dmod[i] = mpz_fdiv_ui(sc->d, pr[i]);
+    dmod[i] = mpz_fdiv_u64(sc->d, pr[i]);
     dmods[i] = shoup_mu(pr[i], dmod[i]);
   }
   gl_set_recdata_guess(sc->rd, mod_p, sc->d);
@@ -1911,7 +1912,7 @@ static int lift_poly_mr(gl_gb_modpoly_t modgbs, gl_data_lift_t dl, const int32_t
         const uint64_t c = modgbs->wide ?
           MODCF64(pol[0], l, i + 1) : (uint64_t)GL_MODCF(pol[0], l, i + 1);
         const uint64_t r = shoup_mod_mul(dmod[i], dmods[i], c, p);
-        const uint64_t xm = mpz_fdiv_ui(*x, p);
+        const uint64_t xm = mpz_fdiv_u64(*x, p);
         uint64_t v = r >= xm ? r - xm : r + (p - xm);
         v = shoup_mod_mul(pinv[i], pinvs[i], v, p);
         if(i > 0 && (v == 0 || v == p - 1)){
@@ -1925,7 +1926,7 @@ static int lift_poly_mr(gl_gb_modpoly_t modgbs, gl_data_lift_t dl, const int32_t
         }
         if(i < npp - 1){
           if(v != 0){
-            mpz_addmul_ui(*x, pp[i], v);
+            mpz_addmul_u64(*x, pp[i], v);
           }
         }
         else{
@@ -1933,9 +1934,9 @@ static int lift_poly_mr(gl_gb_modpoly_t modgbs, gl_data_lift_t dl, const int32_t
             mpz_set(*P, pp[i]);
           }
           if(v != 0){
-            mpz_addmul_ui(*x, *P, v);
+            mpz_addmul_u64(*x, *P, v);
           }
-          mpz_mul_ui(*P, *P, p);
+          mpz_mul_u64(*P, *P, p);
         }
         if(sgn >= 0 && bits >= 60){
           /* the digits from the start of the run on are p_j - 1:
@@ -1962,7 +1963,7 @@ static int lift_poly_mr(gl_gb_modpoly_t modgbs, gl_data_lift_t dl, const int32_t
     if(mpz_cmp_ui(sc->rden, 1)){
       mpz_mul(sc->d, sc->d, sc->rden);
       for(uint32_t i = 0; i < np; i++){
-        dmod[i] = mpz_fdiv_ui(sc->d, pr[i]);
+        dmod[i] = mpz_fdiv_u64(sc->d, pr[i]);
         dmods[i] = shoup_mu(pr[i], dmod[i]);
       }
       gl_set_recdata_guess(sc->rd, mod_p, sc->d);
@@ -2034,9 +2035,9 @@ static inline int crt_ratrecon_lift_modgbs_mr(gl_gb_modpoly_t modgbs, gl_data_li
     if(i < npp){
       mpz_init_set(pp[i], P);
     }
-    pinv[i] = mod_p_inverse_64((int64_t)mpz_fdiv_ui(P, pr[i]), (int64_t)pr[i]);
+    pinv[i] = mod_p_inverse_64((int64_t)mpz_fdiv_u64(P, pr[i]), (int64_t)pr[i]);
     pinvs[i] = shoup_mu(pr[i], pinv[i]);
-    mpz_mul_ui(P, P, pr[i]);
+    mpz_mul_u64(P, P, pr[i]);
   }
   if(np < npp){
     mpz_init_set(pp[np], P);
@@ -2154,10 +2155,10 @@ static inline int crt_ratrecon_lift_modgbs_mr(gl_gb_modpoly_t modgbs, gl_data_li
 
 /* returns (coef == num / den mod prime) */
 static inline int gl_verif_coef(mpz_t num, mpz_t den, uint64_t prime, uint64_t coef){
-  uint64_t lc = mpz_fdiv_ui(den, prime);
+  uint64_t lc = mpz_fdiv_u64(den, prime);
   lc = mod_p_inverse_64((int64_t)lc, (int64_t)prime);
 
-  uint64_t c = mpz_fdiv_ui(num, prime);
+  uint64_t c = mpz_fdiv_u64(num, prime);
   c = mul_mod_64(c, lc, prime);
 
   return (c==coef);
@@ -2171,11 +2172,11 @@ static inline int verif_lifted_poly(gl_gb_modpoly_t modgbs, gl_modpolys_t *pol,
                                     const uint32_t np){
   const mp_limb_t prime = modgbs->primes[np];
   /* all coefficients share the denominator lm */
-  uint64_t ilc = mpz_fdiv_ui(pol[0]->lm, prime);
+  uint64_t ilc = mpz_fdiv_u64(pol[0]->lm, prime);
   ilc = mod_p_inverse_64((int64_t)ilc, (int64_t)prime);
   const uint64_t ilcs = shoup_mu(prime, ilc);
   for(int32_t c = 0; c < pol[0]->len; c++){
-    uint64_t v = mpz_fdiv_ui(pol[0]->cf_qq[c], prime);
+    uint64_t v = mpz_fdiv_u64(pol[0]->cf_qq[c], prime);
     v = shoup_mod_mul(ilc, ilcs, v, prime);
     if(v != (modgbs->wide ?
              MODCF64(pol[0], c, np) :
@@ -2537,9 +2538,9 @@ static void gl_reset_learning_data(mstrace_t msd, md_t *st){
  * that the result fits in an unsigned long */
 static uint64_t next_prime_64(uint64_t n){
   mpz_t p;
-  mpz_init_set_ui(p, n);
+  mpz_init_set_u64(p, n);
   mpz_nextprime(p, p);
-  const uint64_t ret = mpz_get_ui(p);
+  const uint64_t ret = mpz_get_u64(p);
   mpz_clear(p);
   return ret;
 }
@@ -2548,7 +2549,7 @@ static uint64_t next_prime_64(uint64_t n){
  * fc; same as is_lucky_prime_ui, but for 64-bit primes */
 static int is_lucky_prime_u64(uint64_t fc, const bs_t *bs){
   mpz_t p;
-  mpz_init_set_ui(p, fc);
+  mpz_init_set_u64(p, fc);
   const int ret = is_lucky_prime(p, bs);
   mpz_clear(p);
   return ret;

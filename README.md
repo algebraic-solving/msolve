@@ -29,6 +29,10 @@ this.
 
 See the INSTALL file. At the moment, `msolve` does not support 32 bit architectures.
 
+For a local build optimized for the build machine, run
+`./configure CFLAGS="-O2 -march=native"`. Omit `-march=native` when building
+binaries for other machines; use the intended compiler target instead.
+
 On x86 CPUs `msolve` is compiled with `-Wa,-mbranches-within-32B-boundaries`
 if the assembler supports this option, i.e. with GNU binutils 2.34 or newer.
 It aligns jumps to 32 byte boundaries, which avoids a slowdown of up to

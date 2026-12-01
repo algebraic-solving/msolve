@@ -2,7 +2,7 @@ lib_LTLIBRARIES 			= libmsolve.la
 libmsolve_la_SOURCES 	= libmsolve.c
 libmsolve_ladir				=	$(includedir)/msolve/msolve
 libmsolve_la_HEADERS	= msolve-data.h msolve-version.h msolve.h 
-libmsolve_la_CFLAGS		= $(SIMD_FLAGS) $(CPUEXT_FLAGS) $(BRANCH_ALIGN_FLAGS) $(OPENMP_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare
+libmsolve_la_CFLAGS		= $(BRANCH_ALIGN_FLAGS) $(OPENMP_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare
 libmsolve_la_LDFLAGS	= -version-info $(LT_VERSION)
 libmsolve_la_LIBADD		=	../usolve/libusolve.la ../fglm/libfglm.la ../neogb/libneogb.la
 
@@ -16,12 +16,14 @@ EXTRA_DIST	=	  msolve-data.h \
 								linear.c \
 								lifting.c \
 								lifting-gb.c \
+								lifting-gb-sig.c \
 								separating.c \
 								splitting.c \
 								relations.c \
 								univariate.c \
 								hensel.c \
 								boolean-zeros.c \
+								lifting-lexgb.c \
 								iofiles.c \
 								msolve.c \
 								primes.c \

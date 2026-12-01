@@ -19,7 +19,17 @@
  * Mohab Safey El Din */
 
 #include<flint/fmpz.h>
+#include<flint/fmpz_vec.h>
+#include<flint/fmpz_mat.h>
+#include<flint/fmpz_lll.h>
+#include "config.h"
+#include <inttypes.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+#include <pthread.h>
 #include "streams.h"
+#include "../neogb/gmp_u64.h"
 
 #define NBCHECK 2
 /* number of bits of slack kept in rational reconstruction bounds */
@@ -27,36 +37,26 @@
 /* witnesses are reconstructed every rr primes, rr being the largest
    power of 2 <= nprimes / RR_PERIOD_DIV */
 #define RR_PERIOD_DIV 128
-/* the time of CRT in the lifting of the coefficients is taken for one
-   coefficient in LIFT_TIME_STEP */
-#define LIFT_TIME_STEP 64
-/* a trace of a signature-based run is replaced by a trace learned by F4
-   once its applications took SIG_RELEARN times its learning */
-#define SIG_RELEARN 2
-/* The wide primes of the application phase lie in [2^b, 2^(b+1)): the
-   traces of F4 are applied at primes below 2^52 by vector kernels, see
-   la_ff_64.c, so b = F4_WIDE_BITS for them; the traces of the
-   signature-based F4 are applied by the same scalar arithmetic at all
-   primes below 2^62, so b = SIG_WIDE_BITS for them, unless most of their
-   rows are reduced in bands, which use these vector kernels, too, see
-   sig_record_banded(). */
-#define F4_WIDE_BITS  51
-#define SIG_WIDE_BITS 61
-/* wide primes are taken if the trace is applied at one in less than
-   WIDE_FACTOR(b) times the time at a ~31-bit prime: they give about b/30
-   times the bits */
-#define WIDE_FACTOR(b) (0.94 * (b) / 30)
-
-/* lifting of the polynomials whose witness coefficients are lifted, see
-   the option --gb-lifting: 0 by multi-modular CRT and rational
-   reconstruction of each coefficient, 1 by the mixed radix digits of the
-   coefficients times their common denominator (default) */
-int32_t msolve_gb_lifting = 1;
-/* number of products of the first primes kept by this lifting (their
-   memory grows with the square of their number) */
-#define MR_PRODUCTS 2048
-/* number of primes from which on this lifting uses a product tree */
-#define MR_COMB 256
+/* Witness coefficients of a polynomial reconstructed simultaneously by LLL
+   (see lll_witnesses): at most LLL_WIT_K of them, attempts are made once
+   at least LLL_WIT_START primes are used, then each time the number of
+   primes has grown by LLL_WIT_GROWTH percent */
+#define LLL_WIT_K 8
+#define LLL_WIT_START 8
+#define LLL_WIT_GROWTH 5
+/* number of witnesses when no denominator is guessed: LLL is much more
+   expensive on these lattices, whose first column is not scaled */
+#define LLL_WIT_K1 4
+/* LLL without guess is only tried when, for some lifted polynomial, at
+   least this share of the bits of the denominator of the previous one does
+   not divide its own */
+#define LLL_WIT_INFL 0.125
+/* the estimated cost of the calls to LLL is kept below LLL_WIT_BUDGET
+   percent of the estimated cost of the primes used */
+#define LLL_WIT_BUDGET 10
+/* bits kept below the guessed denominator in the lattices of
+   lll_common_den */
+#define LLL_TRUNC_SLACK 64
 #ifndef MIN
 #define MIN(x, y) ((x) > (y) ? (y) : (x))
 #endif
@@ -66,18 +66,18 @@ int32_t msolve_gb_lifting = 1;
 
 typedef struct{
   uint32_t len; /* length of the encoded polynomial */
-  /* Coefficients modulo several primes, stored as one contiguous block of
-   * len * alloc entries in prime-major order: the coefficient of index j
-   * modulo the k-th prime is cf_32[k * len + j] (use MODCF below).
-   * Adding primes only grows the block at its end, and each new prime
-   * fills one contiguous row.
+  /* Coefficients modulo several primes, stored prime by prime: cf_32[k]
+   * is the row of the len coefficients modulo the k-th prime, so that the
+   * coefficient of index j modulo the k-th prime is cf_32[k][j] (use MODCF
+   * below). The rows of consecutive primes are allocated together, by
+   * blocks starting at the primes modgbs->blk[] (see gb_modpoly_realloc):
+   * adding primes allocates a new block and never copies the rows already
+   * stored.
    * Warning: this is free-ed dynamically (and set to NULL) as soon as the
-   * polynomial has been lifted and checked. */
-  uint32_t *cf_32;
-  /* 64-bit residues, same layout as cf_32; only used when the lifting walks
-   * wide application primes (modgbs->wide). When it is allocated the
-   * former cf_32 images have been migrated into it (and cf_32 freed). */
-  uint64_t *cf_64;
+   * polynomial has been lifted and checked (see modpoly_free_images). */
+  uint32_t **cf_32;
+  /* same, used instead of cf_32 when the primes have more than 32 bits */
+  uint64_t **cf_u64;
   /* len integer numerators of the lifted coefficients; they all share the
    * common denominator lm (hence the polynomial is lm * LM + sum cf_qq[j]*m_j
    * up to the order of the terms). */
@@ -88,21 +88,27 @@ typedef struct{
 typedef modpolys_struct modpolys_t[1];
 
 /* coefficient of index j of polynomial p modulo the k-th prime */
-#define MODCF(p, j, k) ((p)->cf_32[(size_t)(k) * (p)->len + (j)])
-/* same coefficient when the images are stored wide (64-bit primes) */
-#define MODCF64(p, j, k) ((p)->cf_64[(size_t)(k) * (p)->len + (j)])
+#define MODCF(p, j, k) ((p)->cf_u64 != NULL                         \
+                        ? (p)->cf_u64[k][j]                          \
+                        : (uint64_t)(p)->cf_32[k][j])
+/* nonzero while the modular images of polynomial p are stored */
+#define HAS_MODCF(p) ((p)->cf_32 != NULL || (p)->cf_u64 != NULL)
 
 typedef struct {
   uint32_t alloc; /* alloc -> max number of primes */
   uint32_t nprimes; /* number of primes */
   mp_limb_t *primes; /* array of prime numbers encoded with uint64_t to ensure
                        compatibility with flint */
+  mp_limb_t *pinvs; /* their inverses for n_mulmod2_preinv */
+  int wide; /* 1 if the primes have more than 32 bits (images in cf_u64) */
+  uint32_t *blk; /* the rows of the modular images are allocated by blocks of
+                    consecutive primes, starting at the primes blk[0] = 0 <
+                    blk[1] < .. < blk[nblk-1] (the same for all
+                    polynomials) */
+  uint32_t nblk;
   mp_limb_t *cf_64; /* array of length equal to number of primes which will be used
                     to copy coefficients (hence ensuring compatibility with
                     flint) */
-  /* whether modular images are stored wide (64-bit primes): the per-poly
-   * residues then live in modpolys[i]->cf_64 instead of cf_32 */
-  int wide;
   uint32_t ld; /* number of polynomials */
   int nv; /* number of variables */
   int32_t *ldm; /* lead monomials */
@@ -116,10 +122,19 @@ typedef gb_modpoly_array_struct gb_modpoly_t[1];
 
 #define NEWGBLIFT 1
 
+/* F4 computes with 64 bit integers modulo primes of at least 31 bits (see
+   set_ff_bits), the modular images are then stored in cf_u64 */
+#define GB_PRIME_IS_WIDE(p) ((uint64_t)(p) >= ((uint64_t)1 << 31))
+
 
 typedef struct{
   int32_t npol; /* number of polynomials to be lifted */
   int32_t rr; /* number of primes before activating rational reconstruction */
+  int64_t nall; /* number of primes whose trace has been applied, bad ones
+                   included (see witness_attempt_due) */
+  int32_t rr_next; /* with batches of primes, number of primes of the next
+                      attempt of reconstructing the witnesses after an
+                      attempt without progress (see rr_next_attempt) */
   int32_t nsteps; /* number of steps for lifting GB (per degree) */
   int32_t *steps; /* array of length nsteps ; the sum of the entries should
                      equal npol */
@@ -142,6 +157,8 @@ typedef struct{
   int *check1; /* tells whether lifted data are ok with one more prime */
   int *check2; /* tells whether lifted data are ok with two more primes */
   int32_t S;
+  int32_t V; /* the CRTs of the witness coefficients are up to date for the
+                polynomials of index S <= k < V (see witness_crt_window) */
   int32_t *coef2; /* second witness coefficient */
   mpz_t *crt2;
   mpz_t *num2;
@@ -152,7 +169,20 @@ typedef struct{
   mpz_t *crt3;
   mpz_t *num3;
   mpz_t *den3;
-  int nthrds; /* threads lifting the polynomials */
+  int32_t *lwit; /* indices of the LLL witnesses, LLL_WIT_K per polynomial */
+  int *nlwit; /* number of LLL witnesses of each polynomial */
+  int nthreads; /* number of threads for the CRT of the coefficients */
+  int batch; /* number of primes of a batch, computed in parallel */
+  int32_t lll_next; /* number of primes of the next LLL attempt */
+  int32_t lll_fnext; /* same for the full lifting (see lll_full_block) */
+  int32_t lll_ntries; /* number of calls to LLL */
+  int32_t lll_nsucc; /* number of candidates found by LLL */
+  double lll_time; /* elapsed time spent in lll_witnesses */
+  double lll_cost; /* estimated cost of the calls to LLL (see
+                      lll_witnesses_cost) */
+  double infl; /* largest share of the bits of the denominator of a lifted
+                  polynomial which do not divide the denominator of the
+                  next one (see lll_update_inflation) */
 } data_lift_struct;
 
 typedef data_lift_struct data_lift_t[1];
@@ -162,11 +192,13 @@ static inline void data_lift_init(data_lift_t dl,
                                   int32_t npol,
                                   int32_t *steps, int32_t nsteps){
   dl->npol = npol;
-  dl->nthrds = 1;
   dl->rr = 1;
+  dl->nall = 0;
+  dl->rr_next = 0;
   dl->lstart = 0;
   dl->nsteps = nsteps;
   dl->S = 0;
+  dl->V = 0;
   mpz_init_set_ui(dl->pgden, 1);
   int32_t i;
 
@@ -216,7 +248,17 @@ static inline void data_lift_init(data_lift_t dl,
     mpz_init(dl->num3[i]);
     mpz_init(dl->den3[i]);
   }
-
+  dl->lwit = calloc((size_t)npol * LLL_WIT_K, sizeof(int32_t));
+  dl->nlwit = calloc(npol, sizeof(int));
+  dl->nthreads = 1;
+  dl->batch = 1;
+  dl->lll_next = LLL_WIT_START;
+  dl->lll_fnext = LLL_WIT_START;
+  dl->lll_ntries = 0;
+  dl->lll_nsucc = 0;
+  dl->lll_time = 0;
+  dl->lll_cost = 0;
+  dl->infl = 0;
 }
 
 static inline void data_lift_clear(data_lift_t dl){
@@ -261,20 +303,78 @@ static inline void data_lift_clear(data_lift_t dl){
   free(dl->num3);
   free(dl->den3);
   free(dl->coef3);
+  free(dl->lwit);
+  free(dl->nlwit);
 
 }
 
+
+/* allocates, as one block, the rows of the modular images of pol modulo
+ * the primes of index k0 <= k < k1, the arrays of rows having room for
+ * alloc primes */
+static inline void modpoly_alloc_rows(modpolys_struct *pol,
+                                      const uint32_t k0, const uint32_t k1,
+                                      const uint32_t alloc, const int wide){
+  const size_t len = pol->len;
+  if(wide){
+    pol->cf_u64 = (uint64_t **)realloc(pol->cf_u64, alloc * sizeof(uint64_t *));
+    uint64_t *b = (uint64_t *)malloc(len * (k1 - k0) * sizeof(uint64_t));
+    if(pol->cf_u64 == NULL || b == NULL){
+      fprintf(ERRSTREAM, "Problem when allocating modgbs (cfs_pol)\n");
+      exit(1);
+    }
+    for(uint32_t k = k0; k < k1; k++){
+      pol->cf_u64[k] = b + (k - k0) * len;
+    }
+  }
+  else{
+    pol->cf_32 = (uint32_t **)realloc(pol->cf_32, alloc * sizeof(uint32_t *));
+    uint32_t *b = (uint32_t *)malloc(len * (k1 - k0) * sizeof(uint32_t));
+    if(pol->cf_32 == NULL || b == NULL){
+      fprintf(ERRSTREAM, "Problem when allocating modgbs (cfs_pol)\n");
+      exit(1);
+    }
+    for(uint32_t k = k0; k < k1; k++){
+      pol->cf_32[k] = b + (k - k0) * len;
+    }
+  }
+}
+
+/* frees the modular images of pol, whose rows are allocated by the blocks
+ * starting at the primes blk[0], .., blk[nblk-1] */
+static inline void modpoly_free_images(modpolys_struct *pol,
+                                       const uint32_t *blk,
+                                       const uint32_t nblk){
+  if(pol->cf_32 != NULL){
+    for(uint32_t b = 0; b < nblk; b++){
+      free(pol->cf_32[blk[b]]);
+    }
+    free(pol->cf_32);
+    pol->cf_32 = NULL;
+  }
+  if(pol->cf_u64 != NULL){
+    for(uint32_t b = 0; b < nblk; b++){
+      free(pol->cf_u64[blk[b]]);
+    }
+    free(pol->cf_u64);
+    pol->cf_u64 = NULL;
+  }
+}
 
 static inline void gb_modpoly_init(gb_modpoly_t modgbs,
                                    uint32_t alloc, int32_t *lens,
                                    bs_t *bs,
                                    int nv, uint32_t ld,
                                    int32_t *lm,
-                                   md_t *st){
+                                   md_t *st, const int wide){
   modgbs->alloc = alloc;
   modgbs->nprimes = 0;
-  modgbs->wide = 0;
+  modgbs->wide = wide;
+  modgbs->blk = (uint32_t *)malloc(sizeof(uint32_t));
+  modgbs->blk[0] = 0;
+  modgbs->nblk = 1;
   modgbs->primes = (mp_limb_t *)calloc(alloc, sizeof(mp_limb_t));
+  modgbs->pinvs = (mp_limb_t *)calloc(alloc, sizeof(mp_limb_t));
   modgbs->cf_64 = (mp_limb_t *)calloc(alloc, sizeof(mp_limb_t));
   modgbs->ld = ld;
   modgbs->nv = nv;
@@ -303,16 +403,12 @@ static inline void gb_modpoly_init(gb_modpoly_t modgbs,
   }
   for(uint32_t i = 0; i < ld; i++){
     modgbs->modpolys[i]->len = lens[i];
+    modgbs->modpolys[i]->cf_32 = NULL;
+    modgbs->modpolys[i]->cf_u64 = NULL;
+    modgbs->modpolys[i]->cf_qq = NULL;
     if(lens[i] > 0){
-      modgbs->modpolys[i]->cf_32 = (uint32_t *)calloc((size_t)lens[i] * alloc,
-                                                      sizeof(uint32_t));
-      modgbs->modpolys[i]->cf_64 = NULL;
+      modpoly_alloc_rows(modgbs->modpolys[i], 0, alloc, alloc, wide);
       modgbs->modpolys[i]->cf_qq = (mpz_t *)malloc(sizeof(mpz_t)*lens[i]);
-    }
-    else{
-      modgbs->modpolys[i]->cf_32 = NULL;
-      modgbs->modpolys[i]->cf_64 = NULL;
-      modgbs->modpolys[i]->cf_qq = NULL;
     }
     for(uint32_t j = 0; j < lens[i]; j++){
       mpz_init(modgbs->modpolys[i]->cf_qq[j]);
@@ -324,7 +420,7 @@ static inline void gb_modpoly_init(gb_modpoly_t modgbs,
 
 
 /* Makes room for newalloc more primes. Polynomials whose modular data have
- * already been free-ed (cf_32 == NULL) are skipped. */
+ * already been free-ed (see HAS_MODCF) are skipped. */
 static inline void gb_modpoly_realloc(gb_modpoly_t modgbs,
                                       uint32_t newalloc){
 
@@ -342,6 +438,13 @@ static inline void gb_modpoly_realloc(gb_modpoly_t modgbs,
   for(uint32_t i = oldalloc; i < modgbs->alloc; i++){
     modgbs->primes[i] = 0;
   }
+  mp_limb_t *newpinvs = (mp_limb_t *)realloc(modgbs->pinvs,
+                                           modgbs->alloc * sizeof(mp_limb_t));
+  if(newpinvs == NULL){
+    fprintf(ERRSTREAM, "Problem when reallocating modgbs (primes)\n");
+    exit(1);
+  }
+  modgbs->pinvs = newpinvs;
 
   mp_limb_t *ncf_64 = (mp_limb_t *)realloc(modgbs->cf_64,
                                          modgbs->alloc * sizeof(mp_limb_t));
@@ -353,42 +456,47 @@ static inline void gb_modpoly_realloc(gb_modpoly_t modgbs,
   for(uint32_t i = oldalloc; i < modgbs->alloc; i++){
     modgbs->cf_64[i] = 0;
   }
+  /* the rows of the new primes are a new block: the rows already stored
+     are neither copied nor moved */
+  modgbs->blk = (uint32_t *)realloc(modgbs->blk,
+                                    (modgbs->nblk + 1) * sizeof(uint32_t));
+  modgbs->blk[modgbs->nblk++] = oldalloc;
   for(uint32_t i = 0; i < modgbs->ld; i++){
-    const size_t len = modgbs->modpolys[i]->len;
-    if(modgbs->wide){
-      /* images of already lifted polys are gone (cf_64 == NULL) */
-      if(modgbs->modpolys[i]->cf_64 == NULL || len == 0){
-        continue;
-      }
-      uint64_t *newcfs_pol = (uint64_t *)realloc(modgbs->modpolys[i]->cf_64,
-                                                 len * modgbs->alloc * sizeof(uint64_t));
-      if(newcfs_pol == NULL){
-        fprintf(ERRSTREAM, "Problem when reallocating modgbs (cfs_pol)\n");
-        exit(1);
-      }
-      /* prime-major storage: the new primes are appended at the end */
-      memset(newcfs_pol + len * oldalloc, 0,
-             len * (modgbs->alloc - oldalloc) * sizeof(uint64_t));
-      modgbs->modpolys[i]->cf_64 = newcfs_pol;
+    if(!HAS_MODCF(modgbs->modpolys[i]) || modgbs->modpolys[i]->len == 0){
+      continue;
     }
-    else{
-      if(modgbs->modpolys[i]->cf_32 == NULL || len == 0){
-        continue;
-      }
-      uint32_t *newcfs_pol = (uint32_t *)realloc(modgbs->modpolys[i]->cf_32,
-                                                 len * modgbs->alloc * sizeof(uint32_t));
-      if(newcfs_pol == NULL){
-        fprintf(ERRSTREAM, "Problem when reallocating modgbs (cfs_pol)\n");
-        exit(1);
-      }
-      /* prime-major storage: the new primes are appended at the end */
-      memset(newcfs_pol + len * oldalloc, 0,
-             len * (modgbs->alloc - oldalloc) * sizeof(uint32_t));
-      modgbs->modpolys[i]->cf_32 = newcfs_pol;
-    }
+    modpoly_alloc_rows(modgbs->modpolys[i], oldalloc, modgbs->alloc,
+                       modgbs->alloc, modgbs->wide);
   }
 }
 
+/* stores the modular images on 64 bits, so that primes of more than 32
+   bits can be used for the next images */
+static inline void gb_modpoly_widen(gb_modpoly_t modgbs){
+  if(modgbs->wide){
+    return;
+  }
+  for(uint32_t i = 0; i < modgbs->ld; i++){
+    modpolys_struct *pol = modgbs->modpolys[i];
+    if(pol->cf_32 == NULL){
+      continue;
+    }
+    /* the images are copied into a single block */
+    modpoly_alloc_rows(pol, 0, modgbs->alloc, modgbs->alloc, 1);
+    for(uint32_t k = 0; k < modgbs->alloc; k++){
+      for(uint32_t j = 0; j < pol->len; j++){
+        pol->cf_u64[k][j] = pol->cf_32[k][j];
+      }
+    }
+    uint64_t **c = pol->cf_u64;
+    pol->cf_u64 = NULL;
+    modpoly_free_images(pol, modgbs->blk, modgbs->nblk);
+    pol->cf_u64 = c;
+  }
+  modgbs->blk[0] = 0;
+  modgbs->nblk = 1;
+  modgbs->wide = 1;
+}
 
 static inline void display_gbmodpoly_cf_32(FILE *file,
                                      gb_modpoly_t modgbs){
@@ -396,36 +504,28 @@ static inline void display_gbmodpoly_cf_32(FILE *file,
   fprintf(file, "nprimes = %d\n", modgbs->nprimes);
   fprintf(file, "primes = [");
   for(uint32_t i = 0; i < modgbs->alloc-1; i++){
-    fprintf(file, "%lu, ", (unsigned long)modgbs->primes[i]);
+    fprintf(file, "%" PRIu64 ", ", (uint64_t)modgbs->primes[i]);
   }
-  fprintf(file, "%lu]\n", (unsigned long)modgbs->primes[modgbs->alloc -1]);
+  fprintf(file, "%" PRIu64 "]\n", (uint64_t)modgbs->primes[modgbs->alloc -1]);
   fprintf(file, "numpolys = %d\n", modgbs->ld);
   fprintf(file, "[\n");
   for(uint32_t i = 0; i < modgbs->ld; i++){
     uint32_t len = modgbs->modpolys[i]->len;
     fprintf(file, "[%d, ", len);
-    if((modgbs->wide ?
-        (const void *)modgbs->modpolys[i]->cf_64 :
-        (const void *)modgbs->modpolys[i]->cf_32) == NULL){
+    if(!HAS_MODCF(modgbs->modpolys[i])){
       fprintf(file, "(lifted)],\n");
       continue;
     }
     for(uint32_t j = 0; j < len; j++){
       fprintf(file, "[");
       for(uint32_t k = 0; k < modgbs->alloc-1; k++){
-        fprintf(file, "%lu, ", (unsigned long)(modgbs->wide ?
-                    MODCF64(modgbs->modpolys[i], j, k) :
-                    (uint64_t)MODCF(modgbs->modpolys[i], j, k)));
+        fprintf(file, "%" PRIu64 ", ", (uint64_t)MODCF(modgbs->modpolys[i], j, k));
       }
       if(j < len - 1){
-        fprintf(file, "%lu], ", (unsigned long)(modgbs->wide ?
-                    MODCF64(modgbs->modpolys[i], j, modgbs->alloc-1) :
-                    (uint64_t)MODCF(modgbs->modpolys[i], j, modgbs->alloc-1)));
+        fprintf(file, "%" PRIu64 "], ", (uint64_t)MODCF(modgbs->modpolys[i], j, modgbs->alloc-1));
       }
       else{
-        fprintf(file, "%lu]\n", (unsigned long)(modgbs->wide ?
-                    MODCF64(modgbs->modpolys[i], j, modgbs->alloc-1) :
-                    (uint64_t)MODCF(modgbs->modpolys[i], j, modgbs->alloc-1)));
+        fprintf(file, "%" PRIu64 "]\n", (uint64_t)MODCF(modgbs->modpolys[i], j, modgbs->alloc-1));
       }
     }
     fprintf(file, "],\n");
@@ -433,226 +533,214 @@ static inline void display_gbmodpoly_cf_32(FILE *file,
   fprintf(file, "]:\n");
 }
 
-/* writes the pos-th polynomial of modgbs: if head is set its leading term,
-   then its terms of the indices i with lo < i <= hi in the loop below,
-   i.e. 0 <= lo <= hi <= len for all its other terms */
-static inline void display_modpoly_part(FILE *file,
-                                        gb_modpoly_t modgbs,
-                                        int32_t pos,
-                                        data_gens_ff_t *gens,
-                                        const len_t lo,
-                                        const len_t hi,
-                                        const int head){
+/* growable character buffer, used to format polynomials in memory */
+typedef struct{
+  char *s;
+  size_t len;
+  size_t cap;
+} strbuf_t;
 
-  if(head){
-    if(modgbs->modpolys[pos]->len == 0){
-      display_monomial_single(file, gens, pos, &modgbs->ldm);
-      return;
-    }
-    if(mpz_cmp_ui(modgbs->modpolys[pos]->lm, 1) != 0){
-      mpz_out_str_10(file, modgbs->modpolys[pos]->lm);
-      fprintf(file, "*");
-    }
-    display_monomial_single(file, gens, pos, &modgbs->ldm);
+static inline void strbuf_put(strbuf_t *b, const char *s, const size_t n){
+  if(b->len + n > b->cap){
+    b->cap = MAX(2 * b->cap, b->len + n);
+    b->s = (char *)realloc(b->s, b->cap);
   }
-  if(hi <= lo){
-    return;
+  memcpy(b->s + b->len, s, n);
+  b->len += n;
+}
+
+static inline void strbuf_puts(strbuf_t *b, const char *s){
+  strbuf_put(b, s, strlen(s));
+}
+
+/* appends the monomial of exponent vector ev (variables separated by *) */
+static inline void strbuf_monomial(strbuf_t *b, const exp_t *ev,
+                                   const int *evi, const len_t nv,
+                                   const data_gens_ff_t *gens){
+  int star = 0;
+  for(len_t k = 0; k < nv; ++k){
+    if(ev[evi[k]] == 0){
+      continue;
+    }
+    if(star){
+      strbuf_put(b, "*", 1);
+    }
+    strbuf_puts(b, gens->vnames[k]);
+    if(ev[evi[k]] > 1){
+      char e[16];
+      strbuf_put(b, e, snprintf(e, sizeof(e), "^%u", (unsigned)ev[evi[k]]));
+    }
+    star = 1;
   }
+}
 
-  len_t i, k;
-  hm_t *hm    = NULL;
-  /* modgbs->hm[pos] is the copy of the monomials of the pos-th element
-   * (see gb_modpoly_init), hence it is indexed by pos, not by lmps[pos] */
-  hm  = modgbs->hm[pos]+OFFSET;
+/* appends the decimal string of the coefficient c, converted by FLINT as
+ * mpz_out_str_10 (see iofiles.c) */
+static inline void strbuf_coef(strbuf_t *b, const mpz_t c){
+  fmpz_t f;
+  fmpz_init_set_readonly(f, c);
+  char *str = fmpz_get_str(NULL, 10, f);
+  fmpz_clear_readonly(f);
+  strbuf_puts(b, str);
+  flint_free(str);
+}
 
+/* appends the terms of index hi, hi-1, .., lo of the pos-th polynomial
+ * (the terms following its leading monomial have the indices len-1, .., 0,
+ * where len is the length of the polynomial) */
+static void format_modpoly_terms(strbuf_t *b, gb_modpoly_t modgbs,
+                                 const int32_t pos,
+                                 const data_gens_ff_t *gens,
+                                 const int64_t hi, const int64_t lo){
   ht_t *ht = modgbs->bht;
   const len_t nv  = ht->nv;
   const len_t ebl = ht->ebl;
   const len_t evl = ht->evl;
-
-  int *evi    =   (int *)malloc((unsigned long)(ht->nv + 1) * sizeof(int));
-  if (ebl == 0) {
-    for (i = 1; i < evl; ++i) {
-      evi[i-1]    =   i;
+  int evi[nv + 1];
+  len_t i;
+  if(ebl == 0){
+    for(i = 1; i < evl; ++i){
+      evi[i-1] = i;
     }
   } else {
-    for (i = 1; i < ebl; ++i) {
-      evi[i-1]    =   i;
+    for(i = 1; i < ebl; ++i){
+      evi[i-1] = i;
     }
-    for (i = ebl+1; i < evl; ++i) {
-      evi[i-2]    =   i;
+    for(i = ebl+1; i < evl; ++i){
+      evi[i-2] = i;
     }
   }
-  len_t len = modgbs->modpolys[pos]->len + 1;
+  /* modgbs->hm[pos] is the copy of the monomials of the pos-th element
+   * (see gb_modpoly_init), hence it is indexed by pos, not by lmps[pos] */
+  const hm_t *hm = modgbs->hm[pos] + OFFSET;
+  const int64_t len = modgbs->modpolys[pos]->len + 1;
   /* once lifted, all coefficients are integers (common denominator is
-   * stored in lm), cf_qq[i] is the coefficient of index i; the terms are
-   * written through a buffer */
+   * stored in lm), cf_qq[i] is the coefficient of index i */
   mpz_t *cf = modgbs->modpolys[pos]->cf_qq;
-  obuf_t ob = {file, (char *)malloc(1 << 16), 0, 1 << 16};
-  for(i = hi; i > lo ; i--){
-    const len_t c = i - 1;
-    const int sg = mpz_sgn(cf[c]);
-    const exp_t * const e = ht->ev[hm[len-i]];
-    int deg = 0;
-    for (k = 0; k < nv; ++k) {
-      deg += e[evi[k]];
+  for(int64_t i = hi; i >= lo; i--){
+    const exp_t *ev = ht->ev[hm[len - i - 1]];
+    const int sgn = mpz_sgn(cf[i]);
+    if(sgn > 0){
+      strbuf_put(b, "+", 1);
     }
-    if(sg > 0){
-      ob_char(&ob, '+');
-    }
-    if(c == 0 && deg == 0){
-      /* the constant term */
-      ob_mpz(&ob, cf[c]);
-      continue;
-    }
-    const int one = mpz_cmpabs_ui(cf[c], 1) == 0;
-    //coef is -1
-    if(one && sg < 0){
-      ob_char(&ob, '-');
-    }
-    //coef is neither 1 nor -1
-    if(!one){
-      ob_mpz(&ob, cf[c]);
-      ob_char(&ob, '*');
-    }
-    if(sg != 0){
-      int star = 0;
-      for (k = 0; k < nv; ++k) {
-        if (e[evi[k]] == 0) {
-          continue;
-        }
-        if(star == 1){
-          ob_char(&ob, '*');
-        }
-        ob_put(&ob, gens->vnames[k], strlen(gens->vnames[k]));
-        if (e[evi[k]] > 1) {
-          ob_char(&ob, '^');
-          ob_u64(&ob, e[evi[k]]);
-        }
-        star = 1;
+    if(i == 0){
+      int deg = 0;
+      for(len_t k = 0; k < nv; ++k){
+        deg += ev[evi[k]];
+      }
+      if(deg == 0){
+        strbuf_coef(b, cf[0]);
+        break;
       }
     }
+    if(sgn == 0){
+      continue;
+    }
+    if(mpz_cmp_si(cf[i], -1) == 0){
+      strbuf_put(b, "-", 1);
+    }
+    else if(mpz_cmp_ui(cf[i], 1) != 0){
+      strbuf_coef(b, cf[i]);
+      strbuf_put(b, "*", 1);
+    }
+    strbuf_monomial(b, ev, evi, nv, gens);
   }
-  ob_flush(&ob);
-  free(ob.b);
-
-  free(evi);
 }
 
-static inline void display_modpoly(FILE *file,
-                                   gb_modpoly_t modgbs,
-                                   int32_t pos,
-                                   data_gens_ff_t *gens){
-  display_modpoly_part(file, modgbs, pos, gens, 0,
-                       modgbs->modpolys[pos]->len, 1);
+/* writes the leading coefficient and the leading monomial of the pos-th
+ * polynomial */
+static inline void display_modpoly_head(FILE *file, gb_modpoly_t modgbs,
+                                        const int32_t pos,
+                                        data_gens_ff_t *gens){
+  if(modgbs->modpolys[pos]->len > 0
+     && mpz_cmp_ui(modgbs->modpolys[pos]->lm, 1) != 0){
+    strbuf_t b = {NULL, 0, 0};
+    strbuf_coef(&b, modgbs->modpolys[pos]->lm);
+    fwrite(b.s, 1, b.len, file);
+    free(b.s);
+    fprintf(file, "*");
+  }
+  display_monomial_single(file, gens, pos, &modgbs->ldm);
 }
 
-/* a part of the output of display_gbmodpoly_cf_qq(): the terms lo < i <=
-   hi of the polynomial pos, see display_modpoly_part(), with its leading
-   term if head is set and followed by the separator if last is set */
+/* the terms are formatted in memory by chunks of at most OUT_CHUNK terms
+ * of a polynomial and about OUT_CHUNK_BYTES characters, by nthreads
+ * threads, OUT_BLOCK * nthreads chunks at a time, which are then written
+ * in order: this works for bases with many small polynomials as well as
+ * for bases with few large ones, and with coefficients of any size */
+#define OUT_CHUNK 256
+#define OUT_CHUNK_BYTES (1 << 16)
+#define OUT_BLOCK 4
+
 typedef struct{
-  int32_t pos;
-  len_t lo, hi;
-  int head, last;
-} out_part_t;
+  int32_t pos; /* index of the polynomial */
+  int64_t hi;  /* terms of index hi, .., lo (see format_modpoly_terms) */
+  int64_t lo;
+} out_chunk_t;
 
-/* the parts written at once by the threads of display_gbmodpoly_cf_qq(),
-   per thread, and the least estimated size of a part in bytes */
-#define OUT_CHUNK 16
-#define OUT_PART_MIN ((uint64_t)1 << 16)
-
-/* With several threads the basis is written in parts of about the same
-   size, estimated by the digits of the coefficients: large polynomials
-   are split into several parts, so that a few large polynomials, as for
-   bases in shape position, are written in parallel, too. The threads
-   write the parts of a chunk to streams in memory, then these go to file
-   in order. */
 static inline void display_gbmodpoly_cf_qq(FILE *file,
                                            gb_modpoly_t modgbs,
                                            data_gens_ff_t *gens,
-                                           const int nthrds){
+                                           const int nthreads){
   int32_t p = modgbs->ld ;
   if(p==0){
     fprintf(file, "[0]:\n");
     return;
   }
   fprintf(file, "[");
-  if(nthrds <= 1){
-    for(int i = 0; i < p-1; i++){
-      display_modpoly(file, modgbs, i, gens);
-      fprintf(file, ", \n");
-    }
-    display_modpoly(file, modgbs, p-1, gens);
-  }
-  else{
-    /* the estimated size of the output: the digits of each coefficient
-       and a few bytes for its monomial */
-    const uint64_t tb = 8 + 4 * (uint64_t)modgbs->bht->nv;
-    uint64_t tot = 0;
-    for(int32_t i = 0; i < p; i++){
-      const len_t l = modgbs->modpolys[i]->len;
-      for(len_t c = 0; c < l; c++){
-        tot += mpz_sizeinbase(modgbs->modpolys[i]->cf_qq[c], 10) + tb;
+  const int32_t nb = OUT_BLOCK * MAX(1, nthreads);
+  out_chunk_t *c = (out_chunk_t *)malloc(nb * sizeof(out_chunk_t));
+  strbuf_t *b = (strbuf_t *)calloc(nb, sizeof(strbuf_t));
+  int32_t pos = 0;
+  int64_t hi = (int64_t)modgbs->modpolys[0]->len - 1;
+  while(pos < p){
+    int32_t n = 0;
+    while(n < nb && pos < p){
+      /* number of terms of the chunk, from the size of its first
+       * coefficient (about 19.3 decimal digits per 64-bit limb) */
+      int64_t nt = OUT_CHUNK;
+      if(hi >= 0){
+        const size_t d = 20 * mpz_size(modgbs->modpolys[pos]->cf_qq[hi]) + 16;
+        nt = MAX(1, MIN(OUT_CHUNK, (int64_t)(OUT_CHUNK_BYTES / d)));
       }
-    }
-    uint64_t target = tot / ((uint64_t)nthrds * OUT_CHUNK);
-    if(target < OUT_PART_MIN){
-      target = OUT_PART_MIN;
-    }
-    /* the parts: the terms of a polynomial are written from i = len
-       down to i = 1, coefficient i-1 */
-    int64_t np = 0, sz = 2 * (int64_t)p + 16;
-    out_part_t *pt = (out_part_t *)malloc((size_t)sz * sizeof(out_part_t));
-    for(int32_t i = 0; i < p; i++){
-      const len_t l = modgbs->modpolys[i]->len;
-      len_t hi = l;
-      int head = 1;
-      uint64_t w = 0;
-      for(len_t t = l; t > 0; t--){
-        w += mpz_sizeinbase(modgbs->modpolys[i]->cf_qq[t-1], 10) + tb;
-        if(w >= target && t > 1){
-          if(np == sz){
-            sz *= 2;
-            pt = (out_part_t *)realloc(pt, (size_t)sz * sizeof(out_part_t));
-          }
-          pt[np++] = (out_part_t){i, t-1, hi, head, 0};
-          hi   = t-1;
-          head = 0;
-          w    = 0;
+      const int64_t lo = MAX(0, hi - nt + 1);
+      c[n].pos = pos;
+      c[n].hi = hi;
+      c[n].lo = lo;
+      n++;
+      if(lo == 0){
+        pos++;
+        if(pos < p){
+          hi = (int64_t)modgbs->modpolys[pos]->len - 1;
         }
       }
-      if(np == sz){
-        sz *= 2;
-        pt = (out_part_t *)realloc(pt, (size_t)sz * sizeof(out_part_t));
-      }
-      pt[np++] = (out_part_t){i, 0, hi, head, i < p-1};
-    }
-    const int64_t cs = (int64_t)OUT_CHUNK * nthrds;
-    char **buf  = (char **)calloc((size_t)cs, sizeof(char *));
-    size_t *len = (size_t *)calloc((size_t)cs, sizeof(size_t));
-    for(int64_t lo = 0; lo < np; lo += cs){
-      const int64_t hi = lo + cs < np ? lo + cs : np;
-#pragma omp parallel for num_threads(nthrds) schedule(dynamic, 1)
-      for(int64_t i = lo; i < hi; i++){
-        FILE *ms = open_memstream(buf + (i - lo), len + (i - lo));
-        display_modpoly_part(ms, modgbs, pt[i].pos, gens, pt[i].lo,
-                             pt[i].hi, pt[i].head);
-        if(pt[i].last){
-          fprintf(ms, ", \n");
-        }
-        fclose(ms);
-      }
-      for(int64_t i = lo; i < hi; i++){
-        fwrite(buf[i - lo], 1, len[i - lo], file);
-        free(buf[i - lo]);
-        buf[i - lo] = NULL;
+      else{
+        hi = lo - 1;
       }
     }
-    free(buf);
-    free(len);
-    free(pt);
+#pragma omp parallel for num_threads(MAX(1, nthreads)) schedule(dynamic, 1)
+    for(int32_t k = 0; k < n; k++){
+      b[k].len = 0;
+      if(c[k].hi >= 0){
+        format_modpoly_terms(b + k, modgbs, c[k].pos, gens, c[k].hi, c[k].lo);
+      }
+    }
+    for(int32_t k = 0; k < n; k++){
+      const int32_t i = c[k].pos;
+      if(c[k].hi == (int64_t)modgbs->modpolys[i]->len - 1){
+        display_modpoly_head(file, modgbs, i, gens);
+      }
+      fwrite(b[k].s, 1, b[k].len, file);
+      if(c[k].lo == 0){
+        fprintf(file, i < p - 1 ? ", \n" : "]:\n");
+      }
+    }
   }
-  fprintf(file, "]:\n");
+  for(int32_t k = 0; k < nb; k++){
+    free(b[k].s);
+  }
+  free(b);
+  free(c);
 }
 
 static inline void display_lm_gbmodpoly_cf_qq(FILE *file,
@@ -678,18 +766,15 @@ static inline void display_lm_gbmodpoly_cf_qq(FILE *file,
 static inline void gb_modpoly_without_hash_table_clear(gb_modpoly_t modgbs){
   free(modgbs->primes);
   modgbs->primes = NULL;
+  free(modgbs->pinvs);
+  modgbs->pinvs = NULL;
   free(modgbs->cf_64);
   modgbs->cf_64 = NULL;
   free(modgbs->ldm);
   modgbs->ldm = NULL;
   for(uint32_t i = 0; i < modgbs->ld; i++){
-    /* cf_32 is NULL if already free-ed after lifting */
-    free(modgbs->modpolys[i]->cf_32);
-    modgbs->modpolys[i]->cf_32 = NULL;
-    /* same for the wide images (only allocated when wide, cf_32 is
-     * already free-ed then) */
-    free(modgbs->modpolys[i]->cf_64);
-    modgbs->modpolys[i]->cf_64 = NULL;
+    /* cf_32 and cf_u64 are NULL if already free-ed after lifting */
+    modpoly_free_images(modgbs->modpolys[i], modgbs->blk, modgbs->nblk);
     for(uint32_t j = 0; j < modgbs->modpolys[i]->len; j++){
       mpz_clear(modgbs->modpolys[i]->cf_qq[j]);
     }
@@ -700,6 +785,9 @@ static inline void gb_modpoly_without_hash_table_clear(gb_modpoly_t modgbs){
   }
   free(modgbs->lmps);
   modgbs->lmps = NULL;
+  free(modgbs->blk);
+  modgbs->blk = NULL;
+  modgbs->nblk = 0;
   free(modgbs->hm);
   modgbs->hm = NULL;
   free(modgbs->modpolys);
@@ -813,54 +901,26 @@ static inline int32_t *array_of_lengths(int32_t *bexp_lm, len_t len,
 static inline int modpgbs_set(gb_modpoly_t modgbs,
                               const bs_t *bs, const ht_t * const ht,
                               const uint64_t fc,
-                              int32_t start, const long elim){
+                              int32_t start, const long elim,
+                              const int nthreads){
   if(modgbs->nprimes >= modgbs->alloc-1){
     fprintf(ERRSTREAM, "Not enough space in modgbs\n");
     exit(1);
   }
   modgbs->primes[modgbs->nprimes] = fc;
-
-  if(fc > UINT32_MAX && !modgbs->wide){
-    /* first image at a wide prime: the residues read so far (the image
-     * modulo the learning prime) are widened once, cf_32 is freed and all
-     * further images are stored (and read) wide */
-    modgbs->wide = 1;
-    for(uint32_t i = 0; i < modgbs->ld; i++){
-      if(modgbs->modpolys[i]->cf_32 == NULL){
-        /* already lifted, or no terms: nothing to migrate */
-        continue;
-      }
-      const size_t len = modgbs->modpolys[i]->len;
-      uint64_t *cfs64 = (uint64_t *)malloc(len * modgbs->alloc
-                                           * sizeof(uint64_t));
-      if(cfs64 == NULL){
-        fprintf(ERRSTREAM, "Problem when allocating modgbs (wide cfs)\n");
-        exit(1);
-      }
-      for(uint32_t j = 0; j < modgbs->alloc; j++){
-        for(size_t k = 0; k < len; k++){
-          cfs64[(size_t)j * len + k] =
-            (uint64_t)modgbs->modpolys[i]->cf_32[(size_t)j * len + k];
-        }
-      }
-      free(modgbs->modpolys[i]->cf_32);
-      modgbs->modpolys[i]->cf_32 = NULL;
-      modgbs->modpolys[i]->cf_64 = cfs64;
-    }
-  }
-
-  len_t i, j, idx;
+  modgbs->pinvs[modgbs->nprimes] = n_preinvert_limb(fc);
 
   /*****************************************************
    * It should be checked if modbgs->ht needs to be updated as well as
    * modgbs->lmps
    * *****************************************************/
 
-  len_t len   = 0;
-  /* hm_t *hm    = NULL; */
-
-  for(i = start; i < modgbs->ld; i++){
-    idx = bs->lmps[i];
+  /* the rows of a new block are written (hence mapped) for the first time
+     here, by several threads */
+#pragma omp parallel for num_threads(nthreads) schedule(dynamic, 16)
+  for(len_t i = start; i < modgbs->ld; i++){
+    const len_t idx = bs->lmps[i];
+    len_t len = 0;
     if (bs->hm[idx] == NULL) {
       fprintf(ERRSTREAM, " poly is 0\n");
       exit(1);
@@ -868,40 +928,27 @@ static inline int modpgbs_set(gb_modpoly_t modgbs,
       /* hm  = bs->hm[idx]+OFFSET; */
       len = bs->hm[idx][LENGTH];
     }
+    if(!HAS_MODCF(modgbs->modpolys[i])){
+      /* already lifted, modular data are no longer needed */
+      continue;
+    }
+    int32_t bc = modgbs->modpolys[i]->len - 1;
     if(modgbs->wide){
-      if(modgbs->modpolys[i]->cf_64 == NULL){
-        /* already lifted, modular data are no longer needed */
-        continue;
-      }
-      int32_t bc = modgbs->modpolys[i]->len - 1;
-      if(fc > UINT32_MAX){
-        const cf64_t * const cfs = bs->cf_64[bs->hm[idx][COEFFS]];
-        for (j = 1; j < len; ++j) {
-          MODCF64(modgbs->modpolys[i], bc, modgbs->nprimes) = cfs[j];
-          bc--;
-        }
-      }
-      else{
-        /* an image at a ~31-bit prime after images at wide primes */
-        const uint32_t * const cfs = bs->cf_32[bs->hm[idx][COEFFS]];
-        for (j = 1; j < len; ++j) {
-          MODCF64(modgbs->modpolys[i], bc, modgbs->nprimes) = cfs[j];
-          bc--;
-        }
+      const uint64_t * const cfs = bs->cf_64[bs->hm[idx][COEFFS]];
+      uint64_t *dst = modgbs->modpolys[i]->cf_u64[modgbs->nprimes];
+      for (len_t j = 1; j < len; ++j) {
+        dst[bc] = cfs[j];
+        bc--;
       }
     }
     else{
-      if(modgbs->modpolys[i]->cf_32 == NULL){
-        /* already lifted, modular data are no longer needed */
-        continue;
-      }
-      int32_t bc = modgbs->modpolys[i]->len - 1;
       const uint32_t * const cfs = bs->cf_32[bs->hm[idx][COEFFS]];
-      for (j = 1; j < len; ++j) {
-        MODCF(modgbs->modpolys[i], bc, modgbs->nprimes) = cfs[j];
+      uint32_t *dst = modgbs->modpolys[i]->cf_32[modgbs->nprimes];
+      for (len_t j = 1; j < len; ++j) {
+        dst[bc] = cfs[j];
         bc--;
       }
-   }
+    }
   }
 
   modgbs->nprimes++;
@@ -958,317 +1005,6 @@ static inline int32_t compute_num_gb(int32_t *bexp_lm, int32_t len, int nv, int 
   return len;
 }
 
-/* whether the traces over the rationals are learned guided by a
-   signature-based run, see the option --signature-f4 3 and
-   guided_trace_learning() */
-int32_t msolve_guided_learning = 0;
-
-/* the number of primes below 2^31 at which a trace is applied at once,
-   see core_f4_multi() */
-#define MULTI_PRIMES 8
-/* whether traces over the rationals are applied at several primes at
-   once */
-int32_t msolve_multi_primes = 1;
-/* the largest time of an application at a ~31-bit prime with one thread
-   for which the trace is applied at MULTI_PRIMES primes per thread with
-   several threads, see core_groebner_qq() */
-#define MPAR_MAX_TIME 0.25
-
-/* returns 1 if the reduced Groebner bases a and b over the same prime
-   field, with the same basis hash table, are equal */
-static int same_reduced_basis(const bs_t * const a, const bs_t * const b){
-  if(a->lml != b->lml || a->constant != b->constant){
-    return 0;
-  }
-  for(len_t i = 0; i < a->lml; i++){
-    const hm_t *ha = a->hm[a->lmps[i]];
-    const hm_t *hb = b->hm[b->lmps[i]];
-    const len_t len = ha[LENGTH];
-    if(hb[LENGTH] != len
-       || memcmp(ha + OFFSET, hb + OFFSET, (size_t)len * sizeof(hm_t)) != 0
-       || memcmp(a->cf_32[ha[COEFFS]], b->cf_32[hb[COEFFS]],
-                 (size_t)len * sizeof(cf32_t)) != 0){
-      return 0;
-    }
-  }
-  return 1;
-}
-
-/*
-  Learns the trace modulo fc guided by a signature-based run: the
-  signature-based F4 computes the reduced Groebner basis G modulo fc and
-  shows which S-pairs do not reduce to zero. F4 then learns its trace,
-  selecting the S-pairs with the lcms of these first. The other S-pairs of
-  a degree d are dropped once each lead term of G of degree at most d is
-  divisible by a lead term of the basis of F4: the basis of F4 lies in the
-  ideal, so all elements of the ideal with lead terms of degree at most d
-  reduce to zero by it. F4 stops once all lead terms of G are, then its
-  basis is a Groebner basis. Thus F4 reduces few rows to zero. As a check
-  the reduced basis of F4 must be G, otherwise, or if the signature-based
-  run hands over to F4, the trace is learned by F4 as usual. The trace is
-  applied as any trace learned by F4, which is cheaper than the
-  application of the record of the signature-based run. Where the
-  signature-based run is expensive this costs more than learning the
-  trace by F4, so it is optional.
- */
-static bs_t *guided_trace_learning(bs_t *bs_qq, md_t *st, const int32_t fc,
-                                   const int info_level, int32_t *errp){
-  const int32_t osig = neogb_sig_f4;
-  neogb_sig_f4 = 1;
-  bs_t *ref = core_gba(bs_qq, st, errp, fc);
-  neogb_sig_f4 = osig;
-  if(*errp == 0 && ref != NULL && (st->tr == NULL || st->tr->sgr == NULL)){
-    /* the signature-based run has handed over to F4, which has learned
-       the trace */
-    return ref;
-  }
-  bs_t *bs = NULL;
-  if(*errp == 0 && ref != NULL && !ref->constant){
-    st->glcm = sig_record_lead_terms(st->tr->sgr, bs_qq->ht, &(st->nglcm));
-    st->ngref = ref->lml;
-    st->gref  = (hm_t *)malloc((size_t)(ref->lml + 1) * sizeof(hm_t));
-    st->gcov  = (int8_t *)calloc((size_t)ref->lml + 1, sizeof(int8_t));
-    st->gchk  = 0;
-    for(len_t i = 0; i < ref->lml; i++){
-      st->gref[i] = ref->hm[ref->lmps[i]][OFFSET];
-    }
-    free_trace(&(st->tr));
-    st->trace_level = NO_TRACER;
-    bs = core_gba(bs_qq, st, errp, fc);
-    free(st->glcm);
-    free(st->gref);
-    free(st->gcov);
-    st->glcm  = NULL;
-    st->nglcm = 0;
-    st->gref  = NULL;
-    st->ngref = 0;
-    st->gcov  = NULL;
-    if(*errp == 0 && bs != NULL && same_reduced_basis(bs, ref)){
-      free_basis_without_hash_table(&ref);
-      return bs;
-    }
-  }
-  if(info_level){
-    fprintf(VERBSTREAM, "trace learned without guide\n");
-  }
-  if(bs != NULL){
-    free_basis_without_hash_table(&bs);
-  }
-  if(ref != NULL){
-    free_basis_without_hash_table(&ref);
-  }
-  if(st->tr != NULL){
-    free_trace(&(st->tr));
-  }
-  st->trace_level = NO_TRACER;
-  *errp = 0;
-  return core_gba(bs_qq, st, errp, fc);
-}
-
-/*
-  Applies the trace at the n primes p in parallel, one thread for each,
-  each with its own copy of the hash table of bs_qq. The bases go to out,
-  NULL for a bad prime, the times of the applications to t if it is not
-  NULL. If h > 0, the first h primes are ~31-bit and the others wide
-  ones: once the applications at the ~31-bit primes are done, those at
-  the others are given up where they take wf times their
-  mean time and their remaining time is estimated to take longer than
-  an application at a ~31-bit prime, then the ~31-bit primes are taken,
-  see core_groebner_qq(), and gu[l] is set for such a prime. Returns the
-  number of them.
- */
-static int apply_in_parallel(bs_t *bs_qq, md_t *st, const uint64_t *p,
-                             const int n, bs_t **out, double *t,
-                             const int h, int *gu, const double wf){
-  st->info_level  = 0;
-  st->f4_qq_round = 2;
-  st->share_ht    = 0;
-  /* the deadline of the applications at the other primes and the mean
-     time at the ~31-bit primes, see md_t->deadline */
-  volatile double deadline[2] = {0, 0};
-  double sum = 0;
-  int done = 0, good = 0, ngu = 0;
-  st->deadline = h > 0 ? deadline : NULL;
-  const double t0 = realtime();
-#pragma omp parallel for num_threads(n) schedule(dynamic, 1) reduction(+:ngu)
-  for(int l = 0; l < n; l++){
-    const double tl = realtime();
-    int32_t err = 0;
-    bs_t *b = core_gba(bs_qq, st, &err, p[l]);
-    const double te = realtime();
-    if(t != NULL){
-      t[l] = te - tl;
-    }
-    if(err && b != NULL){
-      free_basis_and_only_local_hash_table_data(&b);
-    }
-    out[l] = err ? NULL : b;
-    if(h > 0 && l < h){
-#pragma omp critical(probe_deadline)
-      {
-        if(!err){
-          sum += te - tl;
-          good++;
-        }
-        /* all ~31-bit primes are done: the bound for the others, from
-           the start of the batch */
-        if(++done == h && good > 0){
-          deadline[1] = sum / good;
-          deadline[0] = t0 + wf * deadline[1];
-        }
-      }
-    }
-    if(h > 0 && l >= h && err && deadline[0] > 0 && te > deadline[0]){
-      gu[l] = 1;
-      ngu++;
-    }
-  }
-  st->deadline = NULL;
-  st->share_ht = 1;
-  return ngu;
-}
-
-/*
-  The trial of the passes at MULTI_PRIMES primes with several threads, see
-  core_groebner_qq(): one of the nthrds threads applies the trace at the
-  primes p[0], ..., p[MULTI_PRIMES-1] in one pass, see core_f4_multi(),
-  the others apply it at the next primes of p one after the other, as in
-  apply_in_parallel(), taking new ones as long as the pass runs, at most
-  n primes in all. So the pass is timed under the same load as the
-  batches of single primes. The bases go to out, the time of the pass to
-  tp, -1 if it is not possible, then the bases of the single primes and
-  their primes are moved to the front of out and p. The mean time of
-  the single primes goes to ts. Returns the number of bases in out.
- */
-static int trial_pass(bs_t *bs_qq, md_t *st, uint64_t *p, const int n,
-                      const int nthrds, bs_t **out, double *tp, double *ts){
-  st->info_level  = 0;
-  st->f4_qq_round = 2;
-  st->share_ht    = 0;
-  int ok = 0, pdone = 0, next = MULTI_PRIMES, ns = 0;
-  double sum = 0, tpass = -1;
-  const double t0 = realtime();
-#pragma omp parallel num_threads(nthrds)
-  {
-    if(omp_get_thread_num() == 0){
-      const int r = core_f4_multi(bs_qq, st, p, MULTI_PRIMES, out);
-      const double te = realtime();
-#pragma omp critical(trial_pass)
-      {
-        ok    = r;
-        tpass = te - t0;
-        pdone = 1;
-      }
-    }
-    else{
-      for(;;){
-        int l = -1;
-#pragma omp critical(trial_pass)
-        {
-          if(next < n && (next < MULTI_PRIMES + nthrds - 1 || !pdone)){
-            l = next++;
-          }
-        }
-        if(l < 0){
-          break;
-        }
-        const double tl = realtime();
-        int32_t err = 0;
-        bs_t *b = core_gba(bs_qq, st, &err, p[l]);
-        const double te = realtime();
-        if(err && b != NULL){
-          free_basis_and_only_local_hash_table_data(&b);
-        }
-        out[l] = err ? NULL : b;
-#pragma omp critical(trial_pass)
-        {
-          if(!err){
-            sum += te - tl;
-            ns++;
-          }
-        }
-      }
-    }
-  }
-  st->share_ht = 1;
-  *ts = ns > 0 ? sum / ns : 0;
-  if(!ok){
-    *tp = -1;
-    memmove(out, out + MULTI_PRIMES, (size_t)(next - MULTI_PRIMES) * sizeof(bs_t *));
-    memmove(p, p + MULTI_PRIMES, (size_t)(next - MULTI_PRIMES) * sizeof(uint64_t));
-    return next - MULTI_PRIMES;
-  }
-  *tp = tpass;
-  return next;
-}
-
-/*
-  The trace of a signature-based run is applied at each prime more slowly
-  than a trace learned by F4, but is learned faster. Where many primes are
-  needed, see SIG_RELEARN, a trace is learned by F4 at the prime fc and
-  replaces it from then on. F4 is guided by the signature-based run, see
-  guided_trace_learning(): it only reduces the S-pairs whose lcms are lead
-  terms of the run, until the lead terms sref[0], ..., sref[nsref-1] of
-  its basis are reached. The new trace is taken only if the leading
-  monomials of its basis are those of the basis learned first, nlm
-  exponent vectors of nv variables in lmo. Returns 1 if it is taken.
- */
-static int relearn_by_f4(bs_t *bs_qq, md_t *st, const uint32_t fc,
-                         const int32_t *lmo, const int32_t nlm,
-                         const hm_t *sref, const len_t nsref){
-  trace_t *old = st->tr;
-  const int32_t osig  = neogb_sig_f4;
-  const int ofr       = st->f4_qq_round;
-  const int32_t oinfo = st->info_level;
-  if(sref != NULL){
-    st->glcm  = sig_record_lead_terms(old->sgr, bs_qq->ht, &(st->nglcm));
-    st->ngref = nsref;
-    st->gref  = (hm_t *)malloc((size_t)(nsref + 1) * sizeof(hm_t));
-    memcpy(st->gref, sref, (size_t)nsref * sizeof(hm_t));
-    st->gcov  = (int8_t *)calloc((size_t)nsref + 1, sizeof(int8_t));
-    st->gchk  = 0;
-  }
-  st->tr          = NULL;
-  st->trace_level = NO_TRACER;
-  st->f4_qq_round = 1;
-  st->info_level  = 0;
-  neogb_sig_f4    = 0;
-  int32_t err = 0;
-  bs_t *bs = core_gba(bs_qq, st, &err, fc);
-  free(st->glcm);
-  free(st->gref);
-  free(st->gcov);
-  st->glcm  = NULL;
-  st->nglcm = 0;
-  st->gref  = NULL;
-  st->ngref = 0;
-  st->gcov  = NULL;
-  neogb_sig_f4    = osig;
-  st->f4_qq_round = ofr;
-  st->info_level  = oinfo;
-  int ok = err == 0 && bs != NULL && st->tr != NULL && st->tr->sgr == NULL
-    && (int32_t)bs->lml == nlm;
-  if(ok){
-    int32_t *lm = get_lm_from_bs(bs, bs->ht);
-    ok = memcmp(lm, lmo, (size_t)nlm * bs->ht->nv * sizeof(int32_t)) == 0;
-    free(lm);
-  }
-  if(bs != NULL){
-    free_basis_without_hash_table(&bs);
-  }
-  if(ok){
-    free_trace(&old);
-  }
-  else{
-    if(st->tr != NULL){
-      free_trace(&(st->tr));
-    }
-    st->tr = old;
-  }
-  st->trace_level = APPLY_TRACER;
-  return ok;
-}
-
 static int32_t gb_modular_trace_learning(gb_modpoly_t modgbs,
                                            int32_t *mgb,
                                            int32_t *num_gb,
@@ -1276,15 +1012,13 @@ static int32_t gb_modular_trace_learning(gb_modpoly_t modgbs,
                                            trace_t *trace,
                                            bs_t *bs_qq,
                                            md_t *st,
-                                           const int32_t fc,
+                                           const uint64_t fc,
                                            int info_level,
                                            int print_gb,
                                            int truncate_lifting,
                                            int32_t start,
                                            int32_t maxbitsize,
-                                           int *success,
-                                           hm_t **sref,
-                                           len_t *nsref)
+                                           int *success)
 {
     double ca0/*, rt*/;
     ca0 = realtime();
@@ -1292,22 +1026,11 @@ static int32_t gb_modular_trace_learning(gb_modpoly_t modgbs,
     bs_t *bs = NULL;
     int32_t err     = 0;
     st->f4_qq_round = 1;
-    if (msolve_guided_learning && neogb_sig_f4 < 0
-        && st->trace_level == NO_TRACER
-        && st->laopt < 40 && st->reduce_gb == 1 && st->nev == 0
-        && st->mo == 0 && !bs_qq->ht->boolean
-        && fc > ((uint32_t)1 << 16) && fc < ((uint32_t)1 << 31)){
-      bs = guided_trace_learning(bs_qq, st, fc, info_level, &err);
-    }
-    else{
-      /* by default the trace is learned by the signature-based F4, see
-         relearn_by_f4() for traces applied at many primes */
-      const int32_t osig = neogb_sig_f4;
-      if(neogb_sig_f4 == SIG_F4_DEFAULT){
-        neogb_sig_f4 = 1;
-      }
-      bs = core_gba(bs_qq, st, &err, fc);
-      neogb_sig_f4 = osig;
+    bs = core_gba(bs_qq, st, &err, fc);
+    /* over the integers a lead coefficient other than +-1 ends the
+     * modular computation, see st->zz_unit */
+    if (st->zz_nonunit != 0) {
+      return 0;
     }
     if (err) {
       fprintf(ERRSTREAM,"Problem with F4, stopped computation.\n");
@@ -1318,18 +1041,6 @@ static int32_t gb_modular_trace_learning(gb_modpoly_t modgbs,
     st->learning_rtime = realtime()-ca0;
 
     ht_t *bht = bs->ht;
-
-    /* the lead terms of a basis learned by a signature-based run */
-    free(*sref);
-    *sref  = NULL;
-    *nsref = 0;
-    if(st->tr != NULL && st->tr->sgr != NULL){
-      *nsref = bs->lml;
-      *sref  = (hm_t *)malloc((size_t)(bs->lml + 1) * sizeof(hm_t));
-      for(len_t i = 0; i < bs->lml; i++){
-        (*sref)[i] = bs->hm[bs->lmps[i]][OFFSET];
-      }
-    }
 
     /* Leading monomials from Grobner basis */
     int32_t *bexp_lm = get_lm_from_bs(bs, bht);
@@ -1366,13 +1077,15 @@ static int32_t gb_modular_trace_learning(gb_modpoly_t modgbs,
     int32_t *lens = array_of_lengths(leadmons[0], num_gb[0], bs, bht->nv - st->nev);
 
     if(truncate_lifting != 0 && truncate_lifting < num_gb[0]){
-      gb_modpoly_init(modgbs, 2, lens, bs, bht->nv - st->nev, truncate_lifting, leadmons[0], st);
+      gb_modpoly_init(modgbs, 2, lens, bs, bht->nv - st->nev, truncate_lifting, leadmons[0], st,
+                      GB_PRIME_IS_WIDE(fc));
     }
     else{
-      gb_modpoly_init(modgbs, 2, lens, bs, bht->nv - st->nev, num_gb[0], leadmons[0], st);
+      gb_modpoly_init(modgbs, 2, lens, bs, bht->nv - st->nev, num_gb[0], leadmons[0], st,
+                      GB_PRIME_IS_WIDE(fc));
     }
     free(lens);
-    modpgbs_set(modgbs, bs, bht, fc, start, st->nev);
+    modpgbs_set(modgbs, bs, bht, fc, start, st->nev, st->nthrds);
     int is_empty = 0;
     if(bs->lml == 1){
         if(info_level){
@@ -1404,76 +1117,51 @@ static int32_t gb_modular_trace_learning(gb_modpoly_t modgbs,
 }
 
 
-static void gb_modular_trace_application(gb_modpoly_t modgbs,
-                                         int32_t *mgb,
-                                         int32_t *num_gb,
-                                         int32_t **leadmons_ori,
-                                         int32_t **leadmons_current,
-                                         trace_t **btrace,
-                                         bs_t *bs_qq,
-                                         md_t *st,
-                                         int info_level,
-                                         uint64_t fc,
-                                         int32_t start,
-                                         double *stf4,
-                                         int *bad_primes,
-                                         const int use_pre,
-                                         bs_t *pre)
+/* Applies the trace modulo prime (F4 with the tracer learned on bs_qq)
+ * and checks that the basis has the shape of the learned one (lengths,
+ * leading monomials). Returns the basis modulo prime, or NULL with *bad set
+ * to 1 or 2 (see core_groebner_qq) when the prime is bad. Shared data are
+ * only read (st->nthrds must be 1), so that several primes can be handled
+ * at the same time by different threads, each with its own leadmons_cur. */
+static bs_t *gb_modular_trace_apply(gb_modpoly_t modgbs,
+                                    const int32_t num_gb,
+                                    const int32_t *leadmons_ori,
+                                    int32_t *leadmons_cur,
+                                    bs_t *bs_qq,
+                                    md_t *st,
+                                    const uint64_t prime,
+                                    int *bad)
 {
-
-  double rt = realtime();
-  st->info_level  = 0;
-  st->f4_qq_round = 2;
-  /* the primes are handled one after the other, so they all work on the
-   * hash table of bs_qq, which already holds nearly all monomials */
-  st->share_ht = 1;
-  /* tracing phase */
-
-  /* F4 and FGLM are run using a single thread */
-  /* st->nthrds is reset to its original value afterwards */
-  /*at the moment multi-threading is not supprted here*/
-  memset(bad_primes, 0, (unsigned long)st->nprimes * sizeof(int));
-
-  /* current load of the hash table */
-  /* hl_t eld = bs_qq->ht->eld; */
-  bs_t *bs = NULL;
+  *bad = 0;
   int32_t error = 0;
-  if(use_pre){
-    /* the basis is computed already together with other primes, see
-       core_f4_multi(), NULL if the prime is bad */
-    bs = pre;
-  }
-  else{
-    bs = core_gba(bs_qq, st, &error, fc);
-  }
-  *stf4 = realtime()-rt;
+  bs_t *bs = core_gba(bs_qq, st, &error, prime);
   /* core_gba returns NULL (and has already free-ed its data) when the
    * prime has been detected as bad while applying the tracer */
   if (bs == NULL || error) {
-      bad_primes[0] = 1;
+      *bad = 1;
       if (bs != NULL) {
           free_basis_and_only_local_hash_table_data(&bs);
       }
-      return;
+      return NULL;
   }
-  ht_t **bht = &(bs->ht);
+  ht_t *bht = bs->ht;
   for(len_t i = 0; i < modgbs->ld; i++){
         if(modgbs->modpolys[i]->len < bs->hm[bs->lmps[i]][LENGTH]-1){
-            bad_primes[0] = 2;
+            *bad = 2;
             free_basis_and_only_local_hash_table_data(&bs);
-            return;
+            return NULL;
         }
         if(modgbs->modpolys[i]->len > bs->hm[bs->lmps[i]][LENGTH]-1){
-            bad_primes[0]=1;
+            *bad = 1;
             free_basis_and_only_local_hash_table_data(&bs);
-            return;
+            return NULL;
         }
   }
   int32_t lml = bs->lml;
   if (st->nev > 0) {
       int32_t j = 0;
       for (len_t i = 0; i < bs->lml; ++i) {
-          if ((*bht)->ev[bs->hm[bs->lmps[i]][OFFSET]][0] == 0) {
+          if (bht->ev[bs->hm[bs->lmps[i]][OFFSET]][0] == 0) {
               bs->lm[j]   = bs->lm[i];
               bs->lmps[j] = bs->lmps[i];
               ++j;
@@ -1481,35 +1169,72 @@ static void gb_modular_trace_application(gb_modpoly_t modgbs,
       }
       lml = j;
   }
-  if (lml != num_gb[0]) {
-      if (bs != NULL) {
-          bad_primes[0] = 2;
-          free_basis_and_only_local_hash_table_data(&bs);
-      }
-      return;
+  if (lml != num_gb) {
+      *bad = 2;
+      free_basis_and_only_local_hash_table_data(&bs);
+      return NULL;
   }
 
   if(st->nev){
-    get_lm_from_bs_trace_elim(bs, bht[0], leadmons_current[0], num_gb[0]);
+    get_lm_from_bs_trace_elim(bs, bht, leadmons_cur, num_gb);
   }
   else{
-    get_lm_from_bs_trace(bs, bht[0], leadmons_current[0]);
+    get_lm_from_bs_trace(bs, bht, leadmons_cur);
   }
 
-  if(!equal_staircase(leadmons_current[0], leadmons_ori[0],
-                      num_gb[0], num_gb[0], bht[0]->nv - st->nev)){
-    bad_primes[0] = 1;
-  }
-
-  if(!bad_primes[0] && bs != NULL){
-    /* copy of data for multi-mod computation */
-    modpgbs_set(modgbs, bs, bht[0], fc, start, st->nev);
-  }
-
-  if (bs != NULL) {
+  if(!equal_staircase(leadmons_cur, (int32_t *)leadmons_ori,
+                      num_gb, num_gb, bht->nv - st->nev)){
+    *bad = 1;
     free_basis_and_only_local_hash_table_data(&bs);
+    return NULL;
   }
+  return bs;
+}
 
+/* LLL witnesses of the i-th polynomial: the three witnesses used for
+   rational reconstruction (so that the candidates found by LLL are checked
+   as the reconstructed ones), then nonzero coefficients spread over the
+   polynomial, all distinct and nonzero modulo the first prime */
+static inline void choose_lll_witnesses(gb_modpoly_t modgbs, data_lift_t dl,
+                                        int32_t i){
+  int32_t *w = dl->lwit + (size_t)i * LLL_WIT_K;
+  const int32_t len = modgbs->modpolys[i]->len;
+  int n = 0;
+  int32_t nnz = 0;
+  for(int32_t l = 0; l < len; l++){
+    nnz += (MODCF(modgbs->modpolys[i], l, 0) != 0);
+  }
+  /* the j-th candidate is the first coefficient of the j-th group of
+     nonzero coefficients, the three first ones are the RR witnesses */
+  for(int32_t j = 0; j < LLL_WIT_K + 3 && n < LLL_WIT_K && nnz > 0; j++){
+    int32_t c;
+    if(j < 3){
+      c = (j == 0) ? dl->coef[i] : ((j == 1) ? dl->coef2[i] : dl->coef3[i]);
+      if(!MODCF(modgbs->modpolys[i], c, 0)){
+        continue;
+      }
+    }
+    else{
+      const int32_t target = ((int64_t)nnz * (j - 3)) / LLL_WIT_K;
+      int32_t cnt = -1;
+      c = -1;
+      for(int32_t l = 0; l < len; l++){
+        cnt += (MODCF(modgbs->modpolys[i], l, 0) != 0);
+        if(cnt == target){
+          c = l;
+          break;
+        }
+      }
+    }
+    int dup = (c < 0);
+    for(int m = 0; m < n && !dup; m++){
+      dup = (w[m] == c);
+    }
+    if(!dup){
+      w[n++] = c;
+    }
+  }
+  dl->nlwit[i] = n;
 }
 
 /* three witness coefficients are chosen per polynomial: the last nonzero
@@ -1521,9 +1246,7 @@ static inline void choose_coef_to_lift(gb_modpoly_t modgbs, data_lift_t dlift){
     len_t len = modgbs->modpolys[i]->len;
     len_t d = len - 1;
     while(d > 0 && len > 0){
-      if(modgbs->wide ?
-         MODCF64(modgbs->modpolys[i], d, 0) :
-         MODCF(modgbs->modpolys[i], d, 0)){
+      if(MODCF(modgbs->modpolys[i], d, 0)){
         dlift->coef[i] = d;
         break;
       }
@@ -1532,19 +1255,16 @@ static inline void choose_coef_to_lift(gb_modpoly_t modgbs, data_lift_t dlift){
       }
     }
     len_t d2 = 2 * len / 3;
-    while(d2 > 0 && !(modgbs->wide ?
-                      MODCF64(modgbs->modpolys[i], d2, 0) :
-                      MODCF(modgbs->modpolys[i], d2, 0))){
+    while(d2 > 0 && !MODCF(modgbs->modpolys[i], d2, 0)){
       d2--;
     }
     dlift->coef2[i] = d2;
     len_t d3 = len / 2;
-    while(d3 > 0 && !(modgbs->wide ?
-                      MODCF64(modgbs->modpolys[i], d3, 0) :
-                      MODCF(modgbs->modpolys[i], d3, 0))){
+    while(d3 > 0 && !MODCF(modgbs->modpolys[i], d3, 0)){
       d3--;
     }
     dlift->coef3[i] = d3;
+    choose_lll_witnesses(modgbs, dlift, i);
   }
 }
 
@@ -1556,12 +1276,10 @@ static inline void incremental_dlift_crt(gb_modpoly_t modgbs, data_lift_t dlift,
                                          int thrds){
 
   /* all primes are assumed to be good primes */
-  mpz_mul_ui(prod_p[0], mod_p[0], modgbs->primes[modgbs->nprimes - 1 ]);
+  mpz_mul_u64(prod_p[0], mod_p[0], modgbs->primes[modgbs->nprimes - 1 ]);
   for(int32_t k = dlift->lstart; k <= dlift->lend; k++){
       if(modgbs->modpolys[k]->len){
-        uint64_t c = modgbs->wide ?
-          MODCF64(modgbs->modpolys[k], coef[k], modgbs->nprimes  - 1) :
-          MODCF(modgbs->modpolys[k], coef[k], modgbs->nprimes  - 1);
+        uint64_t c = MODCF(modgbs->modpolys[k], coef[k], modgbs->nprimes  - 1);
         mpz_CRT_ui(dlift->crt[k], dlift->crt[k], mod_p[0],
                    c, modgbs->primes[modgbs->nprimes - 1 ],
                    prod_p[0], dlift->tmp, 1);
@@ -1579,27 +1297,84 @@ static inline void incremental_dlift_crt_full(gb_modpoly_t modgbs, data_lift_t d
 
   mp_limb_t newprime = modgbs->primes[modgbs->nprimes - 1 ];
   /* all primes are assumed to be good primes */
-  mpz_mul_ui(prod_p, mod_p, newprime);
-  for(int32_t k = dl->S; k < dl->end; k++){
+  mpz_mul_u64(prod_p, mod_p, newprime);
+  /* inverse of mod_p modulo the new prime, the same for all the CRTs */
+  mp_limb_t c = n_invmod(mpz_fdiv_u64(mod_p, newprime), newprime);
+  const mp_limb_t ninv = n_preinvert_limb(newprime);
+  const uint32_t np = modgbs->nprimes - 1;
+  /* only the polynomials whose witnesses have already been reconstructed
+     once are kept up to date, the next ones are computed when they are
+     reached (see witness_crt_window); these CRTs are cheap compared to
+     moving their results between the caches of several threads (the
+     witnesses are then reconstructed by this thread), hence they are not
+     split among the threads */
+  dl->V = MAX(dl->V, dl->S);
+  for(int32_t k = dl->S; k < dl->V; k++){
       if(modgbs->modpolys[k]->len){
-        uint64_t c = modgbs->wide ?
-          MODCF64(modgbs->modpolys[k], coef[k], modgbs->nprimes  - 1) :
-          MODCF(modgbs->modpolys[k], coef[k], modgbs->nprimes  - 1);
-        mpz_CRT_ui(dl->crt[k], dl->crt[k], mod_p,
-                   c, newprime, prod_p, dl->tmp, 1);
-        c = modgbs->wide ?
-          MODCF64(modgbs->modpolys[k], dl->coef2[k], modgbs->nprimes  - 1) :
-          MODCF(modgbs->modpolys[k], dl->coef2[k], modgbs->nprimes  - 1);
-        mpz_CRT_ui(dl->crt2[k], dl->crt2[k], mod_p,
-                   c, newprime, prod_p, dl->tmp, 1);
-        c = modgbs->wide ?
-          MODCF64(modgbs->modpolys[k], dl->coef3[k], modgbs->nprimes  - 1) :
-          MODCF(modgbs->modpolys[k], dl->coef3[k], modgbs->nprimes  - 1);
-        mpz_CRT_ui(dl->crt3[k], dl->crt3[k], mod_p,
-                   c, newprime, prod_p, dl->tmp, 1);
+        uint64_t r = MODCF(modgbs->modpolys[k], coef[k], np);
+        _mpz_CRT_ui_precomp(dl->crt[k], dl->crt[k], mod_p,
+                            r, newprime, ninv, prod_p, c, 1);
+        r = MODCF(modgbs->modpolys[k], dl->coef2[k], np);
+        _mpz_CRT_ui_precomp(dl->crt2[k], dl->crt2[k], mod_p,
+                            r, newprime, ninv, prod_p, c, 1);
+        r = MODCF(modgbs->modpolys[k], dl->coef3[k], np);
+        _mpz_CRT_ui_precomp(dl->crt3[k], dl->crt3[k], mod_p,
+                            r, newprime, ninv, prod_p, c, 1);
       }
   }
   mpz_set(mod_p, prod_p);
+}
+
+/* The witness coefficients of the i-th polynomial are reconstructed while
+ * its CRTs are not up to date (i >= V): those of the polynomials of index
+ * V <= k < min(end, i + nthreads) are computed from their images modulo all
+ * the primes, in parallel, and then kept up to date prime by prime (see
+ * incremental_dlift_crt_full). The CRTs of the polynomials which are not
+ * reached yet are thus not updated with each new prime, the reconstruction
+ * of the witnesses stopping at the first failure. The results are the
+ * symmetric remainders modulo the product of the primes, as the
+ * incremental CRTs. */
+static void witness_crt_window(gb_modpoly_t modgbs, data_lift_t dl,
+                               const int32_t i, const int32_t end){
+  const int32_t v0 = MAX(dl->V, dl->S);
+  if(i < v0){
+    return;
+  }
+  const int32_t v1 = MIN(end, i + MAX(1, dl->nthreads));
+  const uint32_t np = modgbs->nprimes;
+  fmpz_comb_t comb;
+  fmpz_comb_init(comb, modgbs->primes, np);
+  /* the team keeps the size of the other parallel regions of the lifting:
+     changing it makes the OpenMP runtime rebuild it */
+#pragma omp parallel num_threads(dl->nthreads)
+  {
+    fmpz_comb_temp_t comb_temp;
+    fmpz_comb_temp_init(comb_temp, comb);
+    fmpz_t y;
+    fmpz_init(y);
+    mp_limb_t *res = (mp_limb_t *)malloc(sizeof(mp_limb_t) * np);
+#pragma omp for schedule(dynamic, 1)
+    for(int32_t k = v0; k < v1; k++){
+      modpolys_t *pol = modgbs->modpolys + k;
+      if(pol[0]->len == 0){
+        continue;
+      }
+      const int32_t c[3] = {dl->coef[k], dl->coef2[k], dl->coef3[k]};
+      mpz_t *z[3] = {dl->crt + k, dl->crt2 + k, dl->crt3 + k};
+      for(int j = 0; j < 3; j++){
+        for(uint32_t l = 0; l < np; l++){
+          res[l] = MODCF(pol[0], c[j], l);
+        }
+        fmpz_multi_CRT_ui(y, res, comb, comb_temp, 1);
+        fmpz_get_mpz(*z[j], y);
+      }
+    }
+    free(res);
+    fmpz_clear(y);
+    fmpz_comb_temp_clear(comb_temp);
+  }
+  fmpz_comb_clear(comb);
+  dl->V = v1;
 }
 
 
@@ -1642,10 +1417,238 @@ static inline void set_recdata_guess(rrec_data_t rd, const mpz_t mod_p,
   returns the index of the poly if some of its coeff could not be lifted
   else returns end
  */
+static int lll_common_den(gb_modpoly_t modgbs, data_lift_t dl, int32_t i,
+                          const int32_t *w, const int k, const uint32_t np,
+                          const mpz_t mod_p, const mpz_t guess,
+                          mpz_t den, mpz_t *num);
+static inline double lll_guess_cost(const int k, const double bits);
+static inline int32_t lll_next_attempt(const int32_t nprimes,
+                                       const double cost, const double pcost,
+                                       const int nthreads);
+
+/*
+  Coefficients of the k-th polynomial whose rational reconstruction failed
+  with the guessed denominator dl->tmp (at most LLL_WIT_K of them, of
+  indices fail[0], .., fail[nfail-1], with CRT images zf[0], ..): they are
+  reconstructed simultaneously by LLL (see lll_common_den) with this guess,
+  together with already reconstructed coefficients (indices in done[0],
+  .., done[ndone-1]) when there are less than LLL_WIT_K failing ones. On
+  success the guess is multiplied by the common factor found and they are
+  reconstructed again with it, else 0 is returned.
+
+  The guess is wrong if LLL returned a spurious vector: the lifted
+  polynomial is then rejected by verif_lifted_basis.
+ */
+static int lll_full_block(gb_modpoly_t modgbs, data_lift_t dl, int32_t k,
+                          int32_t *fail, int nfail, mpz_t *zf,
+                          const int32_t *done, int32_t ndone,
+                          mpz_t mod_p, rrec_data_t rd1, mpz_t rden,
+                          mpz_t *dens, const double pcost){
+  modpolys_t *polys = modgbs->modpolys;
+  const uint32_t np = modgbs->nprimes - 1;
+  const double bits = mpz_sizeinbase(mod_p, 2);
+  int32_t w[LLL_WIT_K];
+  int kk = 0;
+  for(int j = 0; j < nfail; j++){
+    w[kk++] = fail[j];
+  }
+  for(int32_t j = ndone - 1; j >= 0 && kk < LLL_WIT_K; j--){
+    w[kk++] = done[j];
+  }
+  const double cost = lll_guess_cost(kk, bits);
+  if(kk < 2 || (int32_t)np < dl->lll_fnext
+     || (pcost > 0 && dl->lll_cost + cost
+         > LLL_WIT_BUDGET / 100.0 * modgbs->nprimes * pcost)){
+    return 0;
+  }
+  dl->lll_cost += cost;
+  mpz_t d, num[LLL_WIT_K];
+  mpz_init(d);
+  for(int j = 0; j < LLL_WIT_K; j++){
+    mpz_init(num[j]);
+  }
+  int ok = lll_common_den(modgbs, dl, k, w, kk, np, mod_p, dl->tmp, d, num);
+  dl->lll_fnext = ok ? (int32_t)np
+    : lll_next_attempt(np, cost, pcost, dl->batch);
+  if(ok){
+    mpz_mul(dl->tmp, dl->tmp, d);
+    set_recdata_guess(rd1, mod_p, dl->tmp);
+    for(int j = 0; j < nfail && ok; j++){
+      const int32_t l = fail[j];
+      ok = lift_ratreconwden(polys[k]->cf_qq[l], rden, zf[j], mod_p,
+                             dl->tmp, rd1);
+      if(ok){
+        mpz_mul(dens[l], rden, dl->tmp);
+        if(mpz_cmp_ui(rden, 1)){
+          mpz_mul(dl->tmp, dl->tmp, rden);
+          set_recdata_guess(rd1, mod_p, dl->tmp);
+        }
+      }
+    }
+  }
+  mpz_clear(d);
+  for(int j = 0; j < LLL_WIT_K; j++){
+    mpz_clear(num[j]);
+  }
+  return ok;
+}
+
+/* number of coefficients per thread in a chunk of crt_coefs_chunk */
+#define CRT_CHUNK 32
+/* number of consecutive coefficients whose residues are read together */
+#define CRT_BLOCK 4
+/* blocks of coefficients per thread aimed at in crt_coefs_chunk */
+#define CRT_BLOCKS_PER_THREAD 4
+
+/* For the coefficients l0 <= l < l1 of the polynomial pol, CRT of the
+ * residues of u g, where gp holds the guess g modulo the np first primes,
+ * as a symmetric remainder modulo their product (of mbits bits): when it
+ * has RR_MARGIN bits less than the modulus, it is the integer u g, stored
+ * in cf_qq[l] (isint[l - l0] = 1), else the CRT of u itself is stored in
+ * zraw[l - l0] (isint[l - l0] = 0) for a rational reconstruction (see
+ * crt_ratrecon_lift_modgbs). The coefficients are independent: they are
+ * split among nthreads threads, each with its own CRT workspace. */
+/* workspace of a thread for crt_coefs_chunk, kept for all the chunks of a
+ * call to crt_ratrecon_lift_modgbs (allocating the CRT temporaries for each
+ * chunk would serialize the threads in the memory allocator) */
+typedef struct{
+  fmpz_comb_temp_t comb_temp;
+  fmpz_t y;
+  mp_limb_t *res; /* residues of CRT_BLOCK coefficients */
+  mp_limb_t *raw;
+} crt_ws_struct;
+
+static crt_ws_struct *crt_ws_init(const fmpz_comb_t comb, const uint32_t np,
+                                  const int nthreads){
+  crt_ws_struct *ws = (crt_ws_struct *)malloc(sizeof(crt_ws_struct) * nthreads);
+  for(int t = 0; t < nthreads; t++){
+    fmpz_comb_temp_init(ws[t].comb_temp, comb);
+    fmpz_init(ws[t].y);
+    ws[t].res = (mp_limb_t *)malloc(sizeof(mp_limb_t) * np * CRT_BLOCK);
+    ws[t].raw = (mp_limb_t *)malloc(sizeof(mp_limb_t) * np);
+  }
+  return ws;
+}
+
+static void crt_ws_clear(crt_ws_struct *ws, const int nthreads){
+  for(int t = 0; t < nthreads; t++){
+    fmpz_comb_temp_clear(ws[t].comb_temp);
+    fmpz_clear(ws[t].y);
+    free(ws[t].res);
+    free(ws[t].raw);
+  }
+  free(ws);
+}
+
+static void crt_coefs_chunk(gb_modpoly_t modgbs, modpolys_t *pol,
+                            const int32_t l0, const int32_t l1,
+                            const mp_limb_t *gp, const uint32_t np,
+                            const fmpz_comb_t comb, const size_t mbits,
+                            int *isint, mpz_t *zraw, crt_ws_struct *ws,
+                            const int nthreads){
+  /* the images are stored prime by prime: the residues of up to CRT_BLOCK
+     consecutive coefficients are read together, but the blocks are made
+     smaller for small chunks (at the beginning of each polynomial, see
+     crt_ratrecon_lift_modgbs), so that each thread gets about
+     CRT_BLOCKS_PER_THREAD blocks */
+  const int32_t bsz = MAX(1, MIN(CRT_BLOCK,
+                                 (l1 - l0) / (CRT_BLOCKS_PER_THREAD * nthreads)));
+  const int32_t nblocks = (l1 - l0 + bsz - 1) / bsz;
+#pragma omp parallel for num_threads(nthreads) schedule(dynamic, 1)
+  for(int32_t blk = 0; blk < nblocks; blk++){
+    crt_ws_struct *w = ws + omp_get_thread_num();
+    mp_limb_t *res = w->res;
+    const int32_t b0 = l0 + blk * bsz;
+    const int32_t nb = MIN(bsz, l1 - b0);
+    if(modgbs->wide){
+      for(uint32_t i = 0; i < np; i++){
+        const uint64_t *cf = pol[0]->cf_u64[i] + b0;
+        for(int32_t j = 0; j < nb; j++){
+          res[(size_t)j * np + i] = n_mulmod2_preinv(cf[j], gp[i],
+                                                     modgbs->primes[i],
+                                                     modgbs->pinvs[i]);
+        }
+      }
+    }
+    else{
+      for(uint32_t i = 0; i < np; i++){
+        const uint32_t *cf = pol[0]->cf_32[i] + b0;
+        for(int32_t j = 0; j < nb; j++){
+          res[(size_t)j * np + i] = ((uint64_t)cf[j] * gp[i]) % modgbs->primes[i];
+        }
+      }
+    }
+    for(int32_t j = 0; j < nb; j++){
+      const int32_t l = b0 + j;
+      fmpz_multi_CRT_ui(w->y, res + (size_t)j * np, comb, w->comb_temp, 1);
+      isint[l - l0] = (fmpz_bits(w->y) + 1 + RR_MARGIN <= mbits);
+      if(isint[l - l0]){
+        fmpz_get_mpz(pol[0]->cf_qq[l], w->y);
+      }
+      else{
+        for(uint32_t i = 0; i < np; i++){
+          w->raw[i] = MODCF(pol[0], l, i);
+        }
+        fmpz_multi_CRT_ui(w->y, w->raw, comb, w->comb_temp, 1);
+        fmpz_get_mpz(zraw[l - l0], w->y);
+      }
+    }
+  }
+}
+
+/* For the coefficients l0 <= l < l1 of the chunk starting at cl0 (see
+ * crt_coefs_chunk), computed with the guess g while the guess is now
+ * g' = g * ratio: symmetric remainder modulo mod_p (of mbits bits, half =
+ * mod_p / 2) of u g', obtained from u g when it is an integer (isint) or
+ * else from the CRT of u (zraw), stored in fixv; fixok tells whether it is
+ * an integer with RR_MARGIN bits less than mod_p, as the CRT of the
+ * residues of u g' would. When it is not and u g was an integer, the CRT
+ * of u is computed in zraw for the rational reconstruction. The
+ * coefficients are independent and split among nthreads threads. */
+static void crt_update_chunk(gb_modpoly_t modgbs, modpolys_t *pol,
+                             const int32_t l0, const int32_t l1,
+                             const int32_t cl0, const int *isint, mpz_t *zraw,
+                             mpz_t *fixv, int *fixok, const mpz_t ratio,
+                             const mpz_t guess, const mpz_t mod_p,
+                             const mpz_t half, const size_t mbits,
+                             const uint32_t np, const fmpz_comb_t comb,
+                             crt_ws_struct *ws, const int nthreads){
+#pragma omp parallel for num_threads(nthreads) schedule(dynamic, 1)
+  for(int32_t l = l0; l < l1; l++){
+    const int32_t j = l - cl0;
+    if(isint[j]){
+      mpz_mul(fixv[j], pol[0]->cf_qq[l], ratio);
+    }
+    else{
+      mpz_mul(fixv[j], zraw[j], guess);
+    }
+    mpz_mod(fixv[j], fixv[j], mod_p);
+    if(mpz_cmp(fixv[j], half) > 0){
+      mpz_sub(fixv[j], fixv[j], mod_p);
+    }
+    fixok[j] = (mpz_sizeinbase(fixv[j], 2) + 1 + RR_MARGIN <= mbits);
+    if(!fixok[j] && isint[j]){
+      /* CRT of u itself for the rational reconstruction */
+      crt_ws_struct *w = ws + omp_get_thread_num();
+      for(uint32_t i = 0; i < np; i++){
+        w->raw[i] = MODCF(pol[0], l, i);
+      }
+      fmpz_multi_CRT_ui(w->y, w->raw, comb, w->comb_temp, 1);
+      fmpz_get_mpz(zraw[j], w->y);
+    }
+  }
+}
+
+/* below this number of terms, the loops over the coefficients of a lifted
+   polynomial (verification, reduction to the common denominator) are run
+   by one thread: the parallel region would cost more than it saves */
+#define LIFT_PAR_MIN 512
+
 static inline int crt_ratrecon_lift_modgbs(gb_modpoly_t modgbs, data_lift_t dl,
                                            int32_t start, int32_t end,
                                            mpz_t mod_p, rrec_data_t rd1, rrec_data_t rd2,
-                                           double *st_crt, double *st_rrec){
+                                           double *st_crt, double *st_rrec,
+                                           const double pcost){
 
   modpolys_t *polys = modgbs->modpolys;
 
@@ -1660,27 +1663,68 @@ static inline int crt_ratrecon_lift_modgbs(gb_modpoly_t modgbs, data_lift_t dl,
   mpz_init(rden);
   mpz_init(zz);
   mpz_t *dens = NULL;
+  int32_t *done = NULL;
   if(maxlen > 0){
     dens = (mpz_t *)malloc(sizeof(mpz_t) * maxlen);
     for(uint32_t l = 0; l < maxlen; l++){
       mpz_init(dens[l]);
     }
+    done = (int32_t *)malloc(sizeof(int32_t) * maxlen);
+  }
+  /* coefficients whose reconstruction failed, see lll_full_block */
+  int32_t fail[LLL_WIT_K];
+  mpz_t zf[LLL_WIT_K];
+  for(int j = 0; j < LLL_WIT_K; j++){
+    mpz_init(zf[j]);
   }
 
-  /* Data needed by multi CRT functions */
+  /* Data needed by multi CRT functions, mod_p is the product of the
+     np first primes (the last one is used for checking) */
+  const uint32_t np = modgbs->nprimes - 1;
   fmpz_comb_t comb;
   fmpz_comb_temp_t comb_temp;
   fmpz_t y;
+  /* the guess dl->tmp modulo the np first primes, see below */
+  mp_limb_t *gp = NULL;
+  int gvalid = 0;
+  const size_t mbits = mpz_sizeinbase(mod_p, 2);
+  /* results of crt_coefs_chunk for the coefficients cl0 <= l < cl1 */
+  const int32_t chunk = CRT_CHUNK * dl->nthreads;
+  int *isint = NULL;
+  mpz_t *zraw = NULL;
+  crt_ws_struct *ws = NULL;
+  /* updates of the chunk for the guess of version fixver (see
+     crt_update_chunk); gver changes with the guess */
+  mpz_t *fixv = NULL;
+  int *fixok = NULL;
+  long gver = 0, fixver = -1;
+  int32_t cl0 = 0, cl1 = 0;
+  /* guess with which the chunk was computed, and current guess / it */
+  mpz_t gchunk, ratio, half;
+  mpz_init(gchunk);
+  mpz_init(ratio);
+  mpz_init(half);
+  mpz_fdiv_q_2exp(half, mod_p, 1);
   if(maxlen > 0){
-    fmpz_comb_init(comb, modgbs->primes, modgbs->nprimes);
+    fmpz_comb_init(comb, modgbs->primes, np);
     fmpz_comb_temp_init(comb_temp, comb);
     fmpz_init(y);
+    gp = (mp_limb_t *)malloc(sizeof(mp_limb_t) * np);
+    ws = crt_ws_init(comb, np, dl->nthreads);
+    isint = (int *)malloc(sizeof(int) * chunk);
+    fixok = (int *)malloc(sizeof(int) * chunk);
+    zraw = (mpz_t *)malloc(sizeof(mpz_t) * chunk);
+    fixv = (mpz_t *)malloc(sizeof(mpz_t) * chunk);
+    for(int32_t j = 0; j < chunk; j++){
+      mpz_init(zraw[j]);
+      mpz_init(fixv[j]);
+    }
   }
 
   set_recdata(rd2, mod_p);
 
   int32_t ret = end;
-  double rt = 0;
+  double rt;
 
   for(int32_t k = start; k < end; k++){
     if(dl->check1[k] > 1 && polys[k]->len > 0){
@@ -1689,38 +1733,114 @@ static inline int crt_ratrecon_lift_modgbs(gb_modpoly_t modgbs, data_lift_t dl,
          coefficient, so that only the missing factor is reconstructed */
       mpz_set(dl->tmp, dl->cden[k]);
       set_recdata_guess(rd1, mod_p, dl->tmp);
+      gvalid = 0; gver++;
+      cl0 = cl1 = 0;
+      /* the guess mostly changes at the first coefficients of a
+         polynomial: the chunks start with one coefficient per thread and
+         double up to their maximal size, so that few coefficients are
+         computed with a guess about to change */
+      int32_t csize = dl->nthreads;
       int ok = 1;
-      /* reading the clock for each coefficient costs as much as a good
-       * part of their lifting: the time of the polynomial is split
-       * between CRT and rational reconstruction by the time of CRT for
-       * every LIFT_TIME_STEP-th coefficient */
-      double tcrt = 0;
-      int32_t ncrt = 0, l;
-      const double rp = realtime();
-      for(l = 0; l < polys[k]->len; l++){
-        if(l % LIFT_TIME_STEP == 0){
-          rt = realtime();
+      int nfail = 0;
+      int32_t ndone = 0;
+      int used_lll = 0;
+      for(int32_t l = 0; l < polys[k]->len; l++){
+        rt = realtime();
+        /* When the denominator of the coefficient u divides the guess g,
+           u g is an integer, given by the CRT of the residues of u g
+           modulo the primes (symmetric remainder modulo mod_p): it is
+           accepted when it has RR_MARGIN bits less than mod_p, which
+           avoids both the product u g and a rational reconstruction for
+           most coefficients. Else u is lifted by CRT and rationally
+           reconstructed with the guess g. A wrong integer (probability
+           about 2^(-RR_MARGIN)) is rejected when checking the lifted
+           polynomial with the next primes. */
+        if(l >= cl1){
+          /* the CRT of the next chunk of coefficients with the current
+             guess g, in parallel */
+          if(!gvalid){
+#pragma omp parallel for num_threads(dl->nthreads) schedule(static)
+            for(uint32_t i = 0; i < np; i++){
+              gp[i] = mpz_fdiv_u64(dl->tmp, modgbs->primes[i]);
+            }
+            gvalid = 1;
+          }
+          mpz_set(gchunk, dl->tmp);
+          fixver = -1;
+          cl0 = l;
+          cl1 = MIN((int32_t)polys[k]->len, l + csize);
+          csize = MIN(2 * csize, chunk);
+          crt_coefs_chunk(modgbs, polys + k, cl0, cl1, gp, np, comb, mbits,
+                          isint, zraw, ws, dl->nthreads);
         }
-        for(uint32_t i = 0; i < modgbs->nprimes-1; i++){
-          modgbs->cf_64[i] = modgbs->wide ?
-            (mp_limb_t)MODCF64(polys[k], l, i) :
-            (mp_limb_t)MODCF(polys[k], l, i);
+        int b = isint[l - cl0];
+        if(mpz_cmp(dl->tmp, gchunk)){
+          /* the guess has become g' = g r since the chunk was computed:
+             the symmetric remainder of u g' modulo mod_p, which the CRT of
+             the residues of u g' would give, is obtained from u g (integer)
+             or from the CRT of u, so that the decisions are those of a
+             coefficient by coefficient loop */
+          if(fixver != gver){
+            /* all the remaining coefficients of the chunk are updated for
+               the current guess, in parallel */
+            mpz_divexact(ratio, dl->tmp, gchunk);
+            crt_update_chunk(modgbs, polys + k, l, cl1, cl0, isint, zraw,
+                             fixv, fixok, ratio, dl->tmp, mod_p, half, mbits,
+                             np, comb, ws, dl->nthreads);
+            fixver = gver;
+          }
+          b = fixok[l - cl0];
+          if(b){
+            mpz_swap(polys[k]->cf_qq[l], fixv[l - cl0]);
+          }
+          else{
+            mpz_set(zz, zraw[l - cl0]);
+          }
         }
-        fmpz_multi_CRT_ui(y, modgbs->cf_64,
-                          comb, comb_temp, 1);
-        fmpz_get_mpz(zz, y);
-        if(l % LIFT_TIME_STEP == 0){
-          tcrt += realtime() - rt;
-          ncrt++;
+        else if(!b){
+          mpz_set(zz, zraw[l - cl0]);
         }
-        if(lift_ratreconwden(polys[k]->cf_qq[l], rden, zz, mod_p, dl->tmp, rd1)){
+        if(b){
+          mpz_set_ui(rden, 1);
+        }
+        *st_crt += realtime() - rt;
+        rt = realtime();
+        if(!b){
+          b = lift_ratreconwden(polys[k]->cf_qq[l], rden, zz, mod_p,
+                                dl->tmp, rd1);
+        }
+        if(b){
           mpz_mul(dens[l], rden, dl->tmp);
           if(mpz_cmp_ui(rden, 1)){
             mpz_mul(dl->tmp, dl->tmp, rden);
             set_recdata_guess(rd1, mod_p, dl->tmp);
+            gvalid = 0; gver++;
+          }
+          if(mpz_sgn(polys[k]->cf_qq[l])){
+            done[ndone++] = l;
           }
         }
         else{
+          /* kept for a simultaneous reconstruction by LLL */
+          mpz_set(zf[nfail], zz);
+          fail[nfail++] = l;
+          b = 1;
+        }
+        if(nfail == LLL_WIT_K
+           || (nfail > 0 && l == (int32_t)polys[k]->len - 1)){
+          b = lll_full_block(modgbs, dl, k, fail, nfail, zf, done, ndone,
+                             mod_p, rd1, rden, dens, pcost);
+          used_lll = 1;
+          gvalid = 0; gver++;
+          for(int j = 0; j < nfail && b; j++){
+            if(mpz_sgn(polys[k]->cf_qq[fail[j]])){
+              done[ndone++] = fail[j];
+            }
+          }
+          nfail = 0;
+        }
+        *st_rrec += realtime() - rt;
+        if(!b){
           /* the witnesses of this poly are still valid: their common
              denominator remains the best guess for reconstructing them */
           mpz_set(dl->gden, dl->cden[k]);
@@ -1731,25 +1851,56 @@ static inline int crt_ratrecon_lift_modgbs(gb_modpoly_t modgbs, data_lift_t dl,
           break;
         }
       }
-      {
-        const double tp = realtime() - rp;
-        const double tc = ncrt > 0 ? tcrt * (l + (l < polys[k]->len)) / ncrt : 0;
-        *st_crt  += tc < tp ? tc : tp;
-        *st_rrec += tc < tp ? tp - tc : 0;
-      }
       if(!ok){
         ret = k;
         break;
       }
       mpz_set(polys[k]->lm, dl->tmp);
-      for(int32_t l = 0; l < polys[k]->len; l++){
-        /* num * (lcm / den) rather than (num * lcm) / den: same value, but
-         * the limb array of the (long-lived) result is not over-allocated
-         * by the size of lcm (mpz_divexact does not shrink its output) */
-        mpz_divexact(dens[l], dl->tmp, dens[l]);
-        mpz_mul(polys[k]->cf_qq[l], polys[k]->cf_qq[l], dens[l]);
+      rt = realtime();
+      /* num * (lcm / den) rather than (num * lcm) / den: same value, but
+       * the limb array of the (long-lived) result is not over-allocated
+       * by the size of lcm (mpz_divexact does not shrink its output) */
+      const int32_t len = polys[k]->len;
+      if(len >= LIFT_PAR_MIN){
+#pragma omp parallel for num_threads(dl->nthreads) schedule(static, 64)
+        for(int32_t l = 0; l < len; l++){
+          mpz_divexact(dens[l], dl->tmp, dens[l]);
+          mpz_mul(polys[k]->cf_qq[l], polys[k]->cf_qq[l], dens[l]);
+        }
       }
-      dl->check2[k] += 1;
+      else{
+        for(int32_t l = 0; l < len; l++){
+          mpz_divexact(dens[l], dl->tmp, dens[l]);
+          mpz_mul(polys[k]->cf_qq[l], polys[k]->cf_qq[l], dens[l]);
+        }
+      }
+      *st_crt += realtime() - rt;
+      if(k > 0 && polys[k - 1]->len > 0 && mpz_cmp_ui(polys[k - 1]->lm, 1)){
+        /* share of the denominator of the previous polynomial, which is
+           the guess for this one, not dividing its denominator */
+        mpz_gcd(rden, polys[k - 1]->lm, dl->tmp);
+        const double b = mpz_sizeinbase(polys[k - 1]->lm, 2);
+        const double f = (b - mpz_sizeinbase(rden, 2)) / b;
+        dl->infl = MAX(dl->infl, f);
+      }
+      if(used_lll){
+        /* the factor found by LLL may be a multiple of the missing part of
+           the denominator: the content is removed */
+        mpz_set(rden, polys[k]->lm);
+        for(int32_t l = 0; l < polys[k]->len && mpz_cmp_ui(rden, 1); l++){
+          mpz_gcd(rden, rden, polys[k]->cf_qq[l]);
+        }
+        if(mpz_cmp_ui(rden, 1)){
+          mpz_divexact(polys[k]->lm, polys[k]->lm, rden);
+          for(int32_t l = 0; l < polys[k]->len; l++){
+            mpz_divexact(polys[k]->cf_qq[l], polys[k]->cf_qq[l], rden);
+          }
+        }
+      }
+      /* lifted, not checked yet: a polynomial lifted again after the
+         failed check of a previous one may have been lifted before, but
+         its new lift is unchecked (see verif_lifted_basis) */
+      dl->check2[k] = 1;
     }
     if(dl->check1[k] < 1 && polys[k]->len > 0){
       ret = k;
@@ -1761,6 +1912,16 @@ static inline int crt_ratrecon_lift_modgbs(gb_modpoly_t modgbs, data_lift_t dl,
   }
 
   if(maxlen > 0){
+    for(int32_t j = 0; j < chunk; j++){
+      mpz_clear(zraw[j]);
+      mpz_clear(fixv[j]);
+    }
+    free(zraw);
+    free(fixv);
+    free(isint);
+    free(fixok);
+    crt_ws_clear(ws, dl->nthreads);
+    free(gp);
     fmpz_clear(y);
     fmpz_comb_temp_clear(comb_temp);
     fmpz_comb_clear(comb);
@@ -1768,7 +1929,14 @@ static inline int crt_ratrecon_lift_modgbs(gb_modpoly_t modgbs, data_lift_t dl,
       mpz_clear(dens[l]);
     }
     free(dens);
+    free(done);
   }
+  for(int j = 0; j < LLL_WIT_K; j++){
+    mpz_clear(zf[j]);
+  }
+  mpz_clear(gchunk);
+  mpz_clear(ratio);
+  mpz_clear(half);
   mpz_clear(zz);
   mpz_clear(rden);
 
@@ -1776,443 +1944,22 @@ static inline int crt_ratrecon_lift_modgbs(gb_modpoly_t modgbs, data_lift_t dl,
 }
 
 
-/*
-  Same as crt_ratrecon_lift_modgbs, the coefficients being lifted from
-  their mixed radix digits (Garner's algorithm). The coefficients of a
-  polynomial share their denominator, so with d the denominator found so
-  far, x = c * d is an integer for most coefficients c. Its digits w.r.t.
-  the primes p_0, p_1, ... are computed one after another from the
-  residues of c * d, and x is known as soon as its digits become 0
-  (x >= 0) resp. p_i - 1 (x < 0): lifting c costs as many primes as x has
-  bits, not the product of all primes. At least 60 bits of digits are
-  required to stop, i.e. one digit at a wide prime, two at a 31-bit
-  one. Where x is not found with all primes, i.e. where the denominator
-  of c has a new factor, c * d is lifted by rational reconstruction, which
-  extends d.
-
-  The primes are the ones of mod_p, i.e. all but the learning one and the
-  last one, which is left for the verification of the lifted polynomials.
- */
-/* the scratch data of a thread lifting polynomials, see
-   lift_poly_mr() */
-typedef struct{
-  mpz_t x, P, rden, d;
-  rrec_data_t rd;
-  uint64_t *dmod, *dmods;
-  /* the residues for fmpz_multi_CRT_ui(), limbs as modgbs->cf_64 */
-  mp_limb_t *res;
-  uint32_t *ep;
-  mpz_t *eden;
-  uint32_t nealloc;
-  fmpz_t y;
-  fmpz_comb_temp_t comb_temp;
-  int comb;
-  double tcrt, trrec;
-} mr_scratch_t;
-
-static void mr_scratch_init(mr_scratch_t *sc, const uint32_t np,
-                            const uint32_t maxlen, const int comb_init,
-                            fmpz_comb_t comb){
-  mpz_inits(sc->x, sc->P, sc->rden, sc->d, NULL);
-  initialize_rrec_data(sc->rd);
-  sc->dmod  = (uint64_t *)malloc(sizeof(uint64_t) * 2 * (np + 1));
-  sc->dmods = sc->dmod + np + 1;
-  sc->ep    = (uint32_t *)malloc(sizeof(uint32_t) * (maxlen + 1));
-  sc->eden    = NULL;
-  sc->nealloc = 0;
-  sc->comb    = comb_init;
-  sc->res     = NULL;
-  if(comb_init){
-    sc->res = (mp_limb_t *)malloc(sizeof(mp_limb_t) * np);
-    fmpz_comb_temp_init(sc->comb_temp, comb);
-    fmpz_init(sc->y);
-  }
-  sc->tcrt  = 0;
-  sc->trrec = 0;
-}
-
-static void mr_scratch_clear(mr_scratch_t *sc){
-  for(uint32_t e = 0; e < sc->nealloc; e++){
-    mpz_clear(sc->eden[e]);
-  }
-  free(sc->eden);
-  free(sc->ep);
-  free(sc->dmod);
-  if(sc->comb){
-    fmpz_clear(sc->y);
-    fmpz_comb_temp_clear(sc->comb_temp);
-    free(sc->res);
-  }
-  free_rrec_data(sc->rd);
-  mpz_clears(sc->x, sc->P, sc->rden, sc->d, NULL);
-}
-
-/* lifts the polynomial k, see crt_ratrecon_lift_modgbs_mr(); returns 0 if
-   one of its coefficients is not lifted */
-static int lift_poly_mr(gb_modpoly_t modgbs, data_lift_t dl, const int32_t k,
-                        mpz_t mod_p, const uint32_t np, const mp_limb_t *pr,
-                        const uint64_t *pinv, const uint64_t *pinvs,
-                        const uint32_t npp, mpz_t *pp, fmpz_comb_t comb,
-                        const mpz_t one, mr_scratch_t *sc){
-  modpolys_t *pol = modgbs->modpolys + k;
-  mpz_t *x = &(sc->x), *P = &(sc->P);
-  uint64_t *dmod = sc->dmod, *dmods = sc->dmods;
-  uint32_t *ep = sc->ep;
-  double rt = realtime();
-  /* the lcm of the witness denominators is the first guess */
-  mpz_set(sc->d, dl->cden[k]);
-  for(uint32_t i = 0; i < np; i++){
-    dmod[i] = mpz_fdiv_ui(sc->d, pr[i]);
-    dmods[i] = shoup_mu(pr[i], dmod[i]);
-  }
-  set_recdata_guess(sc->rd, mod_p, sc->d);
-  uint32_t ne = 0;
-  if(sc->nealloc == 0){
-    sc->eden = (mpz_t *)malloc(sizeof(mpz_t) * 4);
-    for(uint32_t e = 0; e < 4; e++){
-      mpz_init(sc->eden[e]);
-    }
-    sc->nealloc = 4;
-  }
-  mpz_set(sc->eden[ne++], sc->d);
-  for(int32_t l = 0; l < pol[0]->len; l++){
-    uint32_t i = np;
-    if(sc->comb){
-      /* x from all primes by a product tree, in balanced form */
-      for(uint32_t j = 0; j < np; j++){
-        const uint64_t c = modgbs->wide ?
-          MODCF64(pol[0], l, j + 1) : (uint64_t)MODCF(pol[0], l, j + 1);
-        sc->res[j] = shoup_mod_mul(dmod[j], dmods[j], c, pr[j]);
-      }
-      fmpz_multi_CRT_ui(sc->y, sc->res, comb, sc->comb_temp, 1);
-      fmpz_get_mpz(*x, sc->y);
-      if(mpz_cmpabs(*x, sc->rd->N) <= 0){
-        i = 0;
-      }
-    }
-    else{
-      mpz_set_ui(*x, 0);
-      /* sign of the run of digits ending x (0: digits 0, 1: digits
-         p_i - 1) and its number of bits */
-      int sgn = -1, bits = 0;
-      for(i = 0; i < np; i++){
-        const uint64_t p = pr[i];
-        const uint64_t c = modgbs->wide ?
-          MODCF64(pol[0], l, i + 1) : (uint64_t)MODCF(pol[0], l, i + 1);
-        const uint64_t r = shoup_mod_mul(dmod[i], dmods[i], c, p);
-        const uint64_t xm = mpz_fdiv_ui(*x, p);
-        uint64_t v = r >= xm ? r - xm : r + (p - xm);
-        v = shoup_mod_mul(pinv[i], pinvs[i], v, p);
-        if(i > 0 && (v == 0 || v == p - 1)){
-          const int s = v != 0;
-          const int pb = 63 - __builtin_clzll(p);
-          bits = s == sgn ? bits + pb : pb;
-          sgn = s;
-        }
-        else{
-          sgn = -1;
-        }
-        if(i < npp - 1){
-          if(v != 0){
-            mpz_addmul_ui(*x, pp[i], v);
-          }
-        }
-        else{
-          if(i == npp - 1){
-            mpz_set(*P, pp[i]);
-          }
-          if(v != 0){
-            mpz_addmul_ui(*x, *P, v);
-          }
-          mpz_mul_ui(*P, *P, p);
-        }
-        if(sgn >= 0 && bits >= 60){
-          /* the digits from the start of the run on are p_j - 1:
-             x is the current value minus p_0 ... p_i */
-          if(sgn == 1){
-            mpz_sub(*x, *x, i < npp - 1 ? pp[i + 1] : *P);
-          }
-          break;
-        }
-      }
-    }
-    if(i < np){
-      mpz_swap(pol[0]->cf_qq[l], *x);
-      ep[l] = ne - 1;
-      continue;
-    }
-    /* x is the residue of c * d modulo mod_p */
-    double rt2 = realtime();
-    if(!lift_ratreconwden(pol[0]->cf_qq[l], sc->rden, *x, mod_p, one, sc->rd)){
-      sc->trrec += realtime() - rt2;
-      sc->tcrt  += realtime() - rt - (realtime() - rt2);
-      return 0;
-    }
-    if(mpz_cmp_ui(sc->rden, 1)){
-      mpz_mul(sc->d, sc->d, sc->rden);
-      for(uint32_t i = 0; i < np; i++){
-        dmod[i] = mpz_fdiv_ui(sc->d, pr[i]);
-        dmods[i] = shoup_mu(pr[i], dmod[i]);
-      }
-      set_recdata_guess(sc->rd, mod_p, sc->d);
-      if(ne == sc->nealloc){
-        sc->eden = (mpz_t *)realloc(sc->eden, sizeof(mpz_t) * 2 * sc->nealloc);
-        for(uint32_t e = sc->nealloc; e < 2 * sc->nealloc; e++){
-          mpz_init(sc->eden[e]);
-        }
-        sc->nealloc *= 2;
-      }
-      mpz_set(sc->eden[ne++], sc->d);
-    }
-    ep[l] = ne - 1;
-    sc->trrec += realtime() - rt2;
-    rt += realtime() - rt2;
-  }
-  sc->tcrt += realtime() - rt;
-  mpz_set(pol[0]->lm, sc->d);
-  if(ne > 1){
-    /* numerators w.r.t. the final denominator */
-    for(uint32_t e = 0; e < ne - 1; e++){
-      mpz_divexact(sc->eden[e], sc->d, sc->eden[e]);
-    }
-    for(int32_t l = 0; l < pol[0]->len; l++){
-      if(ep[l] < ne - 1){
-        mpz_mul(pol[0]->cf_qq[l], pol[0]->cf_qq[l], sc->eden[ep[l]]);
-      }
-    }
-  }
-  return 1;
-}
-
-static inline int crt_ratrecon_lift_modgbs_mr(gb_modpoly_t modgbs, data_lift_t dl,
-                                              int32_t start, int32_t end,
-                                              mpz_t mod_p, rrec_data_t rd1,
-                                              double *st_crt, double *st_rrec){
-
-  (void)rd1;
-  modpolys_t *polys = modgbs->modpolys;
-  /* the primes of the slots 1, ..., np */
-  const uint32_t np = modgbs->nprimes - 2;
-  const mp_limb_t *pr = modgbs->primes + 1;
-
-  /* the polynomials are lifted up to the first one whose witness
-     coefficient is not lifted */
-  int32_t stop = end;
-  uint32_t maxlen = 0;
-  for(int32_t k = start; k < end; k++){
-    if(dl->check1[k] < 1 && polys[k]->len > 0){
-      stop = k;
-      break;
-    }
-    if(dl->check1[k] > 1 && polys[k]->len > maxlen){
-      maxlen = polys[k]->len;
-    }
-  }
-  mpz_t P, one;
-  mpz_inits(P, one, NULL);
-  mpz_set_ui(one, 1);
-  mpz_set_ui(P, 1);
-  /* pinv[i] is the inverse of p_0 ... p_{i-1} modulo p_i, with its Shoup
-     pre-inverse in pinvs */
-  uint64_t *pinv = (uint64_t *)malloc(sizeof(uint64_t) * 2 * (np + 1));
-  uint64_t *pinvs = pinv + np + 1;
-  /* the products p_0 ... p_{i-1} are kept for the first primes */
-  const uint32_t npp = np < MR_PRODUCTS ? np + 1 : MR_PRODUCTS;
-  mpz_t *pp = (mpz_t *)malloc(sizeof(mpz_t) * npp);
-  for(uint32_t i = 0; i < np; i++){
-    if(i < npp){
-      mpz_init_set(pp[i], P);
-    }
-    pinv[i] = mod_p_inverse_64((int64_t)mpz_fdiv_ui(P, pr[i]), (int64_t)pr[i]);
-    pinvs[i] = shoup_mu(pr[i], pinv[i]);
-    mpz_mul_ui(P, P, pr[i]);
-  }
-  if(np < npp){
-    mpz_init_set(pp[np], P);
-  }
-  /* for many primes the quadratic cost of the digits exceeds the one of
-     a product tree */
-  const int comb_init = np >= MR_COMB;
-  fmpz_comb_t comb;
-  if(comb_init){
-    fmpz_comb_init(comb, (mp_limb_t *)pr, np);
-  }
-
-  /* the polynomials are lifted in parallel; the first one not lifted
-     ends the lifting as if they were lifted one after the other */
-  const double rt = realtime();
-  double tcrt = 0, trrec = 0;
-  /* the first polynomial not lifted so far: the ones after it are not
-     lifted any more */
-  int32_t fail = stop;
-  /* the first polynomial to lift is lifted alone: often it is not lifted
-     yet, then the others are not lifted either */
-  int32_t first = start;
-  {
-    mr_scratch_t sc;
-    mr_scratch_init(&sc, np, maxlen, comb_init, comb);
-    for(; first < stop; first++){
-      if(polys[first]->len == 0){
-        dl->check2[first] += 1;
-      }
-      else if(dl->check1[first] > 1){
-        if(lift_poly_mr(modgbs, dl, first, mod_p, np, pr, pinv, pinvs, npp,
-                        pp, comb, one, &sc)){
-          dl->check2[first] += 1;
-        }
-        else{
-          fail = first;
-        }
-        first++;
-        break;
-      }
-    }
-    tcrt  += sc.tcrt;
-    trrec += sc.trrec;
-    mr_scratch_clear(&sc);
-  }
-  if(fail < stop){
-    first = stop;
-  }
-  const int nthr = dl->nthrds > 1 && stop - first >= 2 * dl->nthrds
-    ? dl->nthrds : 1;
-#pragma omp parallel num_threads(nthr) reduction(+:tcrt, trrec) if(first < stop)
-  {
-    mr_scratch_t sc;
-    mr_scratch_init(&sc, np, maxlen, comb_init, comb);
-#pragma omp for schedule(dynamic, 1)
-    for(int32_t k = first; k < stop; k++){
-      int32_t f;
-#pragma omp atomic read
-      f = fail;
-      if(k > f){
-        continue;
-      }
-      if(polys[k]->len == 0){
-        dl->check2[k] += 1;
-      }
-      else if(dl->check1[k] > 1){
-        if(lift_poly_mr(modgbs, dl, k, mod_p, np, pr, pinv, pinvs, npp,
-                        pp, comb, one, &sc)){
-          dl->check2[k] += 1;
-        }
-        else{
-#pragma omp critical(mr_fail)
-          {
-            if(k < fail){
-              fail = k;
-            }
-          }
-        }
-      }
-    }
-    tcrt  += sc.tcrt;
-    trrec += sc.trrec;
-    mr_scratch_clear(&sc);
-  }
-  /* the wall time, split as the time of the threads */
-  const double tw = realtime() - rt;
-  if(tcrt + trrec > 0){
-    *st_crt  += tw * tcrt / (tcrt + trrec);
-    *st_rrec += tw * trrec / (tcrt + trrec);
-  }
-  int32_t ret = stop;
-  if(fail < stop){
-    /* the witnesses of this poly are still valid: their common
-       denominator remains the best guess for reconstructing them */
-    mpz_set(dl->gden, dl->cden[fail]);
-    for(int32_t i = fail; i < modgbs->ld; i++){
-      dl->check2[i] = 0;
-    }
-    ret = fail;
-  }
-
-  if(comb_init){
-    fmpz_comb_clear(comb);
-  }
-  for(uint32_t i = 0; i < npp; i++){
-    mpz_clear(pp[i]);
-  }
-  free(pp);
-  free(pinv);
-  mpz_clears(P, one, NULL);
-
-  return ret;
-}
-
-
 /* returns (coef == num / den mod prime) */
-static inline int verif_coef(mpz_t num, mpz_t den, uint64_t prime, uint64_t coef){
-  uint64_t lc = mpz_fdiv_ui(den, prime);
-  lc = mod_p_inverse_64((int64_t)lc, (int64_t)prime);
+static inline int verif_coef(mpz_t num, mpz_t den, const mp_limb_t prime,
+                             const mp_limb_t pinv, const uint64_t coef){
+  mp_limb_t lc = mpz_fdiv_u64(den, prime);
+  lc = n_invmod(lc, prime);
 
-  uint64_t c = mpz_fdiv_ui(num, prime);
-  c = mul_mod_64(c, lc, prime);
+  mp_limb_t c = mpz_fdiv_u64(num, prime);
+  c = n_mulmod2_preinv(c, lc, prime, pinv);
 
   return (c==coef);
 }
 
 
-/* returns 1 if the coefficients of the polynomial pol, lifted to the
-   rationals with the common denominator lm, agree with its image modulo
-   the prime of index np */
-static inline int verif_lifted_poly(gb_modpoly_t modgbs, modpolys_t *pol,
-                                    const uint32_t np){
-  const mp_limb_t prime = modgbs->primes[np];
-  /* all coefficients share the denominator lm */
-  uint64_t ilc = mpz_fdiv_ui(pol[0]->lm, prime);
-  ilc = mod_p_inverse_64((int64_t)ilc, (int64_t)prime);
-  const uint64_t ilcs = shoup_mu(prime, ilc);
-  for(int32_t c = 0; c < pol[0]->len; c++){
-    uint64_t v = mpz_fdiv_ui(pol[0]->cf_qq[c], prime);
-    v = shoup_mod_mul(ilc, ilcs, v, prime);
-    if(v != (modgbs->wide ?
-             MODCF64(pol[0], c, np) :
-             (uint64_t)MODCF(pol[0], c, np))){
-      return 0;
-    }
-  }
-  return 1;
-}
-
-/* The lifted polynomials are checked at the new primes, the last thrds
-   ones, until NBCHECK primes agree with them. A large basis has many
-   polynomials to check with many large coefficients, so they are checked
-   in parallel with the threads of the lifting first, then the results
-   are taken in the order of the polynomials up to the first failure as
-   when checking them one after the other. */
 static inline int verif_lifted_basis(gb_modpoly_t modgbs, data_lift_t dl,
                                      int thrds){
-  const int32_t ld = modgbs->ld;
-  /* ok[k*thrds+i]: polynomial k agrees with the i-th new prime */
-  int8_t *ok = NULL;
-  if(dl->nthrds > 1){
-    ok = (int8_t *)malloc((size_t)ld * thrds * sizeof(int8_t));
-#pragma omp parallel for num_threads(dl->nthrds) schedule(dynamic, 1)
-    for(int32_t k = 0; k < ld; k++){
-      if(dl->check1[k]>=1 && dl->check2[k]>0 && dl->check2[k] < NBCHECK
-         && modgbs->modpolys[k]->len > 0){
-        /* the primes are checked as long as they are needed below */
-        int32_t c2 = dl->check2[k];
-        for(int i = 0; i < thrds; i++){
-          if(c2 >= NBCHECK){
-            ok[(size_t)k*thrds+i] = 1;
-            continue;
-          }
-          ok[(size_t)k*thrds+i] = (int8_t)verif_lifted_poly(modgbs,
-              modgbs->modpolys + k, modgbs->nprimes - (thrds - i));
-          if(!ok[(size_t)k*thrds+i]){
-            for(int l = i+1; l < thrds; l++){
-              ok[(size_t)k*thrds+l] = 1;
-            }
-            break;
-          }
-          c2++;
-        }
-      }
-    }
-  }
-  for(int32_t k = 0; k < ld; k++){
+  for(int32_t k = 0; k < modgbs->ld; k++){
     if(dl->check1[k]>=1 && dl->check2[k]>0 && dl->check2[k] < NBCHECK ){
       modpolys_t *pol = modgbs->modpolys + k;
       if(pol[0]->len == 0){
@@ -2221,10 +1968,31 @@ static inline int verif_lifted_basis(gb_modpoly_t modgbs, data_lift_t dl,
       else{
         for(int i = 0; i < thrds; i++){
           const uint32_t np = modgbs->nprimes - (thrds - i);
-          if(!(ok != NULL ? ok[(size_t)k*thrds+i]
-               : verif_lifted_poly(modgbs, pol, np))){
+          const mp_limb_t prime = modgbs->primes[np];
+          const mp_limb_t pinv = modgbs->pinvs[np];
+          /* all coefficients share the denominator lm */
+          mp_limb_t ilc = mpz_fdiv_u64(pol[0]->lm, prime);
+          ilc = n_invmod(ilc, prime);
+          int ok = 1;
+          const int32_t len = pol[0]->len;
+          if(len >= LIFT_PAR_MIN){
+#pragma omp parallel for num_threads(dl->nthreads) schedule(static, 64) \
+  reduction(&&:ok)
+            for(int32_t c = 0; c < len; c++){
+              mp_limb_t v = mpz_fdiv_u64(pol[0]->cf_qq[c], prime);
+              v = n_mulmod2_preinv(v, ilc, prime, pinv);
+              ok = ok && (v == MODCF(pol[0], c, np));
+            }
+          }
+          else{
+            for(int32_t c = 0; c < len && ok; c++){
+              mp_limb_t v = mpz_fdiv_u64(pol[0]->cf_qq[c], prime);
+              v = n_mulmod2_preinv(v, ilc, prime, pinv);
+              ok = (v == MODCF(pol[0], c, np));
+            }
+          }
+          if(!ok){
             dl->check2[k] = 0;
-            free(ok);
             return 0;
           }
           dl->check2[k]++;
@@ -2232,21 +2000,13 @@ static inline int verif_lifted_basis(gb_modpoly_t modgbs, data_lift_t dl,
             dl->S = k+1;
             dl->lstart = dl->S;
             /* modular images are no longer needed */
-            if(modgbs->wide){
-              free(pol[0]->cf_64);
-              pol[0]->cf_64 = NULL;
-            }
-            else{
-              free(pol[0]->cf_32);
-              pol[0]->cf_32 = NULL;
-            }
+            modpoly_free_images(pol[0], modgbs->blk, modgbs->nblk);
             break;
           }
         }
       }
     }
   }
-  free(ok);
   return 1;
 }
 
@@ -2265,21 +2025,16 @@ static inline int verif_lifted_rational_wcoef(gb_modpoly_t modgbs, data_lift_t d
       for(int i = 0; i < thrds; i++){
 
         mp_limb_t prime = modgbs->primes[modgbs->nprimes - (thrds - i) ];
-        uint64_t coef = modgbs->wide ?
-          MODCF64(modgbs->modpolys[k], dl->coef[k], modgbs->nprimes  - (thrds - i)) :
-          MODCF(modgbs->modpolys[k], dl->coef[k], modgbs->nprimes  - (thrds - i));
-        int boo = verif_coef(dl->num[k], dl->den[k], prime, coef);
+        mp_limb_t pinv = modgbs->pinvs[modgbs->nprimes - (thrds - i) ];
+        uint64_t coef = MODCF(modgbs->modpolys[k], dl->coef[k], modgbs->nprimes  - (thrds - i));
+        int boo = verif_coef(dl->num[k], dl->den[k], prime, pinv, coef);
         if(boo){
-          coef = modgbs->wide ?
-            MODCF64(modgbs->modpolys[k], dl->coef2[k], modgbs->nprimes  - (thrds - i)) :
-            MODCF(modgbs->modpolys[k], dl->coef2[k], modgbs->nprimes  - (thrds - i));
-          boo = verif_coef(dl->num2[k], dl->den2[k], prime, coef);
+          coef = MODCF(modgbs->modpolys[k], dl->coef2[k], modgbs->nprimes  - (thrds - i));
+          boo = verif_coef(dl->num2[k], dl->den2[k], prime, pinv, coef);
         }
         if(boo){
-          coef = modgbs->wide ?
-            MODCF64(modgbs->modpolys[k], dl->coef3[k], modgbs->nprimes  - (thrds - i)) :
-            MODCF(modgbs->modpolys[k], dl->coef3[k], modgbs->nprimes  - (thrds - i));
-          boo = verif_coef(dl->num3[k], dl->den3[k], prime, coef);
+          coef = MODCF(modgbs->modpolys[k], dl->coef3[k], modgbs->nprimes  - (thrds - i));
+          boo = verif_coef(dl->num3[k], dl->den3[k], prime, pinv, coef);
         }
 
         if(!boo){
@@ -2374,10 +2129,300 @@ static inline int reconstructcoeff3(data_lift_t dl, int32_t i, mpz_t mod_p,
   return 1;
 }
 
+/* sets num / den to the reduced fraction n / d */
+static inline void set_reduced_fraction(mpz_t num, mpz_t den,
+                                        const mpz_t n, const mpz_t d,
+                                        mpz_t tmp){
+  mpz_gcd(tmp, n, d);
+  mpz_divexact(num, n, tmp);
+  mpz_divexact(den, d, tmp);
+}
+
+/*
+  Reconstructs simultaneously the k coefficients of index w[0], .., w[k-1]
+  of the i-th polynomial, which share the denominator g * d, where g is a
+  guessed denominator and d is unknown, from their images modulo the np
+  first primes, whose product is mod_p.
+
+  With u_1, .., u_k the CRT images of the coefficients modulo m, the vector
+  (2^s d, n_1, .., n_k) with n_j = g d u_j mod m is a short vector of the
+  lattice spanned by (2^s, g u_1, .., g u_k) and m e_1, .., m e_k. Since
+  n_j / (g d) is a coefficient of the polynomial, n_j has about the bitsize
+  of g d times the size of the coefficient: the first column is scaled by
+  2^s, s = bits(g) - 1, so that all entries have about the same size. LLL
+  then finds this vector, heuristically, once bits(m) exceeds about
+  bits(n) + bits(d) / k, instead of bits(n) + 2 bits(d) when a single
+  coefficient is reconstructed with the guess g.
+
+  Since n_j has about s + bits(d) bits, the t = s - LLL_TRUNC_SLACK lowest
+  bits of the entries are irrelevant: LLL is run on the lattice spanned by
+  (2^(s-t), x_1, .., x_k) and m' e_1, .., m' e_k, with x_j and m' the
+  entries g u_j mod m and m shifted right by t bits. It contains
+  (2^(s-t) d, n_1 / 2^t + e_1, ..), with |e_j| <= 2 d + 1, which is still the
+  short vector, while its entries have bits(m) - t bits instead of bits(m):
+  this makes LLL several times faster for a large guess.
+
+  The n_j are then recomputed from d as g d u_j mod m (symmetric remainder)
+  and a candidate is accepted when 2^s d and all the n_j are at most
+  2^((s + k bits(m)) / (k + 1) - RR_MARGIN); d (positive) and the n_j are
+  then stored in den and num[0], .., num[k-1], so that the j-th coefficient
+  is num[j] / (g den).
+
+  returns 1 if a candidate has been found, else 0.
+ */
+static int lll_common_den(gb_modpoly_t modgbs, data_lift_t dl, int32_t i,
+                          const int32_t *w, const int k, const uint32_t np,
+                          const mpz_t mod_p, const mpz_t guess,
+                          mpz_t den, mpz_t *num){
+  if(k < 2){
+    return 0;
+  }
+  double rt = realtime();
+  modpolys_t *pol = modgbs->modpolys + i;
+
+  fmpz_comb_t comb;
+  fmpz_comb_temp_t comb_temp;
+  fmpz_comb_init(comb, modgbs->primes, np);
+  fmpz_comb_temp_init(comb_temp, comb);
+  fmpz_t y, m, g;
+  fmpz_init(y);
+  fmpz_init(m);
+  fmpz_init(g);
+  fmpz_set_mpz(m, mod_p);
+  fmpz_set_mpz(g, guess);
+  const slong s = fmpz_bits(g) > 1 ? fmpz_bits(g) - 1 : 0;
+  const slong t = s > LLL_TRUNC_SLACK ? s - LLL_TRUNC_SLACK : 0;
+
+  /* x_j = g u_j mod m */
+  fmpz *x = _fmpz_vec_init(k);
+  fmpz_mat_t B;
+  fmpz_mat_init(B, k + 1, k + 1);
+  fmpz_one(fmpz_mat_entry(B, 0, 0));
+  fmpz_mul_2exp(fmpz_mat_entry(B, 0, 0), fmpz_mat_entry(B, 0, 0), s - t);
+  for(int j = 0; j < k; j++){
+    for(uint32_t l = 0; l < np; l++){
+      modgbs->cf_64[l] = MODCF(pol[0], w[j], l);
+    }
+    fmpz_multi_CRT_ui(y, modgbs->cf_64, comb, comb_temp, 0);
+    fmpz_mul(y, y, g);
+    fmpz_mod(x + j, y, m);
+    fmpz_fdiv_q_2exp(fmpz_mat_entry(B, 0, j + 1), x + j, t);
+    fmpz_fdiv_q_2exp(fmpz_mat_entry(B, j + 1, j + 1), m, t);
+  }
+  fmpz_lll_t fl;
+  fmpz_lll_context_init_default(fl);
+  /* the reduction is not certified: on these small lattices, fmpz_lll
+     spends most of its time beyond the floating-point reduction (up to 10
+     times more with FLINT 3.1), while the candidates found are checked
+     anyway, by their sizes below and then with new primes */
+  if(fmpz_lll_d_heuristic(B, NULL, fl) == -1){
+    fmpz_lll(B, NULL, fl);
+  }
+
+  const slong bits = (s + (slong)k * (slong)fmpz_bits(m)) / (k + 1) - RR_MARGIN;
+  fmpz *d = fmpz_mat_entry(B, 0, 0);
+  int ok = bits > 0 && !fmpz_is_zero(d)
+    && (slong)fmpz_val2(d) >= s - t;
+  if(ok){
+    fmpz_fdiv_q_2exp(d, d, s - t);
+    fmpz_abs(d, d);
+    ok = ((slong)fmpz_bits(d) + s <= bits);
+  }
+  for(int j = 0; j < k && ok; j++){
+    fmpz_mul(y, d, x + j);
+    fmpz_smod(x + j, y, m);
+    ok = ((slong)fmpz_bits(x + j) <= bits);
+  }
+  if(ok){
+    fmpz_get_mpz(den, d);
+    for(int j = 0; j < k; j++){
+      fmpz_get_mpz(num[j], x + j);
+    }
+    dl->lll_nsucc++;
+  }
+
+  _fmpz_vec_clear(x, k);
+  fmpz_mat_clear(B);
+  fmpz_clear(y);
+  fmpz_clear(m);
+  fmpz_clear(g);
+  fmpz_comb_temp_clear(comb_temp);
+  fmpz_comb_clear(comb);
+  dl->lll_ntries++;
+  dl->lll_time += realtime() - rt;
+  return ok;
+}
+
+/*
+  Reconstructs simultaneously (see lll_common_den) the LLL witnesses of the
+  i-th polynomial, at most kmax of them, with the guessed denominator
+  guess. This matters for the polynomials whose denominator has a large
+  factor which is not in the previous ones (e.g. the first polynomial, for
+  which no denominator is guessed).
+
+  The candidate is stored as the reconstructed values of the three RR
+  witnesses (and their lcm in cden), so that it is checked with the next
+  prime as these.
+
+  returns 1 if a candidate has been found, else 0.
+ */
+static int lll_witnesses(gb_modpoly_t modgbs, data_lift_t dl, int32_t i,
+                         const mpz_t mod_p, const mpz_t guess, const int kmax){
+  const int k = MIN(dl->nlwit[i], kmax);
+  const int32_t *w = dl->lwit + (size_t)i * LLL_WIT_K;
+  mpz_t den, gd, num[LLL_WIT_K];
+  mpz_init(den);
+  mpz_init(gd);
+  for(int j = 0; j < LLL_WIT_K; j++){
+    mpz_init(num[j]);
+  }
+  const int ok = lll_common_den(modgbs, dl, i, w, k, modgbs->nprimes,
+                                mod_p, guess, den, num);
+  if(ok){
+    mpz_mul(gd, den, guess);
+    mpz_set_ui(dl->cden[i], 1);
+    for(int j = 0; j < k; j++){
+      /* stores the witnesses used by rational reconstruction */
+      if(w[j] == dl->coef[i]){
+        set_reduced_fraction(dl->num[i], dl->den[i], num[j], gd, dl->tmp);
+      }
+      if(w[j] == dl->coef2[i]){
+        set_reduced_fraction(dl->num2[i], dl->den2[i], num[j], gd, dl->tmp);
+      }
+      if(w[j] == dl->coef3[i]){
+        set_reduced_fraction(dl->num3[i], dl->den3[i], num[j], gd, dl->tmp);
+      }
+      /* the denominator of num[j] / (g d) */
+      mpz_gcd(dl->tmp, num[j], gd);
+      mpz_divexact(dl->tmp, gd, dl->tmp);
+      mpz_lcm(dl->cden[i], dl->cden[i], dl->tmp);
+    }
+    mpz_set(dl->gden, dl->cden[i]);
+  }
+  mpz_clear(den);
+  mpz_clear(gd);
+  for(int j = 0; j < LLL_WIT_K; j++){
+    mpz_clear(num[j]);
+  }
+  return ok;
+}
+
+/* estimated elapsed time of a call to lll_common_den with k coefficients
+   and a guessed denominator, modulo an integer of the given bitsize
+   (fitted with FLINT's fmpz_lll on random2_7_7, random2_8_8 and
+   minrank_d_2_p_3_q_7_r_3, 3000 to 72000 bits; the cost grows about as
+   (k + 1)^2.37). It was fitted before the lattices were truncated (see
+   lll_common_den), which makes LLL 2 to 4 times faster for a large guess:
+   it is kept as an upper bound, so that the attempts, hence the number of
+   primes, do not change. */
+static inline double lll_guess_cost(const int k, const double bits){
+  return 7.6e-10 * pow(k + 1, 2.37) * pow(bits, 1.3);
+}
+
+/* same for an attempt of reconstructing the witnesses: LLL_WIT_K of them
+   with the guessed denominator, then, if noguess is nonzero, LLL_WIT_K1 of
+   them without guess, a lattice on which LLL is much slower */
+static inline double lll_witnesses_cost(const double bits, const int noguess){
+  return lll_guess_cost(LLL_WIT_K, bits)
+    + (noguess ? 5.0e-11 * pow(LLL_WIT_K1 + 1, 2.37) * pow(bits, 1.63) : 0);
+}
+
+/* estimated elapsed time of the application of the trace for one prime,
+   from the operations recorded in the trace, with the weights of the cost
+   model of hensel.c (see HENSEL_KAPPA_F4); 0 if no trace is learned */
+static inline double lll_prime_cost(const md_t *st){
+  if(st == NULL || st->tr == NULL){
+    return 0;
+  }
+  return 1.5e-10 * (double)st->tr->nmadd + 2.6e-10 * (double)st->tr->nmadd_new
+    + 2.2e-9 * (double)st->tr->nterms;
+}
+
+/* number of primes of the next attempt of LLL after a failed one with
+   nprimes primes: LLL costs about A primes (A is the ratio of the cost of
+   the attempt to the cost of a prime), and trying again after a growth of
+   g percent of the number of primes loses up to g * nprimes primes when
+   LLL succeeds, hence the growth is about sqrt(2 A / nprimes), at least
+   LLL_WIT_GROWTH percent. With nthreads threads, the trace is applied to
+   nthreads primes at once while LLL runs on one thread: in elapsed time,
+   an attempt then costs nthreads times more primes. It only depends on the
+   trace, on the number of primes and on the number of threads, so that the
+   number of primes used is reproducible for a given number of threads. */
+static inline int32_t lll_next_attempt(const int32_t nprimes,
+                                       const double cost, const double pcost,
+                                       const int nthreads){
+  double g = LLL_WIT_GROWTH / 100.0;
+  if(pcost > 0){
+    const double A = MAX(1, nthreads) * cost / pcost;
+    g = MAX(g, sqrt(2 * A / nprimes));
+  }
+  return MAX(nprimes + 1, (int32_t)(nprimes * (1 + g)));
+}
+
+/* above this number of threads, the witnesses are reconstructed once per
+   batch of primes (see witness_attempt_due) */
+#define WIT_BATCH_MIN 4
+/* number of primes of a batch left after an attempt, see
+   witness_attempt_due */
+#define WIT_BATCH_SLACK 2
+
+/* whether the witnesses are reconstructed with the current prime: every
+   rr primes. With nthreads > WIT_BATCH_MIN threads, the trace is applied to
+   batches of nthreads primes at once, and an attempt in the middle of a
+   batch saves no time, since the whole batch is computed anyway: the
+   attempts are then made at most once per batch, with WIT_BATCH_SLACK
+   primes of the batch left to check a reconstruction found (see
+   verif_lifted_rational_wcoef and verif_lifted_basis), so that its
+   checks do not need another batch. Most attempts fail, and they are made
+   by a single thread while the others wait. */
+static inline int witness_attempt_due(const gb_modpoly_t modgbs,
+                                      const data_lift_t dl){
+  if(dl->batch <= WIT_BATCH_MIN){
+    return modgbs->nprimes % dl->rr == 0;
+  }
+  const int64_t period = MAX(dl->rr, dl->batch);
+  return (dl->nall + WIT_BATCH_SLACK) % period == 0
+    && (int32_t)modgbs->nprimes >= dl->rr_next;
+}
+
+/* estimated elapsed time (in seconds) of an attempt of reconstructing the
+   witnesses of a polynomial which fails, with a modulus of the given
+   bitsize (fitted on random2_10_10, 16000 to 460000 bits, where it
+   dominates the attempts) */
+static inline double rr_attempt_cost(const double bits){
+  return 1.1e-10 * pow(bits, 1.59);
+}
+
+/* number of primes of the next attempt of reconstructing the witnesses,
+   with batches of nthreads primes, after an attempt with nprimes primes
+   which reconstructed none: the polynomials are reconstructed in a few
+   attempts (by groups of polynomials with coefficients of about the same
+   size), the frontier polynomial failing in between. As for LLL (see
+   lll_next_attempt), an attempt costs about A primes of elapsed time, and
+   the next one is made after a growth of about sqrt(2 A / nprimes) of the
+   number of primes. Delaying the attempts costs primes only for the last
+   group of polynomials, but the cost of a prime (F4) does not include the
+   lifting steps applied to each prime: the growth is limited to
+   RR_MAX_GROWTH percent, which bounds the primes lost. It only depends on
+   the trace, on the number of primes and on the number of threads. */
+#define RR_MAX_GROWTH 3
+
+static inline int32_t rr_next_attempt(const int32_t nprimes,
+                                      const double cost, const double pcost,
+                                      const int nthreads){
+  if(pcost <= 0){
+    return 0;
+  }
+  const double A = MAX(1, nthreads) * cost / pcost;
+  const double g = MIN(RR_MAX_GROWTH / 100.0, sqrt(2 * A / nprimes));
+  return (int32_t)(nprimes * (1 + g));
+}
+
 static void ratrecon_gb(gb_modpoly_t modgbs, data_lift_t dl,
                         mpz_t mod_p, mpz_t prod_p,
                         rrec_data_t recdata1, rrec_data_t recdata2,
-                        int thrds, double *st_crt, double *st_rrec, double *st_wit){
+                        int thrds, double *st_crt, double *st_rrec, double *st_wit,
+                        const double pcost){
 
   double st = realtime();
   verif_lifted_rational_wcoef(modgbs, dl, thrds);
@@ -2402,16 +2447,9 @@ static void ratrecon_gb(gb_modpoly_t modgbs, data_lift_t dl,
   }
   *st_rrec += realtime()-st;
   if(dl->lstart != dl->start){
-    if(msolve_gb_lifting == 1){
-      dl->start = crt_ratrecon_lift_modgbs_mr(modgbs, dl, dl->lstart, dl->start,
-                                              mod_p, recdata1,
-                                              st_crt, st_rrec);
-    }
-    else{
-      dl->start = crt_ratrecon_lift_modgbs(modgbs, dl, dl->lstart, dl->start,
-                                           mod_p, recdata1, recdata2,
-                                           st_crt, st_rrec);
-    }
+    dl->start = crt_ratrecon_lift_modgbs(modgbs, dl, dl->lstart, dl->start,
+                                         mod_p, recdata1, recdata2,
+                                         st_crt, st_rrec, pcost);
   }
   dl->lstart = dl->start;
 
@@ -2432,7 +2470,8 @@ static void ratrecon_gb(gb_modpoly_t modgbs, data_lift_t dl,
   set_recdata(recdata2, mod_p);
 
   st = realtime();
-  if(modgbs->nprimes % dl->rr == 0){
+  if(witness_attempt_due(modgbs, dl)){
+    int progress = 0;
     for(int32_t i = dl->lstart; i < dl->lend; i++){
       if(modgbs->modpolys[i]->len==0){
           dl->check1[i]++;
@@ -2451,6 +2490,11 @@ static void ratrecon_gb(gb_modpoly_t modgbs, data_lift_t dl,
           }
         }
         mpz_set(dl->pgden, dl->gden);
+        double rt = realtime();
+        witness_crt_window(modgbs, dl, i, dl->lend);
+        rt = realtime() - rt;
+        *st_crt += rt;
+        st += rt; /* not counted as reconstruction */
         int b = reconstructcoeff(dl, i, mod_p,
                                recdata1, recdata2);
         if(b){
@@ -2459,14 +2503,48 @@ static void ratrecon_gb(gb_modpoly_t modgbs, data_lift_t dl,
         if(b){
           b = reconstructcoeff3(dl, i, mod_p, recdata1, recdata2);
         }
+        /* the numerators found by LLL are multiples of the guess times
+           the coefficients, hence LLL is not tried before the modulus has
+           the bitsize of the guess */
+        const double lcost = lll_witnesses_cost(mpz_sizeinbase(mod_p, 2),
+                                                dl->infl >= LLL_WIT_INFL);
+        if(!b && (int32_t)modgbs->nprimes >= dl->lll_next
+           && mpz_sizeinbase(mod_p, 2) >= mpz_sizeinbase(dl->pgden, 2) + RR_MARGIN
+           && (pcost == 0 || dl->lll_cost + lcost
+               <= LLL_WIT_BUDGET / 100.0 * modgbs->nprimes * pcost)){
+          dl->lll_cost += lcost;
+          /* with the guessed denominator, then without it, since the
+             guess inflates the numerators when it shares little with the
+             denominator of this polynomial */
+          b = lll_witnesses(modgbs, dl, i, mod_p, dl->pgden, LLL_WIT_K);
+          /* the attempt without guess only pays when the guess carries
+             factors foreign to the denominator, which has not been seen
+             so far on many systems (all denominators then divide about
+             the same integer) */
+          if(!b && mpz_cmp_ui(dl->pgden, 1) && dl->infl >= LLL_WIT_INFL){
+            mpz_t one;
+            mpz_init_set_ui(one, 1);
+            b = lll_witnesses(modgbs, dl, i, mod_p, one, LLL_WIT_K1);
+            mpz_clear(one);
+          }
+          dl->lll_next = b ? (int32_t)modgbs->nprimes + 1
+            : lll_next_attempt(modgbs->nprimes, lcost, pcost, dl->batch);
+        }
         if(!b){
           dl->check1[i] = 0;
           break;
         }
         else{
+          progress |= (dl->check1[i] == 0);
           dl->check1[i]++;
         }
       }
+    }
+    if(dl->batch > WIT_BATCH_MIN){
+      dl->rr_next = progress ? 0
+        : rr_next_attempt(modgbs->nprimes,
+                          rr_attempt_cost(mpz_sizeinbase(mod_p, 2)),
+                          pcost, dl->batch);
     }
   }
   *st_rrec += realtime()-st;
@@ -2522,25 +2600,95 @@ static void reset_learning_data(mstrace_t msd, md_t *st){
   free_elim_drl_data(st);
 }
 
-/* smallest prime greater than n; n is expected to be far below 2^63 so
- * that the result fits in an unsigned long */
-static uint64_t next_prime_64(uint64_t n){
-  mpz_t p;
-  mpz_init_set_ui(p, n);
-  mpz_nextprime(p, p);
-  const uint64_t ret = mpz_get_ui(p);
-  mpz_clear(p);
-  return ret;
+/* frees the bases modulo the primes of the current batch which have not
+ * been used (see core_groebner_qq) and the arrays of the batch */
+static void gb_free_batch(bs_t **bbs, uint64_t *bprimes, int *bbad,
+                          double *bstf4, const int nthreads){
+  for(int i = 0; i < nthreads; i++){
+    if(bbs[i] != NULL){
+      free_basis_and_only_local_hash_table_data(&(bbs[i]));
+    }
+  }
+  free(bbs);
+  free(bprimes);
+  free(bbad);
+  free(bstf4);
 }
 
-/* returns 1 if some coefficient of some input generator vanishes modulo
- * fc; same as is_lucky_prime_ui, but for 64-bit primes */
-static int is_lucky_prime_u64(uint64_t fc, const bs_t *bs){
-  mpz_t p;
-  mpz_init_set_ui(p, fc);
-  const int ret = is_lucky_prime(p, bs);
-  mpz_clear(p);
-  return ret;
+/* the application of the tracer to one prime of a batch, by a thread
+ * started with pthread_create (see core_groebner_qq) */
+typedef struct{
+  gb_modpoly_array_struct *modgbs;
+  int32_t num_gb;
+  const int32_t *leadmons_ori;
+  int32_t *leadmons_cur;
+  bs_t *bs;
+  md_t *st;
+  uint64_t prime;
+  int *bad;
+  bs_t **res;
+  double *time;
+} gb_apply_arg_t;
+
+static void *gb_apply_worker(void *p){
+  gb_apply_arg_t *a = (gb_apply_arg_t *)p;
+  const double rt = realtime();
+  *(a->res) = gb_modular_trace_apply(a->modgbs, a->num_gb, a->leadmons_ori,
+                                     a->leadmons_cur, a->bs, a->st,
+                                     a->prime, a->bad);
+  *(a->time) = realtime() - rt;
+  return NULL;
+}
+
+/* default bitsize of the primes of the multi-modular computation of
+   core_groebner_qq, 31 or 52 (F4 then computes with 64 bit integers, its
+   vectorized kernels need primes below 2^52): with AVX-512 IFMA, F4 costs
+   less per bit of the modulus with primes of 52 bits */
+#if defined HAVE_AVX512_IFMA
+#define GB_PRIME_BITS_DEFAULT 52
+#else
+#define GB_PRIME_BITS_DEFAULT 31
+#endif
+
+/* a random prime of pbits bits */
+static uint64_t gb_random_prime(const int pbits){
+  if(pbits == 52){
+    const uint64_t r = (((uint64_t)rand() << 31) ^ (uint64_t)rand())
+      & (((uint64_t)1 << 50) - 1);
+    return n_nextprime(((uint64_t)1 << 51) + r, 1);
+  }
+  return next_prime(rand() % (1303905301 - (1<<30) + 1) + (1<<30));
+}
+
+/* the prime following prime among the primes of pbits bits, cyclically */
+static uint64_t gb_next_prime(const uint64_t prime, const int pbits){
+  if(pbits == 52){
+    uint64_t p = n_nextprime(prime, 1);
+    if(p >= ((uint64_t)1 << 52) - ((uint64_t)1 << 32)){
+      p = n_nextprime((uint64_t)1 << 51, 1);
+    }
+    return p;
+  }
+  const uint32_t lprime = 1303905299;
+  uint64_t p = next_prime(prime);
+  if(p >= lprime){
+    p = next_prime(1<<30);
+  }
+  return p;
+}
+
+/* returns 1 if prime divides a coefficient of the input, i.e. it is not
+   a lucky prime (same as is_lucky_prime_ui, for primes of 64 bits) */
+static int gb_is_unlucky_prime(const uint64_t prime, const bs_t * const bs){
+  for(len_t i = 0; i < bs->ld; ++i){
+    mpz_t *cf = bs->cf_qq[bs->hm[i][COEFFS]];
+    for(len_t j = 0; j < bs->hm[i][LENGTH]; ++j){
+      if(mpz_fdiv_u64(cf[j], prime) == 0){
+        return 1;
+      }
+    }
+  }
+  return 0;
 }
 
 gb_modpoly_t *core_groebner_qq(
@@ -2550,13 +2698,18 @@ gb_modpoly_t *core_groebner_qq(
         md_t *st,
         int32_t *errp,
         const len_t fc,
-        const int print_gb
+        const int print_gb,
+        const int prime_bits,
+        const int local_threads
         )
 {
-  /* the lead terms of the basis learned by a signature-based run, which
-     guide the learning by F4 replacing its trace, see relearn_by_f4() */
-  hm_t *sref  = NULL;
-  len_t nsref = 0;
+  /* number of restarts after too many bad primes of 52 bits: the trace
+     is learned modulo a prime of 31 bits, and if the F4 of 64 bits
+     disagrees with it on every prime, the computation would restart
+     forever, so that the next attempts use primes of 31 bits */
+  int wide_restarts = 0;
+  /* the warning about local_threads is printed once, not at each restart */
+  int lthrds_warned = 0;
 
 restart:
 
@@ -2576,26 +2729,26 @@ restart:
     normalize_initial_basis(bs, st->gfc);
   }
 
-  uint32_t prime = 0;
-  uint32_t primeinit = 0;
-  uint32_t lprime = 1303905299;
-  /* application prime when the signature record is replayed at wide
-   * primes (only used then) */
-  uint64_t prime64 = 0;
+  /* the trace is learned modulo a prime of 31 bits, the size of the
+     next ones is chosen afterwards */
+  int pbits = 31;
+  uint64_t prime = 0;
+  uint64_t primeinit = 0;
 
-  prime = next_prime(rand() % (1303905301 - (1<<30) + 1) + (1<<30));
-  while(fc == 0 && is_lucky_prime_ui(prime, bs)){
-    prime = next_prime(rand() % (1303905301 - (1<<30) + 1) + (1<<30));
+  prime = gb_random_prime(pbits);
+  while(fc == 0 && gb_is_unlucky_prime(prime, bs)){
+    prime = gb_random_prime(pbits);
   }
 
   primeinit = prime;
-  msd->lp->p[0] = primeinit;
   if(fc){
-    msd->lp->p[0] = fc;
     primeinit = fc;
   }
+  if(!GB_PRIME_IS_WIDE(primeinit)){
+    msd->lp->p[0] = primeinit;
+  }
   if(info_level){
-      fprintf(VERBSTREAM, "Initial prime = %d\n", msd->lp->p[0]);
+      fprintf(VERBSTREAM, "Initial prime = %" PRIu64 "\n", (uint64_t)primeinit);
   }
 
   int success = 1;
@@ -2627,20 +2780,28 @@ restart:
                                                  msd->num_gb, msd->leadmons_ori,
                                                  msd->btrace[0],
                                                  bs, st,
-                                                 msd->lp->p[0],
+                                                 primeinit,
                                                  info_level,
                                                  print_gb,
                                                  truncate_lifting,
                                                  0,
                                                  maxbitsize,
-                                                 &success, &sref, &nsref);
+                                                 &success);
+    if(st->zz_nonunit != 0){
+      if(dlinit){
+        data_lift_clear(dlift);
+      }
+      free_rrec_data(recdata1);
+      free_rrec_data(recdata2);
+      *errp = 3;
+      return modgbsp;
+    }
     if(is_empty == 1 || print_gb == 1 || (*modgbsp)->ld == 0){
       if(dlinit){
         data_lift_clear(dlift);
       }
       free_rrec_data(recdata1);
       free_rrec_data(recdata2);
-      free(sref);
 
       return modgbsp;
     }
@@ -2658,6 +2819,7 @@ restart:
       int32_t *ldeg = array_nbdegrees((*msd->leadmons_ori), msd->num_gb[0],
                                       bs->ht->nv - st->nev, &nb);
       data_lift_init(dlift, (*modgbsp)->ld, ldeg, nb);
+      dlift->nthreads = st->nthrds;
       choose_coef_to_lift((*modgbsp), dlift);
       free(ldeg);
       dlinit = 1;
@@ -2702,500 +2864,187 @@ restart:
 
 
     learn = 0;
-    /* The trace, of F4 or of a signature-based run, is applied at two
-     * ~31-bit primes, the first one warming up the data, and then at a
-     * wide prime, see F4_WIDE_BITS, and the walk goes on with the primes
-     * of the size which gives more bits of the coefficients per second: a
-     * wide prime gives up to twice the bits, but the linear algebra at
-     * wide primes is slower for denser matrices. The time at the wide prime
-     * includes the widening of the images stored so far, which keeps the
-     * decision on the side of the ~31-bit primes. */
-    int wide_walk = 0;
-    /* 0, 1, 2: the probe applications of the trace, 3: decided */
-    int probe = 0;
-    double tprobe[2] = {0, 0};
-    /* the size of the wide primes, see F4_WIDE_BITS */
-    int wbits = st->tr != NULL && st->tr->sgr != NULL
-      && !sig_record_banded(st->tr->sgr) ? SIG_WIDE_BITS : F4_WIDE_BITS;
-    uint64_t wlo = (uint64_t)1 << wbits;
-    uint64_t whi = (uint64_t)1 << (wbits + 1);
-    {
-      /* seed a random wide prime from two rand() calls */
-      uint64_t r = ((uint64_t)rand() << 31) | (uint64_t)rand();
-      prime64 = wlo + r % wlo;
-      prime64 = next_prime_64(prime64);
+    if(fc == 0){
+      pbits = (prime_bits == 31 || prime_bits == 52) ? prime_bits
+        : GB_PRIME_BITS_DEFAULT;
+      if(pbits == 52 && wide_restarts > 0){
+        pbits = 31;
+        if(info_level){
+          fprintf(VERBSTREAM, "Too many bad primes of 52 bits, ");
+          fprintf(VERBSTREAM, "falling back to primes of 31 bits\n");
+        }
+      }
     }
-    prime = next_prime(rand() % (1303905301 - (1<<30) + 1) + (1<<30));
+    if(pbits == 52){
+      gb_modpoly_widen((*modgbsp));
+    }
     if(info_level){
-        if(wide_walk){
-          printf("application phase at %d-bit primes\n", wbits);
-          fflush(stdout);
-          fprintf(VERBSTREAM, "New prime = %lu\n", (unsigned long)prime64);
-        }
-        else{
-          fprintf(VERBSTREAM, "New prime = %d\n", prime);
-        }
+      fprintf(VERBSTREAM, "Primes of %d bits\n", pbits);
     }
-    /* the bases of the next primes, computed together in one application
-       of the trace, see core_f4_multi() */
-    /* With several threads the trace is applied at as many primes at
-       once, each thread applying it at one prime with its own copy of
-       the hash table; the linear algebra of one prime is too small for
-       many threads. These bases are queued, too. */
-    const int par = st->nthrds;
-    dlift->nthrds = par;
-    /* whether the primes are applied in parallel batches; the probes and
-       the applications at single primes use all threads in the linear
-       algebra, which is faster for few large matrices, see the first
-       batch below. */
-    int par_batch = par > 1;
-    int batches = 0;
-    /* the time of the first application, with all threads */
-    double tfirst = 0;
-    const int qsz = par > 1 ? par * MULTI_PRIMES : MULTI_PRIMES;
-    bs_t **mbs    = (bs_t **)calloc((size_t)qsz, sizeof(bs_t *));
-    uint64_t *mpr = (uint64_t *)calloc((size_t)qsz, sizeof(uint64_t));
-    int mld = 0, mnx = 0;
-    /* the time of such a pass, -1 before the first one, whether passes
-       are not possible, and the primes used so far, in units of ~31-bit
-       primes */
-    double tpass = -1;
-    /* with several threads, the primes are applied in parallel instead */
-    int multi_off = !msolve_multi_primes || par > 1;
-    /* with several threads, passes at MULTI_PRIMES primes for each
-       thread, see below: whether they are not possible, the time of such
-       a parallel pass, -1 before the first one, and the time of the last
-       batch of single primes per ~31-bit prime of each thread, 0 before
-       the first one */
-    int mpar_off = !msolve_multi_primes || par == 1;
-    double tppass = -1, ubatch = 0;
-    double r31 = 0;
-    /* the time spent applying a trace of a signature-based run, and
-       whether it was replaced by a trace learned by F4 */
-    double tsig = 0;
-    int relearned = st->nev > 0 || st->tr == NULL || st->tr->sgr == NULL;
-    const double tlearn = st->learning_rtime;
+    prime = gb_random_prime(pbits);
+    if(info_level){
+        fprintf(VERBSTREAM, "New prime = %" PRIu64 "\n", (uint64_t)prime);
+    }
+    /* The trace is applied to batches of nthreads primes in parallel (one
+     * prime per thread); the images are then copied and the lifting steps
+     * applied prime by prime, in the order of the primes, as with one
+     * thread, so that the output does not depend on the number of threads.
+     * The primes used do: the reconstruction attempts are spaced by the
+     * batches, and the end of the last batch is wasted. */
+    const int nthreads = st->nthrds;
+    /* With lthrds local threads, the batches have nthreads / lthrds primes,
+     * each computed by lthrds threads: the F4 applications in progress, the
+     * bases they return and the images waiting for the next reconstruction
+     * attempt (spaced by the batches) take less memory. The primes used
+     * then depend on lthrds. */
+    int lthrds = 1;
+    if(local_threads > 1){
+      if(nthreads % local_threads == 0){
+        lthrds = local_threads;
+      }
+      else if(!lthrds_warned){
+        fprintf(ERRSTREAM, "Warning: %d local threads do not divide %d "
+                "threads, the tracer is applied with one thread per "
+                "prime.\n", local_threads, nthreads);
+        lthrds_warned = 1;
+      }
+    }
+    if(info_level && lthrds > 1){
+      fprintf(VERBSTREAM, "%d primes in parallel, %d threads each\n",
+              nthreads / lthrds, lthrds);
+    }
+    const int nb = nthreads / lthrds;
+    dlift->batch = nb;
+    uint64_t *bprimes = (uint64_t *)malloc(nb * sizeof(uint64_t));
+    bs_t **bbs = (bs_t **)calloc(nb, sizeof(bs_t *));
+    int *bbad = (int *)calloc(nb, sizeof(int));
+    double *bstf4 = (double *)calloc(nb, sizeof(double));
+    int bpos = nb;
+    /* number of polynomials lifted when the free memory was last returned
+       to the system (see below) */
+    int32_t trimmed = 0;
     while(apply){
 
-      int nthrds = 1; /* mono-threaded mult-mid comp */
-
-      if(!relearned && mnx >= mld && probe >= 3
-         && tsig >= SIG_RELEARN * tlearn){
-        relearned = 1;
-        if(relearn_by_f4(bs, st, msd->lp->p[0], msd->leadmons_ori[0],
-                         msd->num_gb[0], sref, nsref)){
-          if(info_level > 1){
-            fprintf(VERBSTREAM, "(F4 trace)");
-          }
-          /* the probes are done again for the new trace, at the wide
-             primes for traces of F4 */
-          probe     = 0;
-          tprobe[0] = tprobe[1] = 0;
-          tpass     = -1;
-          wbits     = F4_WIDE_BITS;
-          wlo       = (uint64_t)1 << wbits;
-          whi       = (uint64_t)1 << (wbits + 1);
-          prime64   = next_prime_64(wlo + (prime64 % wlo));
+      if(bpos == nb){
+#ifdef __GLIBC__
+        if(dlift->S != trimmed){
+          /* the modular images of the polynomials lifted since then have
+             been free-ed: the blocks of rows have various sizes, so that
+             the freed ones are hardly reused for the next ones, and glibc
+             keeps them in its heaps */
+          malloc_trim(0);
+          trimmed = dlift->S;
         }
-      }
-      if(probe < 3){
-        wide_walk = probe == 2;
-      }
-      /* is the basis of the next prime computed already? */
-      const int queued = mnx < mld;
-      /* A pass applying the trace at MULTI_PRIMES primes costs about the
-         same for any number of primes needed, so it is only done where
-         it is clearly cheaper per prime than applying the trace at single
-         primes of the size chosen by the probe, and where at least as many
-         primes were used already as the pass costs: the number of primes
-         needed roughly doubles, so then most of the primes of the pass are
-         needed. Before the first pass its time is estimated. */
-      int multi_now = 0;
-      if(!queued && probe >= 3 && !multi_off && tprobe[0] > 0){
-        const double unit = tprobe[1] > 0
-          ? MIN(tprobe[0], tprobe[1] * 30 / wbits) : tprobe[0];
-        const double tp = tpass >= 0 ? tpass
-          : 0.6 * MULTI_PRIMES * tprobe[0];
-        multi_now = tp < 0.9 * MULTI_PRIMES * unit && tp <= r31 * unit;
-      }
-      /* the tests set NEOGB_MULTI_FORCE to apply the trace at several
-         primes at once wherever this is possible */
-      if(!queued && probe >= 3 && !multi_off
-         && getenv("NEOGB_MULTI_FORCE") != NULL){
-        multi_now = 1;
-      }
-      /* Once the trace learned by F4 is applied without new monomials,
-         each thread applies it at MULTI_PRIMES primes in one pass, see
-         core_f4_multi(). With all threads at work such a pass takes from
-         about four to more than fourteen times an application at a single
-         prime, more for larger traces whose matrices in MULTI_PRIMES lanes
-         do not fit into the caches. So the passes are only tried for small
-         traces, first by one thread while the others apply the trace at
-         single primes, see trial_pass(). This trial gives about as many
-         primes as the pass takes times an application at a single prime,
-         so it is only done once at least as many primes were used as the
-         passes taken give. They are taken if the pass of the trial is
-         clearly cheaper per prime, after at least half as many primes as
-         the passes give, and kept while they are cheaper per prime and
-         while at least as much time was spent on the primes used
-         already. */
-      int mpar_now = 0;
-      const int force = getenv("NEOGB_MULTI_FORCE") != NULL;
-      if(!queued && par_batch && probe >= 3 && !mpar_off && tprobe[0] > 0
-         && (tprobe[0] <= MPAR_MAX_TIME || force)
-         && core_f4_multi_read_only(st)){
-        const double unit = ubatch > 0 ? ubatch : (tprobe[1] > 0
-          ? MIN(tprobe[0], tprobe[1] * 30 / wbits) : tprobe[0]);
-        mpar_now = force || (tppass < 0 ? r31 >= 0.75 * MULTI_PRIMES * par
-          : (r31 >= par * MULTI_PRIMES / 2
-             && tppass < 0.75 * MULTI_PRIMES * unit
-             && tppass <= r31 * unit / par));
-      }
-      if(mpar_now){
-        const int np = par * MULTI_PRIMES;
-        for(int l = 0; l < np; l++){
-          prime = next_prime(prime);
-          if(prime >= lprime){
-            prime = next_prime(1<<30);
+#endif
+        /* generate lucky prime numbers */
+        for(int i = 0; i < nb; i++){
+          prime = gb_next_prime(prime, pbits);
+          while(gb_is_unlucky_prime(prime, bs) || prime==primeinit){
+            prime = gb_next_prime(prime, pbits);
           }
-          while(is_lucky_prime_ui(prime, bs) || prime==primeinit){
-            prime = next_prime(prime);
-            if(prime >= lprime){
-              prime = next_prime(1<<30);
-            }
-          }
-          mpr[l] = prime;
+          bprimes[i] = prime;
         }
-        if(tppass < 0 && !force){
-          double tp, ts;
-          st->nthrds = 1;
-          const int na = trial_pass(bs, st, mpr, np, par, mbs, &tp, &ts);
-          st->nthrds = par;
-          if(info_level > 1 && tp >= 0){
-            fprintf(VERBSTREAM, "(x1x%d)", MULTI_PRIMES);
+        /* over the integers, the smallest number of rounds done before a
+         * lead coefficient other than +-1 by the primes of the batch is
+         * kept, see run_f4 */
+        if(st->zz_unit != 0){
+          st->zz_rd = INT32_MAX;
+        }
+        /* F4 is run on lthrds threads for each prime */
+        st->info_level  = 0;
+        st->f4_qq_round = 2;
+        st->nthrds = lthrds;
+        if(lthrds == 1){
+#pragma omp parallel for num_threads(nb) schedule(static, 1)
+          for(int i = 0; i < nb; i++){
+            const double rt = realtime();
+            bbs[i] = gb_modular_trace_apply((*modgbsp), msd->num_gb[i],
+                                            msd->leadmons_ori[i],
+                                            msd->leadmons_current[i],
+                                            bs, st, bprimes[i], bbad + i);
+            bstf4[i] = realtime() - rt;
           }
-          /* the times under the same load; the passes are taken where
-             they save at least 40% per prime, as the trial gives more
-             primes than may be needed */
-          tppass = tp;
-          if(ts > 0){
-            ubatch = ts;
-          }
-          if(tp < 0 || ts <= 0 || tp >= 0.6 * MULTI_PRIMES * ts){
-            mpar_off = 1;
-          }
-          mld = na;
-          mnx = 0;
         }
         else{
-          int ok = 1;
-          const double t0 = realtime();
-#pragma omp parallel for num_threads(par) schedule(static, 1) reduction(min:ok)
-          for(int l = 0; l < par; l++){
-            ok = core_f4_multi(bs, st, mpr + l * MULTI_PRIMES, MULTI_PRIMES,
-                               mbs + l * MULTI_PRIMES);
+          /* the primes are not applied in a parallel region: the parallel
+             regions of F4 would be nested in it, and libgomp starts new
+             threads for each nested region instead of reusing them. Each
+             prime is applied by a thread of its own, whose parallel regions
+             are not nested. This thread only waits: running F4 here on
+             lthrds threads would shrink its pool of nthreads threads, and
+             libgomp ends the threads in excess, losing their FLINT
+             caches. */
+          pthread_t *th = (pthread_t *)malloc(nb * sizeof(pthread_t));
+          int *started = (int *)calloc(nb, sizeof(int));
+          gb_apply_arg_t *args = (gb_apply_arg_t *)malloc(nb * sizeof(gb_apply_arg_t));
+          for(int i = 0; i < nb; i++){
+            args[i].modgbs = (*modgbsp);
+            args[i].num_gb = msd->num_gb[i];
+            args[i].leadmons_ori = msd->leadmons_ori[i];
+            args[i].leadmons_cur = msd->leadmons_current[i];
+            args[i].bs = bs;
+            args[i].st = st;
+            args[i].prime = bprimes[i];
+            args[i].bad = bbad + i;
+            args[i].res = bbs + i;
+            args[i].time = bstf4 + i;
           }
-          if(ok){
-            tppass = realtime() - t0;
-            if(info_level > 1){
-              fprintf(VERBSTREAM, "(x%dx%d)", par, MULTI_PRIMES);
-            }
-            mld = np;
-            mnx = 0;
+          for(int i = 0; i < nb; i++){
+            started[i] = pthread_create(th + i, NULL, gb_apply_worker,
+                                        args + i) == 0;
           }
-          else{
-            /* no thread applied the trace, the conditions are the same
-               for all of them; the last prime is applied alone below */
-            mpar_off = 1;
-            mpar_now = 0;
-          }
-        }
-      }
-      if(mpar_now){
-        /* the bases of the pass are queued */
-      }
-      else if(!queued && par_batch && probe == 1){
-        /* the probes in parallel: the trace is applied at par-1 ~31-bit
-           primes and at one wide prime, one thread each, the mean
-           times of the good ones decide the size of the next primes */
-        const int h = par - 1;
-        for(int l = 0; l < par; l++){
-          if(l >= h){
-            prime64 = next_prime_64(prime64);
-            if(prime64 >= whi){
-              prime64 = next_prime_64(wlo);
-            }
-            while(is_lucky_prime_u64(prime64, bs)){
-              prime64 = next_prime_64(prime64);
-              if(prime64 >= whi){
-                prime64 = next_prime_64(wlo);
-              }
-            }
-            mpr[l] = prime64;
-          }
-          else{
-            prime = next_prime(prime);
-            if(prime >= lprime){
-              prime = next_prime(1<<30);
-            }
-            while(is_lucky_prime_ui(prime, bs) || prime==primeinit){
-              prime = next_prime(prime);
-              if(prime >= lprime){
-                prime = next_prime(1<<30);
-              }
-            }
-            mpr[l] = prime;
-          }
-        }
-        double *tl = (double *)calloc((size_t)par, sizeof(double));
-        int *gu    = (int *)calloc((size_t)par, sizeof(int));
-        const double t0 = realtime();
-        st->nthrds = 1;
-        const int ngu = apply_in_parallel(bs, st, mpr, par, mbs, tl, h, gu,
-                                          WIDE_FACTOR(wbits));
-        st->nthrds = par;
-        const double tb = realtime() - t0;
-        if(!relearned){
-          tsig += tb;
-        }
-        int n31 = 0, n61 = 0;
-        tprobe[0] = tprobe[1] = 0;
-        for(int l = 0; l < par; l++){
-          if(mbs[l] != NULL){
-            if(l < h){
-              tprobe[0] += tl[l];
-              n31++;
+          for(int i = 0; i < nb; i++){
+            if(started[i]){
+              pthread_join(th[i], NULL);
             }
             else{
-              tprobe[1] += tl[l];
-              n61++;
+              gb_apply_worker(args + i);
             }
           }
+          free(th);
+          free(started);
+          free(args);
         }
-        free(tl);
-        tprobe[0] = n31 > 0 ? tprobe[0] / n31 : 0;
-        tprobe[1] = n61 > 0 ? tprobe[1] / n61 : 0;
-        /* bad primes say nothing about the times, then ~31-bit primes
-           are kept as for the probes one after the other; the
-           applications at wide primes given up took too long */
-        wide_walk = n31 > 0 && n61 > 0 && ngu == 0
-          && tprobe[1] < WIDE_FACTOR(wbits) * tprobe[0];
-        if(info_level > 1){
-          if(ngu > 0){
-            fprintf(VERBSTREAM, "(31-bit primes: %.3f s at 31 bits, %d bits given up, %d threads)",
-                    tprobe[0], wbits, par);
-          }
-          else{
-            fprintf(VERBSTREAM, "(%d-bit primes: %.3f s at 31 bits, %.3f s at %d bits, %d threads)",
-                    wide_walk ? wbits : 31, tprobe[0], tprobe[1], wbits, par);
-          }
-        }
-        /* the primes given up are no bad primes, they leave the queue */
-        int q = 0;
-        for(int l = 0; l < par; l++){
-          if(!gu[l]){
-            mbs[q] = mbs[l];
-            mpr[q] = mpr[l];
-            q++;
-          }
-        }
-        free(gu);
-        probe = 3;
-        batches++;
-        /* as for the first batch, see below */
-        if(tb / par >= tfirst){
-          par_batch = 0;
-        }
-        mld = q;
-        mnx = 0;
+        st->nthrds = nthreads;
+        bpos = 0;
       }
-      else if(!queued && !multi_now && par_batch && probe >= 3){
-        /* the next par primes of the walk, the trace applied at them in
-           parallel */
-        for(int l = 0; l < par; l++){
-          if(wide_walk){
-            prime64 = next_prime_64(prime64);
-            if(prime64 >= whi){
-              prime64 = next_prime_64(wlo);
-            }
-            while(is_lucky_prime_u64(prime64, bs)){
-              prime64 = next_prime_64(prime64);
-              if(prime64 >= whi){
-                prime64 = next_prime_64(wlo);
-              }
-            }
-            mpr[l] = prime64;
-          }
-          else{
-            prime = next_prime(prime);
-            if(prime >= lprime){
-              prime = next_prime(1<<30);
-            }
-            while(is_lucky_prime_ui(prime, bs) || prime==primeinit){
-              prime = next_prime(prime);
-              if(prime >= lprime){
-                prime = next_prime(1<<30);
-              }
-            }
-            mpr[l] = prime;
-          }
-        }
-        const double t0 = realtime();
-        st->nthrds = 1;
-        apply_in_parallel(bs, st, mpr, par, mbs, NULL, 0, NULL, 0);
-        st->nthrds = par;
-        const double tb = realtime() - t0;
-        ubatch = wide_walk ? tb * 30 / wbits : tb;
-        if(!relearned){
-          tsig += tb;
-        }
-        /* after the first batch: per prime it must be faster than an
-           application at a single prime with all threads */
-        if(batches++ == 0 && tb / par >= tfirst){
-          par_batch = 0;
-        }
-        mld = par;
-        mnx = 0;
-      }
-      else if(queued){
-        /* the prime is the next one of the queue */
-      }
-      else if(wide_walk && !multi_now){
-        /* walk the primes in [2^61, 2^62), wrapping around at 2^62 */
-        prime64 = next_prime_64(prime64);
-        if(prime64 >= whi){
-          prime64 = next_prime_64(wlo);
-        }
-        /* generate lucky prime numbers; the learning prime is < 2^31 so
-         * no primeinit duplicate check is needed here */
-        while(is_lucky_prime_u64(prime64, bs)){
-          prime64 = next_prime_64(prime64);
-          if(prime64 >= whi){
-            prime64 = next_prime_64(wlo);
-          }
-        }
-      }
-      else{
-        prime = next_prime(prime);
-        if(prime >= lprime){
-          prime = next_prime(1<<30);
-        }
-        /* generate lucky prime numbers */
-        msd->lp->p[0] = prime;
-        while(is_lucky_prime_ui(prime, bs) || prime==primeinit){
-          prime = next_prime(prime);
-          if(prime >= lprime){
-            prime = next_prime(1<<30);
-          }
-          msd->lp->p[0] = prime;
-        }
-        for(len_t i = 1; i < nthrds/* st->nthrds */; i++){
-          prime = next_prime(prime);
-          if(prime >= lprime){
-            prime = next_prime(1<<30);
-          }
-          msd->lp->p[i] = prime;
-          while(is_lucky_prime_ui(prime, bs) || prime==primeinit){
-            prime = next_prime(prime);
-            if(prime >= lprime){
-              prime = next_prime(1<<30);
-            }
-            msd->lp->p[i] = prime;
-          }
-        }
-        prime = msd->lp->p[nthrds /* st->nthrds */ - 1];
-        /* the trace is applied at this prime and the next lucky ones in
-           one pass if all its matrices are stored */
-        if(multi_now){
-          mpr[0] = prime;
-          uint32_t q = prime;
-          for(int l = 1; l < MULTI_PRIMES; l++){
-            q = next_prime(q);
-            if(q >= lprime){
-              q = next_prime(1<<30);
-            }
-            while(is_lucky_prime_ui(q, bs) || q==primeinit){
-              q = next_prime(q);
-              if(q >= lprime){
-                q = next_prime(1<<30);
-              }
-            }
-            mpr[l] = q;
-          }
-          const double t0 = realtime();
-          if(core_f4_multi(bs, st, mpr, MULTI_PRIMES, mbs)){
-            if(info_level > 1){
-              fprintf(VERBSTREAM, "(x%d)", MULTI_PRIMES);
-            }
-            tpass = realtime() - t0;
-            if(!relearned){
-              tsig += tpass;
-            }
-            mld = MULTI_PRIMES;
-            mnx = 0;
-            prime = (uint32_t)mpr[MULTI_PRIMES-1];
-          }
-          else{
-            multi_off = 1;
-          }
-        }
-      }
+      const int bi = bpos++;
+      prime = bprimes[bi];
+      stf4 = bstf4[bi];
+      msd->bad_primes[0] = bbad[bi];
+      int nthrds = 1; /* the lifting steps are applied prime by prime */
 
       if((*modgbsp)->alloc <= nprimes + 2){
-        /* Room for the images modulo the next primes. The multi-modular
-         * computation is mono-threaded (one prime per step), so this must
-         * not scale with st->nthrds. The increment is kept small (at most
-         * ~1/16 of the current number of primes, but at least 4) since the
-         * unused slots are allocated for every term of the basis which is
-         * not lifted yet, i.e. for most of the basis at the end of the
+        /* Room for the images modulo the next primes, which are copied one
+         * prime at a time. The increment is kept small (at most ~1/16 of
+         * the current number of primes, but at least 4) since the unused
+         * slots are allocated for every term of the basis which is not
+         * lifted yet, i.e. for most of the basis at the end of the
          * computation, when memory consumption peaks. */
         gb_modpoly_realloc((*modgbsp), MAX(4, (uint32_t)nprimes / 16));
       }
 
-      const double tapp = realtime();
-      const int pre = mnx < mld;
-      const uint64_t afc = pre ? mpr[mnx]
-        : (wide_walk && !multi_now ? prime64 : (uint64_t)prime);
-      r31 += afc > UINT32_MAX ? (double)(63 - __builtin_clzll(afc)) / 30 : 1;
-      gb_modular_trace_application((*modgbsp), msd->mgb,
-                                   msd->num_gb,
-                                   msd->leadmons_ori,
-                                   msd->leadmons_current,
-                                   msd->btrace,
-                                   bs,  st,
-                                   0, /* info_level, */
-                                   afc,
-                                   dlift->S, &stf4, msd->bad_primes,
-                                   pre, pre ? mbs[mnx] : NULL);
-      if(pre){
-        mbs[mnx++] = NULL;
+      if(bbs[bi] != NULL){
+        /* copy of data for multi-mod computation */
+        modpgbs_set((*modgbsp), bbs[bi], bbs[bi]->ht, prime, dlift->S, st->nev,
+                    nthreads);
+        free_basis_and_only_local_hash_table_data(&(bbs[bi]));
       }
-      else if(!relearned){
-        tsig += realtime() - tapp;
-      }
-      if(probe < 3){
-        if(probe > 0){
-          tprobe[probe-1] = realtime() - tapp;
-        }
-        else{
-          tfirst = realtime() - tapp;
-        }
-        if(msd->bad_primes[0] != 0){
-          /* the time of a bad prime says nothing, keep ~31-bit primes */
-          probe = 3;
-          wide_walk = 0;
-        }
-        else if(++probe == 3){
-          wide_walk = tprobe[1] < WIDE_FACTOR(wbits) * tprobe[0];
-          if(info_level > 1){
-            fprintf(VERBSTREAM, "(%d-bit primes: %.3f s at 31 bits, %.3f s at %d bits)",
-                    wide_walk ? wbits : 31, tprobe[0], tprobe[1], wbits);
-          }
-        }
+
+      if(st->zz_nonunit != 0){
+        gb_free_batch(bbs, bprimes, bbad, bstf4, nb);
+        data_lift_clear(dlift);
+        gb_modpoly_without_hash_table_clear((*modgbsp));
+        free_rrec_data(recdata1);
+        free_rrec_data(recdata2);
+        st->info_level = info_level;
+        *errp = 3;
+        return modgbsp;
       }
 
       /* nprimes += st->nthrds; */
       nprimes += 1; /* at the moment, multi-mod comp is mono-threaded */
+      dlift->nall = nprimes;
       if(nprimes == 1){
         /* if(info_level>1){ */
         /*   fprintf(ERRSTREAM, "Application phase %.2f Gops/sec\n", */
@@ -3263,13 +3112,10 @@ restart:
         free_rrec_data(recdata2);
         /* reset info_level to previous setting */
         st->info_level = info_level;
-        for(; mnx < mld; mnx++){
-          if(mbs[mnx] != NULL){
-            free_basis_and_only_local_hash_table_data(&mbs[mnx]);
-          }
+        if(pbits == 52){
+          wide_restarts++;
         }
-        free(mbs);
-        free(mpr);
+        gb_free_batch(bbs, bprimes, bbad, bstf4, nb);
         /* return core_groebner_qq(modgbsp, bs, msd, st, errp, fc, print_gb); */
         goto restart;
 
@@ -3280,7 +3126,8 @@ restart:
 
       if(!bad){
         ratrecon_gb((*modgbsp), dlift, msd->mod_p, msd->prod_p, recdata1, recdata2,
-                    nthrds/* st->nthrds */, &st_crt, &st_rrec, &st_wit);
+                    nthrds/* st->nthrds */, &st_crt, &st_rrec, &st_wit,
+                    lll_prime_cost(st));
       }
       /* the period depends only on the number of primes (not on timings)
          so that the number of primes used is reproducible */
@@ -3321,13 +3168,7 @@ restart:
       /* this is where learn could be reset to 1 */
       /* but then duplicated datas and others should be free-ed */
     }
-    for(; mnx < mld; mnx++){
-      if(mbs[mnx] != NULL){
-        free_basis_and_only_local_hash_table_data(&mbs[mnx]);
-      }
-    }
-    free(mbs);
-    free(mpr);
+    gb_free_batch(bbs, bprimes, bbad, bstf4, nb);
     if (info_level){
       fprintf(VERBSTREAM, " \n-------------------------------------------------\
 -----------------------------------------------------\n");
@@ -3343,6 +3184,10 @@ restart:
     fprintf(VERBSTREAM, "\n---------------- TIMINGS ----------------\n");
     fprintf(VERBSTREAM, "CRT     (elapsed)         %10.2f sec\n", st_crt);
     fprintf(VERBSTREAM, "ratrecon(elapsed)         %10.2f sec\n", st_rrec);
+    if(dlinit && dlift->lll_ntries > 0){
+      fprintf(VERBSTREAM, "  incl. LLL, %4d calls (%d found) %6.2f sec\n",
+              dlift->lll_ntries, dlift->lll_nsucc, dlift->lll_time);
+    }
     fprintf(VERBSTREAM, "-----------------------------------------\n");
   }
 
@@ -3352,7 +3197,6 @@ restart:
 
   free_rrec_data(recdata1);
   free_rrec_data(recdata2);
-  free(sref);
 
   return modgbsp;
 }
@@ -3529,7 +3373,8 @@ gb_modpoly_t *groebner_qq(
   int err = 0;
 
   gb_modpoly_t *modgbsp = malloc(sizeof(gb_modpoly_t));
-  modgbsp = core_groebner_qq(modgbsp, bs, msd, md, &err, field_char, print_gb);
+  modgbsp = core_groebner_qq(modgbsp, bs, msd, md, &err, field_char, print_gb,
+                             gens->gb_prime_bits, gens->gb_local_threads);
   if (err) {
       fprintf(ERRSTREAM,"Problem with groebner_qq, stopped computation (%d).\n", err);
       exit(1);
@@ -3562,6 +3407,14 @@ gb_modpoly_t *groebner_qq(
 void print_msolve_gbtrace_qq(data_gens_ff_t *gens,
                             msflags_t flags)
 {
+  /* the options --gb-prime-bits and --local-threads are only known to
+     this lifting, which is used if one of them is given */
+  if (msolve_gb_lifting != 2 && gens->gb_prime_bits == 0
+      && gens->gb_local_threads == 0) {
+    /* the lifting of lifting-gb-sig.c, see option --gb-lifting */
+    gl_print_msolve_gbtrace_qq(gens, flags);
+    return;
+  }
   gb_modpoly_t *modgbsp;
 
   modgbsp = groebner_qq(gens, flags);
@@ -3667,6 +3520,15 @@ int64_t export_groebner_qq(
         const int32_t info_level
         )
 {
+    if (msolve_gb_lifting != 2) {
+        /* the lifting of lifting-gb-sig.c, see option --gb-lifting */
+        return gl_export_groebner_qq(mallocp, bld, blen, bexp, bcf, lens,
+                exps, cfs, field_char, mon_order, elim_block_len, nr_vars,
+                nr_gens, ht_size, nr_threads, max_nr_pairs, reset_ht,
+                la_option, print_gb, reduce_gb, pbm_file, truncate_lifting,
+                info_level);
+    }
+
     /* timings */
     double ct0, ct1, rt0, rt1;
     ct0 = cputime();
@@ -3703,7 +3565,7 @@ int64_t export_groebner_qq(
     gb_modpoly_t *modgbsp = malloc(sizeof(gb_modpoly_t));
     modgbsp =
     core_groebner_qq(modgbsp, bs, msd, md, &err, field_char,
-                     print_gb);
+                     print_gb, 0, 1);
     if (err) {
         fprintf(ERRSTREAM, "Problem with groebner_qq, stopped computation.\n");
         exit(1);

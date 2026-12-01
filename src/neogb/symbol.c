@@ -123,7 +123,7 @@ static void select_all_spairs(
         /* track trace information ? */
         if (tht != NULL) {
            rrows[nrr][BINDEX]  = prev;
-            if (tht->eld == tht->esz-1) {
+            if (tht->eld >= tht->esz-1) {
                 enlarge_hash_table(tht);
             }
             rrows[nrr][MULT]    = insert_in_hash_table(etmp, tht);
@@ -159,7 +159,7 @@ static void select_all_spairs(
             /* track trace information ? */
             if (tht != NULL) {
                 trows[ntr][BINDEX]  = prev;
-                if (tht->eld == tht->esz-1) {
+                if (tht->eld >= tht->esz-1) {
                     enlarge_hash_table(tht);
                 }
                 trows[ntr][MULT]    = insert_in_hash_table(etmp, tht);
@@ -238,6 +238,89 @@ static int guide_covered(
     }
     md->gchk = bs->ld;
     return cov;
+}
+
+/* Over the integers: the selected pairs ps[i], ..., ps[j-1] have the same
+ * lcm t. Let h be one of their generators with a smallest lead
+ * coefficient c, up to sign. A pair (f, g) of them with f, g != h is not
+ * needed if c divides a = lc(f) and b = lc(g) and for both f and g the
+ * pair with h is one of them or has an lcm properly dividing t: with
+ * L = lcm(a, b), u * a + v * b = gcd(a, b), f' = t/lm(f) * f and
+ * S(g, h) the S-polynomial of g and h at t, a multiple of the one at
+ * lcm(lm(g), lm(h)),
+ *   S(f, g) = L/a * S(f, h) - L/b * S(g, h),
+ *   G(f, g) = u * S(f, h) + v * S(g, h) + gcd(a, b)/c * t/lm(h) * h,
+ * where S(f, h) = f' - a/c * t/lm(h) * h. The pairs with h are reduced in
+ * this matrix, the ones with a smaller lcm in an earlier one or removed
+ * by a criterion: all pairs of lower degree are done. The chain criterion
+ * of the update misses these pairs, it needs both lcms with h to differ
+ * from t. Removed pairs get degree -1; returns their number. */
+static len_t zz_equal_lcm_criterion(
+        spair_t *ps,
+        const len_t i,
+        const len_t j,
+        const bs_t * const bs,
+        const ht_t * const bht
+        )
+{
+    len_t k, l;
+    bl_t h = ps[i].gen1;
+
+    for (k = i; k < j; ++k) {
+        const bl_t g[2] = {ps[k].gen1, ps[k].gen2};
+        for (l = 0; l < 2; ++l) {
+            const int c = mpz_cmpabs(bs->cf_qq[bs->hm[g[l]][COEFFS]][0],
+                    bs->cf_qq[bs->hm[h][COEFFS]][0]);
+            if (c < 0 || (c == 0 && g[l] < h)) {
+                h = g[l];
+            }
+        }
+    }
+    const mpz_t * const ah = &(bs->cf_qq[bs->hm[h][COEFFS]][0]);
+    const len_t evl = bht->evl;
+    const len_t ebl = bht->ebl;
+    const exp_t * const et = bht->ev[ps[i].lcm];
+    const exp_t * const eh = bht->ev[bs->hm[h][OFFSET]];
+    len_t nrm = 0;
+    for (k = i; k < j; ++k) {
+        if (ps[k].gen1 == h || ps[k].gen2 == h) {
+            continue;
+        }
+        const bl_t g[2] = {ps[k].gen1, ps[k].gen2};
+        if (mpz_divisible_p(bs->cf_qq[bs->hm[g[0]][COEFFS]][0], *ah) == 0
+                || mpz_divisible_p(bs->cf_qq[bs->hm[g[1]][COEFFS]][0], *ah) == 0) {
+            continue;
+        }
+        for (l = 0; l < 2; ++l) {
+            /* is the lcm of lm(g[l]) and lm(h) equal to t? */
+            const exp_t * const eg = bht->ev[bs->hm[g[l]][OFFSET]];
+            len_t v;
+            for (v = 1; v < evl; ++v) {
+                if (v != ebl && (eg[v] > eh[v] ? eg[v] : eh[v]) != et[v]) {
+                    break;
+                }
+            }
+            if (v < evl) {
+                continue;
+            }
+            /* then the pair (g[l], h) must be one of the selected ones */
+            len_t m;
+            for (m = i; m < j; ++m) {
+                if ((ps[m].gen1 == h && ps[m].gen2 == g[l])
+                        || (ps[m].gen2 == h && ps[m].gen1 == g[l])) {
+                    break;
+                }
+            }
+            if (m == j) {
+                break;
+            }
+        }
+        if (l == 2) {
+            ps[k].deg = -1;
+            nrm++;
+        }
+    }
+    return nrm;
 }
 
 /* selection of spairs, at the moment only selection
@@ -406,26 +489,47 @@ static int32_t select_spairs_by_minimal_degree(
     while (i < nps) {
         /* the pairs with an lcm are all field pairs or none of them */
         const int fp  = ps[i].type == FIELD_PAIR;
-        /* ncols initially counts number of different lcms, the rows of
-         * field pairs are only rows to be reduced, their lead terms are
-         * not known */
-        if (!fp) {
-            mat->nc++;
-        }
         load  = 0;
         lcm   = ps[i].lcm;
         j = i;
 
         while (j < nps && ps[j].lcm == lcm) {
-            gens[load++] = ps[j].gen1;
-            gens[load++] = ps[j].gen2;
             ++j;
+        }
+        if (md->zz != 0) {
+            const len_t nrm = zz_equal_lcm_criterion(ps, i, j, bs, bht);
+            md->num_gb_crit  += nrm;
+            md->num_pairsred -= nrm;
+        }
+        for (k = i; k < j; ++k) {
+            if (ps[k].deg < 0) {
+                continue;
+            }
+            gens[load++] = ps[k].gen1;
+            gens[load++] = ps[k].gen2;
         }
         /* sort gens set */
         qsort(gens, (unsigned long)load, sizeof(len_t), gens_cmp);
 
         /* first element with given lcm goes into reducer part of matrix,
-         * all remaining ones go to to be reduced part */
+         * all remaining ones go to to be reduced part. Over the integers
+         * this is the first one with lead coefficient +-1, which is the
+         * best reducer. Without one the reducer of the lcm is chosen in
+         * the symbolic preprocessing, by its lead coefficient, and all
+         * rows of the pairs are reduced. ncols initially counts the number
+         * of reducers of the lcms, the rows of field pairs are only rows
+         * to be reduced, their lead terms are not known. */
+        len_t ur = 0;
+        if (md->zz != 0) {
+            for (ur = 0; ur < load; ++ur) {
+                if (mpz_cmpabs_ui(bs->cf_qq[bs->hm[gens[ur]][COEFFS]][0], 1) == 0) {
+                    break;
+                }
+            }
+        }
+        if (!fp && ur < load) {
+            mat->nc++;
+        }
         for (k = 0; k < load; ++k) {
             /* check sorted list for doubles */
             if (k > 0 && gens[k] == gens[k-1]) {
@@ -443,10 +547,10 @@ static int32_t select_spairs_by_minimal_degree(
             hs[nr]    = bht->hd[lcm].val - bht->hd[b[OFFSET]].val;
             polys[nr] = b;
             bis[nr]   = gens[k];
-            isrr[nr]  = fp ? 2 : (k == 0);
+            isrr[nr]  = fp ? 2 : k == ur;
             /* track trace information ? */
             if (md->trace_level == LEARN_TRACER) {
-                if (bs->ht->eld == bs->ht->esz-1) {
+                if (bs->ht->eld >= bs->ht->esz-1) {
                     enlarge_hash_table(bs->ht);
                 }
 #if PARALLEL_HASHING
@@ -464,8 +568,10 @@ static int32_t select_spairs_by_minimal_degree(
             md->nthrds);
 
     for (k = 0; k < nr; ++k) {
-        if (md->trace_level == LEARN_TRACER) {
+        if (md->trace_level == LEARN_TRACER || md->zz != 0) {
             rows[k][BINDEX] = bis[k];
+        }
+        if (md->trace_level == LEARN_TRACER) {
             rows[k][MULT]   = mhs[k];
         }
         if (isrr[k] == 2) {
@@ -480,8 +586,11 @@ static int32_t select_spairs_by_minimal_degree(
             mat->nr++;
             continue;
         }
-        /* mark lcm column as lead term column */
-        sht->hd[rows[k][OFFSET]].idx = 2;
+        /* mark lcm column as lead term column, over the integers only if
+         * it has a reducer */
+        if (md->zz == 0 || isrr[k]) {
+            sht->hd[rows[k][OFFSET]].idx = 2;
+        }
         if (isrr[k]) {
             rrows[nrr++]  = rows[k];
         } else {
@@ -623,96 +732,131 @@ static void select_tbr(
 }
 
 
-/* Index for finding reducers: the lead monomials of the basis sorted by
- * increasing length of their elements and, for equal lengths, from the
- * newest element to the oldest one. Among all divisors of a monomial we
- * choose one of shortest length: this leads to sparser matrices. In the
- * order of the index the divisors of shortest length come first, see
- * find_reducer() for the choice among them. The lead monomials are
- * filtered by their short divisor masks and by the masks of their
- * variables in blocks before their exponents are compared. */
+/* Index for finding reducers: the positions of the lead monomials of
+ * the basis sorted by their short divisor masks, together with a binary
+ * trie on the sorted masks. Each node of the trie stores the bits which
+ * all masks of its range have in common, so the lead monomials whose
+ * masks are contained in the mask of a given monomial can be found
+ * without checking all lead monomials. */
 typedef struct
 {
-    sdm_t *sdm;         /* short divisor masks */
-    uint64_t *vm;       /* masks of the variables, folded to 64 bits */
+    sdm_t cm;     /* bits all masks in this node have in common */
+    len_t lo;     /* range of sorted masks of this node */
+    len_t hi;
+    len_t c0;     /* children, 0 for leaves */
+    len_t c1;
+} red_node_t;
+
+typedef struct
+{
+    sdm_t *sdm;         /* sorted masks */
     len_t *pos;         /* positions of the lead monomials in bs->lm */
+    len_t *len;         /* lengths of the corresponding basis elements */
     exp_t *ev;          /* exponent vectors of the lead monomials */
-    len_t n;
-    len_t evl;
-    len_t ebl;
+    mpz_t **lc;         /* lead coefficients over the integers, else NULL */
+    red_node_t *nd;     /* nodes of the trie, nd[0] is the root */
+    len_t nnd;
+    len_t snd;
 } red_idx_t;
 
-/* mask of the variables of the monomial with exponents e, the variable
- * of index i, i.e. exponent e[i], gives bit (i-1) mod 64 */
-static inline uint64_t reducer_variable_mask(
-        const exp_t * const e,
-        const len_t evl,
-        const len_t ebl
-        )
-{
-    len_t i;
-    uint64_t m = 0;
-    for (i = 1; i < evl; ++i) {
-        if (e[i] != 0 && i != ebl) {
-            m |= (uint64_t)1 << ((i - 1) & 63);
-        }
-    }
-    return m;
-}
+#define RED_IDX_LEAF 32
 
-typedef struct
-{
-    len_t len;
-    bl_t idx;
-    len_t pos;
-} red_key_t;
-
-static int red_key_cmp(
+static int cmp_uint64(
         const void *a,
         const void *b
         )
 {
-    const red_key_t *x = (const red_key_t *)a;
-    const red_key_t *y = (const red_key_t *)b;
-    if (x->len != y->len) {
-        return x->len < y->len ? -1 : 1;
-    }
-    return x->idx > y->idx ? -1 : (x->idx < y->idx);
+    const uint64_t x = *((const uint64_t *)a);
+    const uint64_t y = *((const uint64_t *)b);
+    return x < y ? -1 : (x > y);
 }
 
-static void initialize_reducer_index(
+/* adds the node for the range lo,...,hi-1 of sorted masks and its
+ * subtree, returns the index of the node */
+static len_t add_reducer_index_node(
         red_idx_t *ri,
-        const bs_t * const bs
+        const len_t lo,
+        const len_t hi
         )
 {
     len_t i;
 
-    const len_t n   = bs->lml;
-    const len_t evl = bs->ht->evl;
-    ri->n   = n;
-    ri->evl = evl;
-    ri->ebl = bs->ht->ebl;
-    ri->sdm = (sdm_t *)malloc((unsigned long)(n + 1) * sizeof(sdm_t));
-    ri->vm  = (uint64_t *)malloc((unsigned long)(n + 1) * sizeof(uint64_t));
-    ri->pos = (len_t *)malloc((unsigned long)(n + 1) * sizeof(len_t));
-    ri->ev  = (exp_t *)malloc((unsigned long)(n + 1) * evl * sizeof(exp_t));
-    red_key_t *k = (red_key_t *)malloc((unsigned long)(n + 1) * sizeof(red_key_t));
-    for (i = 0; i < n; ++i) {
-        const hm_t *b = bs->hm[bs->lmps[i]];
-        k[i].len = b[LENGTH];
-        k[i].idx = bs->lmps[i];
-        k[i].pos = i;
+    if (ri->nnd == ri->snd) {
+        ri->snd = 2 * ri->snd;
+        ri->nd  = realloc(ri->nd, (unsigned long)ri->snd * sizeof(red_node_t));
     }
-    qsort(k, (unsigned long)n, sizeof(red_key_t), red_key_cmp);
+    const len_t n = ri->nnd++;
+    sdm_t cm = ri->sdm[lo];
+    for (i = lo+1; i < hi; ++i) {
+        cm &= ri->sdm[i];
+    }
+    ri->nd[n].cm  = cm;
+    ri->nd[n].lo  = lo;
+    ri->nd[n].hi  = hi;
+    ri->nd[n].c0  = 0;
+    ri->nd[n].c1  = 0;
+    /* the masks are sorted, so the first and the last mask differ in
+     * the highest bit in which any two masks of the range differ */
+    const sdm_t d = ri->sdm[lo] ^ ri->sdm[hi-1];
+    if (hi - lo <= RED_IDX_LEAF || d == 0) {
+        return n;
+    }
+    const sdm_t b = (sdm_t)1 << (8*sizeof(sdm_t) - 1 - __builtin_clz(d));
+    len_t m = lo;
+    while (!(ri->sdm[m] & b)) {
+        m++;
+    }
+    const len_t c0  = add_reducer_index_node(ri, lo, m);
+    const len_t c1  = add_reducer_index_node(ri, m, hi);
+    ri->nd[n].c0    = c0;
+    ri->nd[n].c1    = c1;
+    return n;
+}
+
+static void initialize_reducer_index(
+        red_idx_t *ri,
+        const bs_t * const bs,
+        const int zz
+        )
+{
+    len_t i;
+
+    const len_t n = bs->lml;
+    ri->sdm = (sdm_t *)malloc((unsigned long)n * sizeof(sdm_t));
+    ri->pos = (len_t *)malloc((unsigned long)n * sizeof(len_t));
+    ri->len = NULL;
+    ri->ev  = NULL;
+    ri->lc  = NULL;
+    ri->nnd = 0;
+    ri->snd = 64;
+    ri->nd  = (red_node_t *)malloc((unsigned long)ri->snd * sizeof(red_node_t));
+    if (n == 0) {
+        return;
+    }
+    uint64_t *tmp = (uint64_t *)malloc((unsigned long)n * sizeof(uint64_t));
     for (i = 0; i < n; ++i) {
-        const exp_t * const e = bs->ht->ev[bs->hm[k[i].idx][OFFSET]];
-        ri->pos[i] = k[i].pos;
-        ri->sdm[i] = bs->lm[k[i].pos];
-        ri->vm[i]  = reducer_variable_mask(e, evl, ri->ebl);
-        memcpy(ri->ev + (unsigned long)i * evl, e,
+        tmp[i] = ((uint64_t)bs->lm[i] << 32) | i;
+    }
+    qsort(tmp, (unsigned long)n, sizeof(uint64_t), cmp_uint64);
+    const len_t evl = bs->ht->evl;
+    ri->len = (len_t *)malloc((unsigned long)n * sizeof(len_t));
+    ri->ev  = (exp_t *)malloc((unsigned long)n * evl * sizeof(exp_t));
+    if (zz != 0) {
+        ri->lc  = (mpz_t **)malloc((unsigned long)n * sizeof(mpz_t *));
+    }
+    for (i = 0; i < n; ++i) {
+        ri->sdm[i]      = (sdm_t)(tmp[i] >> 32);
+        ri->pos[i]      = (len_t)(tmp[i] & 0xFFFFFFFF);
+        const hm_t *b   = bs->hm[bs->lmps[ri->pos[i]]];
+        ri->len[i]      = b[LENGTH];
+        if (zz != 0) {
+            ri->lc[i]   = &(bs->cf_qq[b[COEFFS]][0]);
+        }
+        memcpy(ri->ev + (unsigned long)i * evl, bs->ht->ev[b[OFFSET]],
                 (unsigned long)evl * sizeof(exp_t));
     }
-    free(k);
+    free(tmp);
+    add_reducer_index_node(ri, 0, n);
 }
 
 static void free_reducer_index(
@@ -720,121 +864,91 @@ static void free_reducer_index(
         )
 {
     free(ri->sdm);
-    free(ri->vm);
     free(ri->pos);
+    free(ri->nd);
+    free(ri->len);
     free(ri->ev);
-    ri->sdm = NULL;
-    ri->vm  = NULL;
-    ri->pos = NULL;
+    free(ri->lc);
+    ri->lc  = NULL;
+    ri->len = NULL;
     ri->ev  = NULL;
-    ri->n   = 0;
+    ri->sdm = NULL;
+    ri->pos = NULL;
+    ri->nd  = NULL;
+    ri->nnd = ri->snd = 0;
 }
 
-/* bit l - l0 is set for each l = l0, ..., l1-1, l1 - l0 <= 64, where the
- * masks of the l-th lead monomial have no bit outside of the complements
- * ns and nv of the masks of the monomial */
-static inline uint64_t reducer_candidates(
-        const red_idx_t * const ri,
-        const len_t l0,
-        const len_t l1,
-        const sdm_t ns,
-        const uint64_t nv
-        )
-{
-    len_t l = l0;
-    uint64_t bits = 0;
-#if defined(__AVX512F__) && defined(__AVX512VL__)
-    const __m512i vv = _mm512_set1_epi64((long long)nv);
-    const __m256i vs = _mm256_set1_epi32((int)ns);
-    for (; l + 8 <= l1; l += 8) {
-        const __mmask8 a = _mm512_testn_epi64_mask(
-                _mm512_loadu_si512((const void *)(ri->vm + l)), vv);
-        const __mmask8 c = _mm256_testn_epi32_mask(
-                _mm256_loadu_si256((const __m256i *)(ri->sdm + l)), vs);
-        bits |= (uint64_t)(a & c) << (l - l0);
-    }
-#endif
-    for (; l < l1; ++l) {
-        bits |= (uint64_t)(((ri->vm[l] & nv) | (ri->sdm[l] & ns)) == 0)
-            << (l - l0);
-    }
-    return bits;
-}
-
-/* returns the position of the reducer of the monomial with exponents e
- * and short divisor mask ms in bs->lm plus one, 0 if it is not divisible
- * by any lead monomial of bs. Does not change any data, so it can be
- * called in parallel. */
+/* Among all reducers of the monomial e with short divisor mask ms we
+ * choose the shortest one and among those the newest one, i.e. the
+ * result does not depend on the order in which the lead monomials are
+ * checked. Over the integers the lead coefficient with the smallest
+ * absolute value comes first: it divides those of the other reducers
+ * in a strong Groebner basis. Returns the position of the reducer in
+ * bs->lm + 1, 0 if there is no reducer. */
 static len_t search_reducer(
         const red_idx_t * const ri,
         const sdm_t ms,
-        const exp_t * const e
+        const exp_t * const e,
+        const bs_t * const bs
         )
 {
-    len_t l0, k;
+    len_t i, k, l;
+    len_t st[64];
 
-    const len_t n     = ri->n;
-    const len_t evl   = ri->evl;
-    const sdm_t ns    = ~ms;
-    const uint64_t nv = ~reducer_variable_mask(e, evl, ri->ebl);
+    const bl_t * const lmps   = bs->lmps;
+    const len_t evl           = bs->ht->evl;
+    const sdm_t ns            = ~ms;
+    const red_node_t * const nd = ri->nd;
 
-    for (l0 = 0; l0 < n; l0 += 64) {
-        uint64_t bits = reducer_candidates(ri, l0,
-                n - l0 < 64 ? n : l0 + 64, ns, nv);
-        while (bits != 0) {
-            const len_t l = l0 + (len_t)__builtin_ctzll(bits);
-            bits &= bits - 1;
+    len_t bi    = 0;
+    len_t bli   = 0;
+    len_t blen  = 0;
+    len_t ns_   = 0;
+    if (ri->nnd > 0) {
+        st[ns_++] = 0;
+    }
+    while (ns_ > 0) {
+        const red_node_t * const n = nd + st[--ns_];
+        if (n->cm & ns) {
+            continue;
+        }
+        if (n->c0 != 0) {
+            st[ns_++] = n->c1;
+            st[ns_++] = n->c0;
+            continue;
+        }
+        for (l = n->lo; l < n->hi; ++l) {
+            if (ri->sdm[l] & ns) {
+                continue;
+            }
+            const len_t bl = ri->len[l];
+            int lcc = 0;
+            if (blen != 0 && ri->lc != NULL) {
+                lcc = mpz_cmpabs(*(ri->lc[l]), *(ri->lc[bli]));
+                if (lcc > 0) {
+                    continue;
+                }
+            }
+            if (blen != 0 && lcc == 0 && bl > blen) {
+                continue;
+            }
             const exp_t * const f = ri->ev + (unsigned long)l * evl;
             for (k = 0; k < evl; ++k) {
                 if (e[k] < f[k]) {
                     break;
                 }
             }
-            if (k == evl) {
-                return ri->pos[l] + 1;
+            i = ri->pos[l];
+            if (k == evl && (blen == 0 || lcc < 0 || bl < blen
+                        || lmps[i] > lmps[bi])) {
+                bi    = i;
+                bli   = l;
+                blen  = bl;
             }
         }
     }
-    return 0;
+    return blen > 0 ? bi + 1 : 0;
 }
-
-/* the terms of a reducer, the highest ones, looked up in sht to compare
- * it with the other reducers of the same length, see find_reducer() */
-#define RED_TERMS 32
-
-/* number of the first RED_TERMS terms of the multiple of b with lead
- * monomial m which are not in sht, counting stops at bound */
-static len_t new_terms_of_multiple(
-        const hm_t *b,
-        const hm_t m,
-        const ht_t * const sht,
-        const ht_t * const bht,
-        exp_t *em,
-        const len_t bound
-        )
-{
-    len_t k, n = 0;
-    const len_t evl = bht->evl;
-    const exp_t *e  = sht->ev[m];
-    const exp_t *f  = bht->ev[b[OFFSET]];
-    for (k = 0; k < evl; ++k) {
-        em[k] = (exp_t)(e[k] - f[k]);
-    }
-    const val_t h  = sht->hd[m].val - bht->hd[b[OFFSET]].val;
-    const len_t len = b[LENGTH] < RED_TERMS ? b[LENGTH] + OFFSET
-        : RED_TERMS + OFFSET;
-    for (k = OFFSET + 1; k < len && n < bound; ++k) {
-        if (find_multiplied_in_hash_table(h + bht->hd[b[k]].val, em,
-                    bht->ev[b[k]], sht) == 0) {
-            n++;
-        }
-    }
-    return n;
-}
-
-/* the most divisors of the shortest length compared for a column, see
- * find_reducer() */
-#define RED_TIES 8
 
 static inline len_t find_reducer(
         const bs_t * const bs,
@@ -843,59 +957,7 @@ static inline len_t find_reducer(
         const ht_t * const sht
         )
 {
-    if (sht->cl != NULL) {
-        return search_reducer(ri, sht->hd[m].sdm, sht->ev[m]);
-    }
-    /* the divisors of the shortest length, up to RED_TIES of them; of
-     * these the one whose multiple adds the fewest monomials new to the
-     * matrix, ties to the newest one. Which of equally short reducers is
-     * best differs from system to system (the newest one, the oldest
-     * one), the number of new monomials decides it for each column. */
-    len_t l0, k;
-    const len_t n     = ri->n;
-    const len_t evl   = ri->evl;
-    const sdm_t ns    = ~sht->hd[m].sdm;
-    const exp_t *e    = sht->ev[m];
-    const uint64_t nv = ~reducer_variable_mask(e, evl, ri->ebl);
-    len_t cand[RED_TIES];
-    len_t nc = 0, clen = 0;
-    for (l0 = 0; l0 < n && nc < RED_TIES; l0 += 64) {
-        uint64_t bits = reducer_candidates(ri, l0,
-                n - l0 < 64 ? n : l0 + 64, ns, nv);
-        while (bits != 0 && nc < RED_TIES) {
-            const len_t l = l0 + (len_t)__builtin_ctzll(bits);
-            bits &= bits - 1;
-            const exp_t * const f = ri->ev + (unsigned long)l * evl;
-            for (k = 0; k < evl; ++k) {
-                if (e[k] < f[k]) {
-                    break;
-                }
-            }
-            if (k == evl) {
-                const len_t len = bs->hm[bs->lmps[ri->pos[l]]][LENGTH];
-                if (nc > 0 && len != clen) {
-                    l0 = n;
-                    break;
-                }
-                clen = len;
-                cand[nc++] = ri->pos[l];
-            }
-        }
-    }
-    if (nc <= 1) {
-        return nc == 0 ? 0 : cand[0] + 1;
-    }
-    exp_t em[evl];
-    len_t best = cand[0], bn = (len_t)-1;
-    for (k = 0; k < nc; ++k) {
-        const len_t c = new_terms_of_multiple(bs->hm[bs->lmps[cand[k]]],
-                m, sht, bs->ht, em, bn);
-        if (c < bn) {
-            bn   = c;
-            best = cand[k];
-        }
-    }
-    return best + 1;
+    return search_reducer(ri, sht->hd[m].sdm, sht->ev[m], bs);
 }
 
 static void symbolic_preprocessing(
@@ -955,7 +1017,7 @@ static void symbolic_preprocessing(
     exp_t *ems    = NULL;
 
     red_idx_t ri;
-    initialize_reducer_index(&ri, bs);
+    initialize_reducer_index(&ri, bs, md->zz);
 
     hl_t lo = ncl ? 0 : 1;
     while (lo < (ncl ? sht->cld : sht->eld)) {
@@ -1026,7 +1088,7 @@ static void symbolic_preprocessing(
         if (md->trace_level == LEARN_TRACER) {
             mhs = (hi_t *)malloc((unsigned long)nr * sizeof(hi_t));
             for (j = 0; j < nr; ++j) {
-                if (bht->eld == bht->esz-1) {
+                if (bht->eld >= bht->esz-1) {
                     enlarge_hash_table(bht);
                 }
 #if PARALLEL_HASHING
@@ -1040,6 +1102,11 @@ static void symbolic_preprocessing(
         }
         multiplied_polys_to_matrix_rows(mat->rr + nrr, nr, hs, ems, polys,
                 sht, bht, md->nthrds);
+        if (md->zz != 0) {
+            for (j = 0; j < nr; ++j) {
+                mat->rr[nrr+j][BINDEX]  = red[j];
+            }
+        }
         if (md->trace_level == LEARN_TRACER) {
             for (j = 0; j < nr; ++j) {
                 mat->rr[nrr+j][BINDEX]  = red[j];
@@ -1158,7 +1225,8 @@ static int basis_supports_agree_with_trace(
         if (ok[bi] == 0) {
             const hm_t * const b = bs->hm[bi];
             const len_t len      = b[LENGTH];
-            hm_t *r              = tr->bsp[bi];
+            hm_t *r              = __atomic_load_n(tr->bsp + bi,
+                    __ATOMIC_ACQUIRE);
             if (r == NULL) {
                 r = (hm_t *)malloc((unsigned long)(len+2) * sizeof(hm_t));
                 r[0] = len;
@@ -1170,7 +1238,7 @@ static int basis_supports_agree_with_trace(
                 }
                 /* another prime was faster */
                 free(r);
-                r = tr->bsp[bi];
+                r = __atomic_load_n(tr->bsp + bi, __ATOMIC_ACQUIRE);
             }
             ok[bi] = (r[0] == len && r[1] == b[COEFFS]
                     && memcmp(r+2, b+OFFSET,

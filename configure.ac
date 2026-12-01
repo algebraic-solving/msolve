@@ -70,8 +70,6 @@ AC_TYPE_UINT8_T
 
 
 AX_COUNT_CPUS
-AX_EXT
-
 # On x86 CPUs affected by the Intel JCC erratum (Skylake to Cascade Lake)
 # jumps crossing or ending on a 32 byte boundary are slow; the assembler
 # can align them, which also makes the timings less dependent on the
@@ -81,9 +79,107 @@ AX_CHECK_COMPILE_FLAG([-Wa,-mbranches-within-32B-boundaries],
     [BRANCH_ALIGN_FLAGS=""],
     [-Werror])
 AC_SUBST([BRANCH_ALIGN_FLAGS])
+
+# Record the SIMD kernels enabled for this compilation in the configure summary.
+msolve_simd_kernels=
+AC_DEFUN([MSOLVE_CHECK_TARGET_FEATURE], [
+  AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[
+#ifndef $1
+#error Target feature is not enabled
+#endif
+]], [[]])], [
+    m4_ifval([$3], [AC_DEFINE([$3], [1], [Enable $2 code])])
+    msolve_simd_kernels="$msolve_simd_kernels $2"
+  ])
+])
+
+# MSOLVE_AVX_OPTION(option, name, config macro, target condition, intrinsic test,
+#                  requirements for an explicit enable)
+AC_DEFUN([MSOLVE_AVX_OPTION], [
+  AC_ARG_ENABLE([$1],
+      [AS_HELP_STRING([--enable-$1], [enable $2 kernels (default: compiler target)])],
+      [], [enable_$1=auto])
+  AS_CASE([$enable_$1], [yes|no|auto], [],
+      [AC_MSG_ERROR([bad value $enable_$1 for --enable-$1])])
+  msolve_$1_requested=$enable_$1
+  AS_IF([test "x$enable_$1" != xno], [
+    AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[
+#if !($4)
+#error Required kernel features are not enabled
+#endif
+#include <immintrin.h>
+]], [[$5]])], [
+      AC_DEFINE([$3], [1], [Enable $2 code])
+      msolve_simd_kernels="$msolve_simd_kernels $2"
+      enable_$1=yes
+    ], [
+      AS_IF([test "x$enable_$1" = xyes], [AC_MSG_ERROR([--enable-$1 requires $6])])
+      enable_$1=no
+    ])
+  ])
+])
+
+MSOLVE_CHECK_TARGET_FEATURE([__aarch64__], [NEON])
+MSOLVE_CHECK_TARGET_FEATURE([__SSE2__], [SSE2], [HAVE_SSE2])
+MSOLVE_CHECK_TARGET_FEATURE([__SSSE3__], [SSSE3], [HAVE_SSSE3])
+MSOLVE_AVX_OPTION([avx2], [AVX2], [HAVE_AVX2], [defined(__AVX2__)], [
+    __m256i v = _mm256_set1_epi32(1);
+    return _mm256_extract_epi32(_mm256_add_epi32(v, v), 0);
+], [an AVX2 compiler target (for example, -mavx2 in CFLAGS)])
+AS_IF([test "x$enable_avx2" = xyes], [
+  MSOLVE_CHECK_TARGET_FEATURE([__FMA__], [FMA3], [HAVE_FMA3])
+])
+MSOLVE_AVX_OPTION([avx512f], [AVX-512F], [HAVE_AVX512_F], [defined(__AVX512F__)], [
+    __m512i v = _mm512_set1_epi32(1);
+    return _mm512_cvtsi512_si32(_mm512_add_epi32(v, v));
+], [an AVX-512F compiler target (for example, -mavx512f in CFLAGS)])
+MSOLVE_AVX_OPTION([avx512bw], [AVX-512BW], [HAVE_AVX512_BW],
+    [defined(HAVE_AVX512_F) && defined(__AVX512BW__)], [
+    __m512i v = _mm512_set1_epi16(1);
+    return _mm512_cvtsi512_si32(_mm512_mullo_epi16(v, v));
+], [enabled AVX-512F kernels and an AVX-512BW compiler target (for example, -mavx512bw in CFLAGS)])
+AS_IF([test "x$enable_avx512f" = xyes], [
+  MSOLVE_CHECK_TARGET_FEATURE([__AVX512DQ__], [AVX-512DQ], [HAVE_AVX512_DQ])
+  MSOLVE_CHECK_TARGET_FEATURE([__AVX512IFMA__], [AVX-512IFMA], [HAVE_AVX512_IFMA])
+], [test "x$enable_avx2" = xyes], [
+  MSOLVE_CHECK_TARGET_FEATURE([__AVXIFMA__], [AVX-IFMA])
+])
 AX_GCC_BUILTIN([__builtin_constant_p])
 AX_GCC_BUILTIN([__builtin_clzll])
 AX_GCC_BUILTIN([__builtin_clzl])
+
+# FLINT's build configuration does not guarantee that its fft_small headers
+# are usable with our compiler target (for example, AVX2 also needs FMA).
+# Compile the vector operations used by Hensel lifting without adding flags.
+AC_CACHE_CHECK([whether FLINT fft_small is usable with the compiler target],
+    [msolve_cv_flint_fft_small], [
+  AC_COMPILE_IFELSE([AC_LANG_SOURCE([[
+#include <flint/flint.h>
+#if __FLINT_RELEASE < 30200 || !defined(FLINT_HAVE_FFT_SMALL) \
+    || !FLINT_HAVE_FFT_SMALL
+#error FLINT fft_small is unavailable
+#else
+#include <flint/fft_small.h>
+
+/* External inputs and an observable result prevent constant folding from
+   hiding unsupported intrinsics in the inline vector operations. */
+void msolve_check_fft_small(double *out, const double *a, const double *b,
+                           double p, double pinv)
+{
+    vec4d va = vec4d_load_aligned(a), vb = vec4d_load_aligned(b);
+    vec4d vp = vec4d_set_d(p), vi = vec4d_set_d(pinv);
+    vec4d h = vec4d_mul(va, vb), l = vec4d_fmsub(va, vb, h);
+    vec4d r = vec4d_add(vec4d_fnmadd(vec4d_round(vec4d_mul(h, vi)), vp, h), l);
+    vec4d_store_aligned(out,
+        vec4d_fnmadd(vec4d_round(vec4d_mul(r, vi)), vp, r));
+}
+#endif
+  ]])], [msolve_cv_flint_fft_small=yes], [msolve_cv_flint_fft_small=no])
+])
+AS_IF([test "x$msolve_cv_flint_fft_small" = xyes], [
+  AC_DEFINE([HAVE_FLINT_FFT_SMALL], [1],
+      [Define if FLINT fft_small is usable with the compiler target])
+])
 
 # Checks for library functions.
 AC_CHECK_FUNCS([floor getdelim gettimeofday memmove memset malloc realloc pow sqrt strchr strstr strtol])
@@ -124,6 +220,9 @@ AC_CONFIG_LINKS([
  test/diff/diff_source-gb-red.sh:test/diff/diff_source-gb-red.sh
  test/diff/diff_source-gb-elim-drl.sh:test/diff/diff_source-gb-elim-drl.sh
  test/diff/diff_source-gb-elim-red.sh:test/diff/diff_source-gb-elim-red.sh
+ test/diff/diff_source-gb-lex-lm.sh:test/diff/diff_source-gb-lex-lm.sh
+ test/diff/diff_source-gb-lex-red.sh:test/diff/diff_source-gb-lex-red.sh
+ test/diff/diff_source-gb-lex-red-qq.sh:test/diff/diff_source-gb-lex-red-qq.sh
  test/diff/diff_source-noarg.sh:test/diff/diff_source-noarg.sh
  test/diff/diff_source-param-fullnf-qq.sh:test/diff/diff_source-param-fullnf-qq.sh
  test/diff/diff_source-param-fullnf.sh:test/diff/diff_source-param-fullnf.sh
@@ -172,6 +271,22 @@ AC_CONFIG_LINKS([
  output_files/cyclic5-qq.P2.d4.sep0.res:output_files/cyclic5-qq.P2.d4.sep0.res
  test/diff/diff_cyclic5-qq.sh:test/diff/diff_cyclic5-qq.sh
  test/diff/diff_cyclic5-qq-options.sh:test/diff/diff_cyclic5-qq-options.sh
+ input_files/cyclic7-qq-truncate.ms:input_files/cyclic7-qq-truncate.ms
+ output_files/cyclic7-qq-truncate.res:output_files/cyclic7-qq-truncate.res
+ test/diff/diff_cyclic7-qq-truncate.sh:test/diff/diff_cyclic7-qq-truncate.sh
+ input_files/katsura4-zz.ms:input_files/katsura4-zz.ms
+ output_files/katsura4-zz.g2.res:output_files/katsura4-zz.g2.res
+ test/diff/diff_katsura4-zz.sh:test/diff/diff_katsura4-zz.sh
+ input_files/quadrics3-zz.ms:input_files/quadrics3-zz.ms
+ output_files/quadrics3-zz.g2.res:output_files/quadrics3-zz.g2.res
+ output_files/quadrics3-zz.g1.res:output_files/quadrics3-zz.g1.res
+ test/diff/diff_quadrics3-zz.sh:test/diff/diff_quadrics3-zz.sh
+ input_files/binomial7-zz.ms:input_files/binomial7-zz.ms
+ output_files/binomial7-zz.g2.res:output_files/binomial7-zz.g2.res
+ test/diff/diff_binomial7-zz.sh:test/diff/diff_binomial7-zz.sh
+ input_files/cyclic5-zz.ms:input_files/cyclic5-zz.ms
+ output_files/cyclic5-zz.g2.res:output_files/cyclic5-zz.g2.res
+ test/diff/diff_cyclic5-zz.sh:test/diff/diff_cyclic5-zz.sh
  input_files/eco10-31.ms:input_files/eco10-31.ms
  output_files/eco10-31.P2.d0.res:output_files/eco10-31.P2.d0.res
  test/diff/diff_eco10-31.sh:test/diff/diff_eco10-31.sh
@@ -271,6 +386,9 @@ AC_CONFIG_LINKS([
  input_files/kat6-gf256.ms:input_files/kat6-gf256.ms
  output_files/kat6-gf256.g2.res:output_files/kat6-gf256.g2.res
  test/diff/diff_kat6-gf256.sh:test/diff/diff_kat6-gf256.sh
+ input_files/kat6sq-qq.ms:input_files/kat6sq-qq.ms
+ output_files/kat6sq-qq.x2.res:output_files/kat6sq-qq.x2.res
+ test/diff/diff_kat6sq-qq.sh:test/diff/diff_kat6sq-qq.sh
  input_files/kat7-30.ms:input_files/kat7-30.ms
  output_files/kat7-30.P2.d0.res:output_files/kat7-30.P2.d0.res
  test/diff/diff_kat7-30.sh:test/diff/diff_kat7-30.sh
@@ -280,6 +398,36 @@ AC_CONFIG_LINKS([
  input_files/kat8-qq-truncate.ms:input_files/kat8-qq-truncate.ms
  output_files/kat8-qq-truncate.res:output_files/kat8-qq-truncate.res
  test/diff/diff_kat8-qq-truncate.sh:test/diff/diff_kat8-qq-truncate.sh
+ input_files/kat8-qq-trapped-L.ms:input_files/kat8-qq-trapped-L.ms
+ output_files/kat8-qq-trapped-L.res:output_files/kat8-qq-trapped-L.res
+ test/diff/diff_kat8-qq-trapped-L.sh:test/diff/diff_kat8-qq-trapped-L.sh
+ input_files/lexgb-longchain-31.ms:input_files/lexgb-longchain-31.ms
+ output_files/lexgb-longchain-31.x2.res:output_files/lexgb-longchain-31.x2.res
+ test/diff/diff_lexgb-longchain-31.sh:test/diff/diff_lexgb-longchain-31.sh
+ input_files/lexgb-lowerset-31.ms:input_files/lexgb-lowerset-31.ms
+ output_files/lexgb-lowerset-31.x2.res:output_files/lexgb-lowerset-31.x2.res
+ test/diff/diff_lexgb-lowerset-31.sh:test/diff/diff_lexgb-lowerset-31.sh
+ input_files/lexgb-lowerset-qq.ms:input_files/lexgb-lowerset-qq.ms
+ output_files/lexgb-lowerset-qq.x2.res:output_files/lexgb-lowerset-qq.x2.res
+ test/diff/diff_lexgb-lowerset-qq.sh:test/diff/diff_lexgb-lowerset-qq.sh
+ input_files/lexgb-nonradical-31.ms:input_files/lexgb-nonradical-31.ms
+ output_files/lexgb-nonradical-31.x2.res:output_files/lexgb-nonradical-31.x2.res
+ test/diff/diff_lexgb-nonradical-31.sh:test/diff/diff_lexgb-nonradical-31.sh
+ input_files/lexgb-nonradical-qq.ms:input_files/lexgb-nonradical-qq.ms
+ output_files/lexgb-nonradical-qq.x2.res:output_files/lexgb-nonradical-qq.x2.res
+ test/diff/diff_lexgb-nonradical-qq.sh:test/diff/diff_lexgb-nonradical-qq.sh
+ input_files/lexgb-nonshape-31.ms:input_files/lexgb-nonshape-31.ms
+ output_files/lexgb-nonshape-31.x2.res:output_files/lexgb-nonshape-31.x2.res
+ test/diff/diff_lexgb-nonshape-31.sh:test/diff/diff_lexgb-nonshape-31.sh
+ input_files/lexgb-nonshape-qq.ms:input_files/lexgb-nonshape-qq.ms
+ output_files/lexgb-nonshape-qq.x2.res:output_files/lexgb-nonshape-qq.x2.res
+ test/diff/diff_lexgb-nonshape-qq.sh:test/diff/diff_lexgb-nonshape-qq.sh
+ input_files/lexgb-shape-31.ms:input_files/lexgb-shape-31.ms
+ output_files/lexgb-shape-31.x2.res:output_files/lexgb-shape-31.x2.res
+ test/diff/diff_lexgb-shape-31.sh:test/diff/diff_lexgb-shape-31.sh
+ input_files/lexgb-shape-qq.ms:input_files/lexgb-shape-qq.ms
+ output_files/lexgb-shape-qq.x2.res:output_files/lexgb-shape-qq.x2.res
+ test/diff/diff_lexgb-shape-qq.sh:test/diff/diff_lexgb-shape-qq.sh
  input_files/lifting-single-point.ms:input_files/lifting-single-point.ms
  output_files/lifting-single-point.p128.res:output_files/lifting-single-point.p128.res
  output_files/lifting-single-point.p1024.res:output_files/lifting-single-point.p1024.res
@@ -298,6 +446,7 @@ AC_CONFIG_LINKS([
  test/diff/diff_maxbitsize-bug.sh:test/diff/diff_maxbitsize-bug.sh
  input_files/mq-2-1.ms:input_files/mq-2-1.ms
  output_files/mq-2-1.res:output_files/mq-2-1.res
+ output_files/mq-2-1.P2.d0.res:output_files/mq-2-1.P2.d0.res
  test/diff/diff_mq-2-1.sh:test/diff/diff_mq-2-1.sh
  input_files/multy-16.ms:input_files/multy-16.ms
  output_files/multy-16.P2.d0.res:output_files/multy-16.P2.d0.res
@@ -335,6 +484,7 @@ AC_CONFIG_LINKS([
  test/diff/diff_nonradical-radicalshape-qq.sh:test/diff/diff_nonradical-radicalshape-qq.sh
  input_files/nonradical-shape-31.ms:input_files/nonradical-shape-31.ms
  output_files/nonradical-shape-31.P2.d0.res:output_files/nonradical-shape-31.P2.d0.res
+ output_files/nonradical-shape-31.x2.res:output_files/nonradical-shape-31.x2.res
  test/diff/diff_nonradical-shape-31.sh:test/diff/diff_nonradical-shape-31.sh
  input_files/nonradical-shape-qq.ms:input_files/nonradical-shape-qq.ms
  output_files/nonradical-shape-qq.P1.d0.p128.res:output_files/nonradical-shape-qq.P1.d0.p128.res
@@ -346,10 +496,15 @@ AC_CONFIG_LINKS([
  input_files/one-31.ms:input_files/one-31.ms
  output_files/one-31.res:output_files/one-31.res
  output_files/one-31.g1.res:output_files/one-31.g1.res
+ output_files/one-31.x1.res:output_files/one-31.x1.res
  test/diff/diff_one-31.sh:test/diff/diff_one-31.sh
+ input_files/one-8.ms:input_files/one-8.ms
+ output_files/one-8.res:output_files/one-8.res
+ test/diff/diff_one-8.sh:test/diff/diff_one-8.sh
  input_files/one-qq.ms:input_files/one-qq.ms
  output_files/one-qq.res:output_files/one-qq.res
  output_files/one-qq.g2.res:output_files/one-qq.g2.res
+ output_files/one-qq.x2.res:output_files/one-qq.x2.res
  test/diff/diff_one-qq.sh:test/diff/diff_one-qq.sh
  input_files/quadratic-nonradical-qq.ms:input_files/quadratic-nonradical-qq.ms
  output_files/quadratic-nonradical-qq.P2.d0.res:output_files/quadratic-nonradical-qq.P2.d0.res
@@ -358,6 +513,7 @@ AC_CONFIG_LINKS([
  test/diff/diff_quadratic-nonradical-qq.sh:test/diff/diff_quadratic-nonradical-qq.sh
  input_files/radical-shape-31.ms:input_files/radical-shape-31.ms
  output_files/radical-shape-31.P2.d0.res:output_files/radical-shape-31.P2.d0.res
+ output_files/radical-shape-31.x2.res:output_files/radical-shape-31.x2.res
  test/diff/diff_radical-shape-31.sh:test/diff/diff_radical-shape-31.sh
  input_files/radical-shape-qq.ms:input_files/radical-shape-qq.ms
  output_files/radical-shape-qq.P2.d0.res:output_files/radical-shape-qq.P2.d0.res
@@ -427,6 +583,7 @@ AC_CONFIG_LINKS([
  input_files/univariate-sgn.ms:input_files/univariate-sgn.ms
  output_files/univariate-sgn.p128.res:output_files/univariate-sgn.p128.res
  output_files/univariate-sgn.p1024.res:output_files/univariate-sgn.p1024.res
+ output_files/univariate-sgn.x2.res:output_files/univariate-sgn.x2.res
  test/diff/diff_univariate-sgn.sh:test/diff/diff_univariate-sgn.sh
  input_files/univariate-wilkinson-both-signs.ms:input_files/univariate-wilkinson-both-signs.ms
  output_files/univariate-wilkinson-both-signs.p128.res:output_files/univariate-wilkinson-both-signs.p128.res
@@ -434,3 +591,17 @@ AC_CONFIG_LINKS([
  test/diff/diff_univariate-wilkinson-both-signs.sh:test/diff/diff_univariate-wilkinson-both-signs.sh
 ])
 AC_OUTPUT
+AC_MSG_NOTICE([SIMD kernels:${msolve_simd_kernels:- none}])
+AS_IF([test "x$enable_avx2" = xno && test "x$enable_avx512f" = xno &&
+       test "x$msolve_avx2_requested" = xauto &&
+       test "x$msolve_avx512f_requested" = xauto], [
+  AC_COMPILE_IFELSE([AC_LANG_SOURCE([[
+#if !defined(__x86_64__) && !defined(_M_X64)
+#error Not an x86-64 compiler target
+#endif
+int main(void) { return 0; }
+  ]])], [
+    AC_MSG_NOTICE([No AVX2 or AVX-512 kernels selected for this compiler target.])
+    AC_MSG_NOTICE([For an optimized local build, try CFLAGS="-O2 -march=native"; use explicit target flags for portable or cross builds.])
+  ])
+])

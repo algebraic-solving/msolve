@@ -1319,10 +1319,129 @@ static int sg_col_cmp(
     return monomial_cmp_drl(mb, ma, (const ht_t *)htp);
 }
 
+/* Index for finding reducers: the lead monomials of the elements in the
+ * order given to sg_reducer_index(). Among all divisors of a monomial we
+ * choose one of shortest length: this leads to sparser matrices. In the
+ * order of the index the divisors of shortest length come first, see
+ * find_reducer() for the choice among them. The lead monomials are
+ * filtered by their short divisor masks and by the masks of their
+ * variables in blocks before their exponents are compared. */
+typedef struct
+{
+    sdm_t *sdm;         /* short divisor masks */
+    uint64_t *vm;       /* masks of the variables, folded to 64 bits */
+    len_t *pos;         /* positions of the lead monomials in bs->lm */
+    exp_t *ev;          /* exponent vectors of the lead monomials */
+    len_t n;
+    len_t evl;
+    len_t ebl;
+} sg_red_idx_t;
+
+/* mask of the variables of the monomial with exponents e, the variable
+ * of index i, i.e. exponent e[i], gives bit (i-1) mod 64 */
+static inline uint64_t sg_reducer_variable_mask(
+        const exp_t * const e,
+        const len_t evl,
+        const len_t ebl
+        )
+{
+    len_t i;
+    uint64_t m = 0;
+    for (i = 1; i < evl; ++i) {
+        if (e[i] != 0 && i != ebl) {
+            m |= (uint64_t)1 << ((i - 1) & 63);
+        }
+    }
+    return m;
+}
+
+static void sg_free_reducer_index(
+        sg_red_idx_t *ri
+        )
+{
+    free(ri->sdm);
+    free(ri->vm);
+    free(ri->pos);
+    free(ri->ev);
+    ri->sdm = NULL;
+    ri->vm  = NULL;
+    ri->pos = NULL;
+    ri->ev  = NULL;
+    ri->n   = 0;
+}
+
+/* bit l - l0 is set for each l = l0, ..., l1-1, l1 - l0 <= 64, where the
+ * masks of the l-th lead monomial have no bit outside of the complements
+ * ns and nv of the masks of the monomial */
+static inline uint64_t sg_reducer_candidates(
+        const sg_red_idx_t * const ri,
+        const len_t l0,
+        const len_t l1,
+        const sdm_t ns,
+        const uint64_t nv
+        )
+{
+    len_t l = l0;
+    uint64_t bits = 0;
+#if defined(__AVX512F__) && defined(__AVX512VL__)
+    const __m512i vv = _mm512_set1_epi64((long long)nv);
+    const __m256i vs = _mm256_set1_epi32((int)ns);
+    for (; l + 8 <= l1; l += 8) {
+        const __mmask8 a = _mm512_testn_epi64_mask(
+                _mm512_loadu_si512((const void *)(ri->vm + l)), vv);
+        const __mmask8 c = _mm256_testn_epi32_mask(
+                _mm256_loadu_si256((const __m256i *)(ri->sdm + l)), vs);
+        bits |= (uint64_t)(a & c) << (l - l0);
+    }
+#endif
+    for (; l < l1; ++l) {
+        bits |= (uint64_t)(((ri->vm[l] & nv) | (ri->sdm[l] & ns)) == 0)
+            << (l - l0);
+    }
+    return bits;
+}
+
+/* returns the position of the reducer of the monomial with exponents e
+ * and short divisor mask ms in bs->lm plus one, 0 if it is not divisible
+ * by any lead monomial of bs. Does not change any data, so it can be
+ * called in parallel. */
+static len_t sg_search_reducer(
+        const sg_red_idx_t * const ri,
+        const sdm_t ms,
+        const exp_t * const e
+        )
+{
+    len_t l0, k;
+
+    const len_t n     = ri->n;
+    const len_t evl   = ri->evl;
+    const sdm_t ns    = ~ms;
+    const uint64_t nv = ~sg_reducer_variable_mask(e, evl, ri->ebl);
+
+    for (l0 = 0; l0 < n; l0 += 64) {
+        uint64_t bits = sg_reducer_candidates(ri, l0,
+                n - l0 < 64 ? n : l0 + 64, ns, nv);
+        while (bits != 0) {
+            const len_t l = l0 + (len_t)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            const exp_t * const f = ri->ev + (unsigned long)l * evl;
+            for (k = 0; k < evl; ++k) {
+                if (e[k] < f[k]) {
+                    break;
+                }
+            }
+            if (k == evl) {
+                return ri->pos[l] + 1;
+            }
+        }
+    }
+    return 0;
+}
+
 /* the index of the lead terms of the elements in the order ro for
- * search_reducer(), see initialize_reducer_index() */
+ * sg_search_reducer() */
 static void sg_reducer_index(
-        red_idx_t *ri,
+        sg_red_idx_t *ri,
         const sg_t * const sg,
         const len_t * const ro
         )
@@ -1343,7 +1462,7 @@ static void sg_reducer_index(
         const exp_t * const e = bht->ev[lm];
         ri->pos[i] = i;
         ri->sdm[i] = bht->hd[lm].sdm;
-        ri->vm[i]  = reducer_variable_mask(e, evl, ri->ebl);
+        ri->vm[i]  = sg_reducer_variable_mask(e, evl, ri->ebl);
         memcpy(ri->ev + (unsigned long)i * evl, e,
                 (unsigned long)evl * sizeof(exp_t));
     }
@@ -2074,7 +2193,7 @@ static int64_t sg_round(
     sort_r(ro, (unsigned long)sg->ld, sizeof(len_t), sg_reducer_cmp, sg);
     /* the lead terms in this order, the first divisor of a monomial found
      * is the one of least sig-lead ratio */
-    red_idx_t ri;
+    sg_red_idx_t ri;
     sg_reducer_index(&ri, sg, ro);
 
     /* rows of the selected signatures, by rewriting */
@@ -2132,7 +2251,7 @@ static int64_t sg_round(
          * multiple of smaller signature top-reduces it, the signature
          * is consumed without a row. */
         {
-            const len_t f = search_reducer(&ri,
+            const len_t f = sg_search_reducer(&ri,
                     generate_short_divmask(best, bht), best);
             /* d exists always: the lead of the rewriter divides L */
             const sg_el_t *d = sg->e + ro[f-1];
@@ -2168,7 +2287,7 @@ static int64_t sg_round(
     if (nr == 0) {
         free(rows);
         free(ro);
-        free_reducer_index(&ri);
+        sg_free_reducer_index(&ri);
         return 0;
     }
 
@@ -2204,7 +2323,7 @@ static int64_t sg_round(
         private(j) schedule(dynamic, 64) if (md->nthrds > 1 && nw > 256)
         for (j = 0; j < nw; ++j) {
             const hi_t m = wm[j];
-            const len_t f = search_reducer(&ri, sht->hd[m].sdm, sht->ev[m]);
+            const len_t f = sg_search_reducer(&ri, sht->hd[m].sdm, sht->ev[m]);
             wr[j] = 0;
             if (f > 0) {
                 /* the reducer is only of use if its signature is less
@@ -2298,7 +2417,7 @@ static int64_t sg_round(
     free(wm);
     free(wr);
     free(ro);
-    free_reducer_index(&ri);
+    sg_free_reducer_index(&ri);
 
     /* columns by decreasing monomials */
     const len_t nc = (len_t)(sht->eld - 1);

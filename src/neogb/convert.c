@@ -821,6 +821,17 @@ static void return_normal_forms_to_basis(
     st->convert_rtime +=  realtime() - rt;
 }
 
+/* rows by increasing column of their lead term */
+static int compare_rows_by_lead_column(
+        const void *a,
+        const void *b
+        )
+{
+    const hm_t x = (*(hm_t * const *)a)[OFFSET];
+    const hm_t y = (*(hm_t * const *)b)[OFFSET];
+    return (x > y) - (x < y);
+}
+
 static void convert_sparse_matrix_rows_to_basis_elements(
         const int sort,
         mat_t *mat,
@@ -845,6 +856,14 @@ static void convert_sparse_matrix_rows_to_basis_elements(
     check_enlarge_basis(bs, mat->np, st);
 
     hm_t **rows = mat->tr;
+    if (sort == -1 && st->fc == 2) {
+        /* Over GF(2) the new elements are entered by increasing lead
+         * monomial: an element is redundant once the lead monomial of a
+         * later one divides its own, then it forms no pairs, and most new
+         * elements of a large round are made redundant by others. Over the
+         * other fields the order below removes more pairs. */
+        qsort(rows, np, sizeof(hm_t *), compare_rows_by_lead_column);
+    }
     deg_t pairs_deg = 0;
     if (st->tc_state == 1) {
         /* the matrix is taken from the trace, the exponent vectors

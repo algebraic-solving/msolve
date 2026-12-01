@@ -378,7 +378,9 @@ static int32_t initialize_f4(
             reset_function_pointers(fc, md->laopt);
         }
         bs = copy_basis_mod_p(gbs, md);
-        if (md->laopt < 40) {
+        /* no tracer with the sparse-dense (-l 1) and the probabilistic
+         * (-l 42, 44) linear algebra: they do not record a trace */
+        if (md->laopt > 1 && md->laopt < 40) {
             if (md->trace_level != APPLY_TRACER) {
                 md->trace_level = LEARN_TRACER;
             }

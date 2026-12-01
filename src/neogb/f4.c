@@ -1527,9 +1527,9 @@ static bs_t *run_f4(
         print_round_information_header(VERBSTREAM, md);
     }
 
-    /* reset error */
-    *errp = 0;
-    /* number of rounds done, see md->zz_max_rd */
+    /* number of rounds done, see md->zz_max_rd; the error of
+     * initialize_f4(), e.g. of a signature-based trace which does not
+     * apply at a bad prime, must stay */
     int32_t rd = 0;
     while (!done) {
         rrt = realtime();

@@ -111,6 +111,22 @@ static inline uint64_t sg_max(
     return (a & m) | (b & ~m);
 }
 
+/* zeroed memory of bsz bytes for a band of dense rows, aligned to a cache
+ * line where the system has posix_memalign(), to be freed by free() */
+static inline uint64_t *sg_alloc_band(
+        const size_t bsz
+        )
+{
+#ifndef _WIN32
+    uint64_t *bd = NULL;
+    if (posix_memalign((void **)&bd, 64, bsz) == 0) {
+        memset(bd, 0, bsz);
+        return bd;
+    }
+#endif
+    return (uint64_t *)calloc(bsz, 1);
+}
+
 /* the top bit of each nonzero lane */
 static inline uint64_t sg_nonzero(
         const uint64_t a
@@ -1927,12 +1943,7 @@ static int sg_reduce_by_reducers(
 #pragma omp parallel num_threads(nthrds)
     {
         const size_t bsz = (size_t)(nc + 1) * SG_BAND * sizeof(uint64_t);
-        uint64_t *bd = NULL;
-        if (posix_memalign((void **)&bd, 64, bsz) == 0) {
-            memset(bd, 0, bsz);
-        } else {
-            bd = (uint64_t *)calloc(bsz, 1);
-        }
+        uint64_t *bd = sg_alloc_band(bsz);
         hm_t *ncol[SG_BAND];
         cf32_t *nval[SG_BAND];
         len_t b;
@@ -2505,11 +2516,7 @@ static int64_t sg_round(
                     }
                     /* a column of the band is a cache line */
                     const size_t bsz = (size_t)(nc + 1) * SG_BAND * sizeof(uint64_t);
-                    if (posix_memalign((void **)&bd, 64, bsz) == 0) {
-                        memset(bd, 0, bsz);
-                    } else {
-                        bd = (uint64_t *)calloc(bsz, 1);
-                    }
+                    bd = sg_alloc_band(bsz);
                 }
                 hm_t *bc[SG_BAND];
                 cf32_t *bv[SG_BAND];
@@ -3380,11 +3387,7 @@ static void sg_band_start(
     }
     if (bs->on) {
         const size_t bsz = (size_t)(nc + 1) * SG_BAND * sizeof(uint64_t);
-        if (posix_memalign((void **)&(bs->bd), 64, bsz) == 0) {
-            memset(bs->bd, 0, bsz);
-        } else {
-            bs->bd = (uint64_t *)calloc(bsz, 1);
-        }
+        bs->bd = sg_alloc_band(bsz);
         for (b = 0; b < SG_BAND; ++b) {
             bs->bc[b] = (hm_t *)malloc((unsigned long)(nc + 1) * sizeof(hm_t));
             bs->bv[b] = malloc((unsigned long)(nc + 1) * sizeof(cf64_t));

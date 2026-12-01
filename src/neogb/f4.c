@@ -466,7 +466,7 @@ static int32_t echelonize_input_generators(
     len_t ngs = 0; /* rows that kept the index of their generator */
     for (k = 0; k < np; ++k) {
         const len_t b = (len_t)rows[k][BINDEX];
-        if (b >= 0 && b < ng && gold[b] == NULL) {
+        if (b < ng && gold[b] == NULL) {
             gold[b] = rows[k];
             ngs++;
         }

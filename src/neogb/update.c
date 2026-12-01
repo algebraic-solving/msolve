@@ -301,7 +301,7 @@ static inline uint64_t pair_candidates(
 {
     len_t i = b0;
     uint64_t bits = 0;
-#if defined(__AVX512F__)
+#if defined(__AVX512F__) && defined(__AVX512VL__)
     const __m512i vb = _mm512_set1_epi64((long long)bvm);
     const __m256i vk = _mm256_set1_epi32((int)k);
     for (; i + 8 <= b1; i += 8) {

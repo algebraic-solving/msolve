@@ -590,6 +590,18 @@ AC_CONFIG_LINKS([
  output_files/univariate-wilkinson-both-signs.p128.res:output_files/univariate-wilkinson-both-signs.p128.res
  output_files/univariate-wilkinson-both-signs.p1024.res:output_files/univariate-wilkinson-both-signs.p1024.res
  test/diff/diff_univariate-wilkinson-both-signs.sh:test/diff/diff_univariate-wilkinson-both-signs.sh
+ test/diff/diff_cyclic5-qq-wide.sh:test/diff/diff_cyclic5-qq-wide.sh
+ test/diff/diff_gb-lifting-qq.sh:test/diff/diff_gb-lifting-qq.sh
+ test/diff/diff_guided-learning-qq.sh:test/diff/diff_guided-learning-qq.sh
+ test/diff/diff_kat7-qq-wide.sh:test/diff/diff_kat7-qq-wide.sh
+ test/diff/diff_multi-primes-qq.sh:test/diff/diff_multi-primes-qq.sh
+ test/diff/diff_threads-qq.sh:test/diff/diff_threads-qq.sh
+ test/diff/diff_trace-cache-compressed-qq.sh:test/diff/diff_trace-cache-compressed-qq.sh
+ test/diff/diff_zero-coefficients-p7.sh:test/diff/diff_zero-coefficients-p7.sh
+ test/diff/diff_source-gb-sig.sh:test/diff/diff_source-gb-sig.sh
+ input_files/zero-coefficients-p7.ms:input_files/zero-coefficients-p7.ms
+ output_files/zero-coefficients-p7.g2.res:output_files/zero-coefficients-p7.g2.res
+ output_files/kat7-qq.g2.res:output_files/kat7-qq.g2.res
 ])
 AC_OUTPUT
 AC_MSG_NOTICE([SIMD kernels:${msolve_simd_kernels:- none}])

@@ -60,12 +60,10 @@ normal_exit() {
 print_exit() {
     local excode=$1
     printf "${colexit}EXIT${std}: $excode\n" >&2
-    # 77 (SKIP) and 99 (hard error) are reserved by automake: the code is
-    # printed above, the test exits with 1 (FAIL)
-    if [ "$excode" -eq 77 ] || [ "$excode" -eq 99 ]; then
-        excode=1
-    fi
-    exit "$excode"
+    # the code, which identifies the failing call, is printed above; the
+    # test always exits with 1 (FAIL): 77 and 99 are reserved by automake
+    # (SKIP, hard error), and 126, 127 or >= 128 are read as shell errors
+    exit 1
 }
 
 # each diff_example.sh is built by running msolve on $file.ms

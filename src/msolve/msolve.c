@@ -6553,23 +6553,31 @@ restart:
             bcf = NULL;
             free(param);
             param = NULL;
-            if (genericity_handling > 0) {
-              if (change_variable_order_in_input_system(gens, info_level)) {
-                goto restart;
-              }
-              if (genericity_handling == 2) {
-                if (add_linear_form_to_input_system(gens, info_level)) {
+            if (gens->field_char >= FGLM_SPARSE_MAX_PRIME) {
+              /* sparse-FGLM rejects the prime: no change of
+                 coordinates can help */
+              fprintf(ERRSTREAM, "Error: not implemented yet (rational ");
+              fprintf(ERRSTREAM, "parametrizations need a characteristic ");
+              fprintf(ERRSTREAM, "< %u)\n", FGLM_SPARSE_MAX_PRIME);
+            } else {
+              if (genericity_handling > 0) {
+                if (change_variable_order_in_input_system(gens, info_level)) {
                   goto restart;
                 }
+                if (genericity_handling == 2) {
+                  if (add_linear_form_to_input_system(gens, info_level)) {
+                    goto restart;
+                  }
+                }
               }
+              fprintf(ERRSTREAM, "\n=====> Computation failed <=====\n");
+              fprintf(ERRSTREAM, "Try to add a random linear form with ");
+              fprintf(ERRSTREAM, "a new variable\n");
+              fprintf(ERRSTREAM, "(smallest w.r.t. DRL) to the input system. ");
+              fprintf(ERRSTREAM, "This will\n");
+              fprintf(ERRSTREAM, "be done automatically if you run msolve with option\n");
+              fprintf(ERRSTREAM, "\"-c2\" which is the default.\n");
             }
-            fprintf(ERRSTREAM, "\n=====> Computation failed <=====\n");
-            fprintf(ERRSTREAM, "Try to add a random linear form with ");
-            fprintf(ERRSTREAM, "a new variable\n");
-            fprintf(ERRSTREAM, "(smallest w.r.t. DRL) to the input system. ");
-            fprintf(ERRSTREAM, "This will\n");
-            fprintf(ERRSTREAM, "be done automatically if you run msolve with option\n");
-            fprintf(ERRSTREAM, "\"-c2\" which is the default.\n");
           }
           if(b == 2){
             free(bld);

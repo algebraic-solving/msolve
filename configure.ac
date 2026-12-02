@@ -495,6 +495,9 @@ AC_CONFIG_LINKS([
  output_files/one-qq.g2.res:output_files/one-qq.g2.res
  output_files/one-qq.x2.res:output_files/one-qq.x2.res
  test/diff/diff_one-qq.sh:test/diff/diff_one-qq.sh
+ input_files/param-prime-limit.ms:input_files/param-prime-limit.ms
+ output_files/param-prime-limit.res:output_files/param-prime-limit.res
+ test/diff/diff_param-prime-limit.sh:test/diff/diff_param-prime-limit.sh
  input_files/quadratic-nonradical-qq.ms:input_files/quadratic-nonradical-qq.ms
  output_files/quadratic-nonradical-qq.P2.d0.res:output_files/quadratic-nonradical-qq.P2.d0.res
  output_files/quadratic-nonradical-qq.p128.res:output_files/quadratic-nonradical-qq.p128.res

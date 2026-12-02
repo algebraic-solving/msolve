@@ -1943,11 +1943,19 @@ static bs_t *run_f4(
             /* the rows kept over the rounds do not pay if few are found
              * again, then the rounds go back to a table of their own */
             if (md->rc != NULL && bs->ht->cl != NULL
-                    && md->trace_level == NO_TRACER
-                    && md->rc->tries >= 50000
-                    && 10 * md->rc->hits < 6 * md->rc->tries) {
-                stop_matrix_columns(bs->ht);
-                free_row_cache(md);
+                    && md->trace_level == NO_TRACER) {
+                rc_t *rc = md->rc;
+                /* the rows of the first round are all new, the hit rate is
+                 * taken from then on */
+                if (rd == 1) {
+                    rc->wtries = rc->tries;
+                    rc->whits  = rc->hits;
+                } else if (rc->tries - rc->wtries >= 50000
+                        && 10 * (rc->hits - rc->whits)
+                            < 6 * (rc->tries - rc->wtries)) {
+                    stop_matrix_columns(bs->ht);
+                    free_row_cache(md);
+                }
             }
             if (md->zz_max_rd > 0 && rd >= md->zz_max_rd) {
                 done = 1;

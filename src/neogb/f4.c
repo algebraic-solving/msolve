@@ -692,6 +692,12 @@ static len_t *sort_input_generators(
     return perm;
 }
 
+static void reduce_tails_by_linear_elements_p(
+        bs_t *bs,
+        md_t *md,
+        const len_t nold
+        );
+
 static int32_t initialize_f4(
         bs_t **lbsp,
         md_t **lmdp,
@@ -847,6 +853,14 @@ static int32_t initialize_f4(
         }
         md->np = md->ngens;
         done   = update(bs, md);
+        /* the generators may hold linear elements, e.g. the elements of a
+         * signature-based run F4 goes on from */
+        if (!done && md->trace_level == NO_TRACER && md->nev == 0
+                && (md->fc & (md->fc - 1)) != 0 && md->zz == 0 && md->ff_bits >= 8
+                && md->ff_bits <= 32 && bs->ht->mo == 0
+                && !bs->ht->boolean) {
+            reduce_tails_by_linear_elements_p(bs, md, 0);
+        }
     }
     /* when applying a trace, the rounds insert the terms of their
      * matrices in the basis hash table, which the applications share, so
@@ -1671,6 +1685,332 @@ static void reduce_tails_by_linear_elements(
     md->update_rtime += realtime() - rt;
 }
 
+/* the coefficient j of the polynomial with coefficients index ci of bs over
+ * a field with 8, 16 or 32 bit coefficients */
+static inline uint64_t bs_coefficient(
+        const bs_t * const bs,
+        const int bits,
+        const len_t ci,
+        const len_t j
+        )
+{
+    return bits == 8 ? bs->cf_8[ci][j]
+        : (bits == 16 ? bs->cf_16[ci][j] : bs->cf_32[ci][j]);
+}
+
+/* as reduce_tails_by_linear_elements() over GF(p), p < 2^32, the terms
+ * which cancel are the ones whose coefficients add up to zero, the sums are
+ * kept in an array indexed by the terms. A linear element with lead
+ * coefficient other than 1 is not used. The rows kept in md->rc are no longer
+ * those of the elements changed, so they are dropped if there is one. */
+static void reduce_tails_by_linear_elements_p(
+        bs_t *bs,
+        md_t *md,
+        const len_t nold
+        )
+{
+    len_t i, j, k;
+    ht_t *bht   = bs->ht;
+    const len_t evl = bht->evl;
+    const len_t ebl = bht->ebl;
+    const len_t lml = bs->lml;
+    const int bits  = md->ff_bits;
+    const uint64_t p = md->fc;
+
+    /* the new linear elements, their lead variables */
+    len_t *nv   = (len_t *)malloc((unsigned long)(bs->ld - nold + 1) * sizeof(len_t));
+    len_t *nel  = (len_t *)malloc((unsigned long)(bs->ld - nold + 1) * sizeof(len_t));
+    len_t nnv = 0;
+    sdm_t mor = 0;
+    for (i = nold; i < bs->ld; ++i) {
+        const hm_t lm = bs->hm[i][OFFSET];
+        if (bs->red[i] == 0 && bht->hd[lm].deg == 1
+                && bs_coefficient(bs, bits, bs->hm[i][COEFFS], 0) == 1) {
+            for (k = 1; k < evl; ++k) {
+                if (k != ebl && bht->ev[lm][k] == 1) {
+                    nv[nnv]    = k;
+                    nel[nnv++] = i;
+                    mor |= bht->hd[lm].sdm;
+                    break;
+                }
+            }
+        }
+    }
+    if (nnv == 0) {
+        free(nv);
+        free(nel);
+        return;
+    }
+    /* the lead variables of all linear elements */
+    len_t *av = (len_t *)malloc((unsigned long)(lml + 1) * sizeof(len_t));
+    len_t nav = 0;
+    sdm_t amor = 0;
+    for (i = 0; i < lml; ++i) {
+        const hm_t lm = bs->hm[bs->lmps[i]][OFFSET];
+        if (bht->hd[lm].deg == 1) {
+            for (k = 1; k < evl; ++k) {
+                if (k != ebl && bht->ev[lm][k] == 1) {
+                    av[nav++] = k;
+                    amor |= bht->hd[lm].sdm;
+                    break;
+                }
+            }
+        }
+    }
+
+    const double rt = realtime();
+
+    exp_t *buf  = (exp_t *)malloc((unsigned long)(evl + 2) * sizeof(exp_t));
+    hl_t wsz    = 1024;
+    hi_t *stack = (hi_t *)malloc((unsigned long)wsz * sizeof(hi_t));
+    uint32_t *scf = (uint32_t *)malloc((unsigned long)wsz * sizeof(uint32_t));
+    hl_t tsz    = 1024;
+    hi_t *touch = (hi_t *)malloc((unsigned long)tsz * sizeof(hi_t));
+    hl_t ksz    = 1024;
+    hi_t *kept  = (hi_t *)malloc((unsigned long)ksz * sizeof(hi_t));
+    /* bit 1: the term is in touch, bit 2: the term is a term of the
+     * element, acc[h] is the sum of the coefficients of the term h */
+    hl_t psz    = bht->esz;
+    uint8_t *par = (uint8_t *)calloc((unsigned long)psz, 1);
+    uint32_t *acc = (uint32_t *)calloc((unsigned long)psz, sizeof(uint32_t));
+    int changed = 0;
+
+    for (i = 0; i < lml; ++i) {
+        const len_t idx = bs->lmps[i];
+        const hm_t * const b = bs->hm[idx];
+        const len_t len = b[LENGTH] + OFFSET;
+        /* not minimal */
+        if (bht->hd[b[OFFSET]].deg > 1 && (bht->hd[b[OFFSET]].sdm & amor)) {
+            const exp_t * const el = bht->ev[b[OFFSET]];
+            int skip = 0;
+            for (k = 0; k < nav; ++k) {
+                if (el[av[k]] > 0) {
+                    skip = 1;
+                    break;
+                }
+            }
+            if (skip) {
+                continue;
+            }
+        }
+        int hit = 0;
+        for (j = OFFSET + 1; j < len && !hit; ++j) {
+            if (!(bht->hd[b[j]].sdm & mor)) {
+                continue;
+            }
+            const exp_t * const e = bht->ev[b[j]];
+            for (k = 0; k < nnv; ++k) {
+                if (e[nv[k]] > 0) {
+                    hit = 1;
+                    break;
+                }
+            }
+        }
+        if (!hit) {
+            continue;
+        }
+        /* substitute: the terms no lead variable divides stay in their
+         * order, the others are replaced */
+        hl_t ns = 0, nt = 0, nk = 0;
+        if (nk + len > ksz) {
+            ksz = 2 * (nk + len);
+            kept = (hi_t *)realloc(kept, (unsigned long)ksz * sizeof(hi_t));
+        }
+        for (j = OFFSET + 1; j < len; ++j) {
+            const hi_t h = b[j];
+            const uint32_t c = (uint32_t)bs_coefficient(bs, bits, b[COEFFS],
+                    j - OFFSET);
+            int div = 0;
+            if (bht->hd[h].sdm & mor) {
+                const exp_t * const e = bht->ev[h];
+                for (k = 0; k < nnv; ++k) {
+                    if (e[nv[k]] > 0) {
+                        div = 1;
+                        break;
+                    }
+                }
+            }
+            if (div) {
+                if (ns == wsz) {
+                    wsz *= 2;
+                    stack = (hi_t *)realloc(stack, (unsigned long)wsz * sizeof(hi_t));
+                    scf = (uint32_t *)realloc(scf, (unsigned long)wsz * sizeof(uint32_t));
+                }
+                stack[ns]   = h;
+                scf[ns++]   = c;
+            } else {
+                kept[nk++] = h;
+                par[h]     = 4;
+                acc[h]     = c;
+            }
+        }
+        while (ns > 0) {
+            --ns;
+            const hi_t h = stack[ns];
+            const uint32_t c = scf[ns];
+            k = nnv;
+            if (bht->hd[h].sdm & mor) {
+                const exp_t * const e = bht->ev[h];
+                for (k = 0; k < nnv; ++k) {
+                    if (e[nv[k]] > 0) {
+                        break;
+                    }
+                }
+            }
+            if (k == nnv) {
+                /* the term stays: it adds to an equal one */
+                if (h >= psz) {
+                    const hl_t onsz = psz;
+                    psz = bht->esz;
+                    par = (uint8_t *)realloc(par, (unsigned long)psz);
+                    acc = (uint32_t *)realloc(acc, (unsigned long)psz * sizeof(uint32_t));
+                    memset(par + onsz, 0, (unsigned long)(psz - onsz));
+                    memset(acc + onsz, 0, (unsigned long)(psz - onsz) * sizeof(uint32_t));
+                }
+                acc[h] = (uint32_t)(((uint64_t)acc[h] + c) % p);
+                if (!(par[h] & 6)) {
+                    par[h] |= 2;
+                    if (nt == tsz) {
+                        tsz *= 2;
+                        touch = (hi_t *)realloc(touch, (unsigned long)tsz * sizeof(hi_t));
+                    }
+                    touch[nt++] = h;
+                }
+                continue;
+            }
+            /* h = x * u, x = lead variable of the linear element nel[k] */
+            const hm_t * const lb = bs->hm[nel[k]];
+            const len_t ll = lb[LENGTH] + OFFSET;
+            const val_t hu = bht->hd[h].val - bht->hd[lb[OFFSET]].val;
+            {
+                const exp_t * const e = bht->ev[h];
+                const exp_t * const x = bht->ev[lb[OFFSET]];
+                for (len_t q = 0; q < evl; ++q) {
+                    buf[q] = (exp_t)(e[q] - x[q]);
+                }
+            }
+            while (bht->esz - bht->eld < ll) {
+                enlarge_hash_table(bht);
+            }
+            if (ns + ll > wsz) {
+                wsz = 2 * (ns + ll);
+                stack = (hi_t *)realloc(stack, (unsigned long)wsz * sizeof(hi_t));
+                scf = (uint32_t *)realloc(scf, (unsigned long)wsz * sizeof(uint32_t));
+            }
+            for (len_t t = OFFSET + 1; t < ll; ++t) {
+                stack[ns] = insert_multiplied_in_hash_table(
+                        hu + bht->hd[lb[t]].val, buf, bht->ev[lb[t]], bht);
+                /* x * u = - (the tail of the element) * u */
+                const uint64_t l = bs_coefficient(bs, bits, lb[COEFFS],
+                        t - OFFSET);
+                scf[ns++] = (uint32_t)((uint64_t)c * (p - l) % p);
+            }
+        }
+        /* the new terms which stay, in decreasing order */
+        hl_t nr = 0;
+        for (hl_t q = 0; q < nt; ++q) {
+            const hi_t h = touch[q];
+            if (par[h] & 4) {
+                /* a term of the element, the next loop reads its sum */
+                continue;
+            }
+            if (acc[h] != 0) {
+                touch[nr++] = h;
+            }
+            par[h] = 0;
+            /* acc[h] is read in the merge below */
+        }
+        sort_r(touch, (unsigned long)nr, sizeof(hi_t), tail_cmp_monomial, bht);
+        /* the terms which stay, if they did not cancel */
+        hl_t nkk = 0;
+        for (hl_t q = 0; q < nk; ++q) {
+            const hi_t h = kept[q];
+            if (acc[h] != 0) {
+                kept[nkk++] = h;
+            }
+            par[h] = 0;
+        }
+        /* the new element: the merge of both */
+        const len_t nl = (len_t)(nr + nkk) + 1;
+        hm_t *row = (hm_t *)malloc((unsigned long)(nl + OFFSET) * sizeof(hm_t));
+        memcpy(row, b, (unsigned long)OFFSET * sizeof(hm_t));
+        row[LENGTH]  = nl;
+        row[PRELOOP] = nl % UNROLL;
+        row[OFFSET]  = b[OFFSET];
+        const len_t ci = b[COEFFS];
+        const uint64_t lc = bs_coefficient(bs, bits, ci, 0);
+        void *cfn = bits == 8 ? (void *)malloc((unsigned long)nl * sizeof(cf8_t))
+            : (bits == 16 ? (void *)malloc((unsigned long)nl * sizeof(cf16_t))
+                    : (void *)malloc((unsigned long)nl * sizeof(cf32_t)));
+        #define SET_CF(q, v)                                                \
+            do {                                                            \
+                if (bits == 8) {                                            \
+                    ((cf8_t *)cfn)[q] = (cf8_t)(v);                         \
+                } else if (bits == 16) {                                    \
+                    ((cf16_t *)cfn)[q] = (cf16_t)(v);                       \
+                } else {                                                    \
+                    ((cf32_t *)cfn)[q] = (cf32_t)(v);                       \
+                }                                                           \
+            } while (0)
+        SET_CF(0, lc);
+        {
+            hl_t qa = 0, qb = 0, qo = OFFSET + 1;
+            while (qa < nr || qb < nkk) {
+                hi_t h;
+                if (qb == nkk || (qa < nr && tail_cmp_monomial(touch + qa,
+                                kept + qb, bht) < 0)) {
+                    h = touch[qa++];
+                } else {
+                    h = kept[qb++];
+                }
+                row[qo] = h;
+                SET_CF(qo - OFFSET, acc[h]);
+                qo++;
+            }
+        }
+        #undef SET_CF
+        /* the sums are read, clear them */
+        for (hl_t q = 0; q < nr; ++q) {
+            acc[touch[q]] = 0;
+        }
+        for (hl_t q = 0; q < nkk; ++q) {
+            acc[kept[q]] = 0;
+        }
+        /* the terms which cancelled left their sums too */
+        for (j = OFFSET + 1; j < len; ++j) {
+            acc[b[j]] = 0;
+        }
+        if (bits == 8) {
+            free(bs->cf_8[ci]);
+            bs->cf_8[ci] = (cf8_t *)cfn;
+        } else if (bits == 16) {
+            free(bs->cf_16[ci]);
+            bs->cf_16[ci] = (cf16_t *)cfn;
+        } else {
+            free(bs->cf_32[ci]);
+            bs->cf_32[ci] = (cf32_t *)cfn;
+        }
+        free(bs->hm[idx]);
+        bs->hm[idx] = row;
+        changed = 1;
+    }
+    if (changed) {
+        free_row_cache(md);
+    }
+    free(buf);
+    free(stack);
+    free(scf);
+    free(touch);
+    free(kept);
+    free(par);
+    free(acc);
+    free(nv);
+    free(nel);
+    free(av);
+
+    md->update_rtime += realtime() - rt;
+}
+
 static void free_local_data(
         mat_t **matp,
         md_t **mdp
@@ -1964,6 +2304,13 @@ static bs_t *run_f4(
                     && md->fc == 2 && bs->ht->mo == 0
                     && !bs->ht->boolean) {
                 reduce_tails_by_linear_elements(bs, md, bs->ld - (len_t)md->np);
+            }
+            if (!done && md->trace_level == NO_TRACER && md->nev == 0
+                    && (md->fc & (md->fc - 1)) != 0 && md->zz == 0 && md->ff_bits >= 8
+                    && md->ff_bits <= 32 && bs->ht->mo == 0
+                    && !bs->ht->boolean) {
+                reduce_tails_by_linear_elements_p(bs, md,
+                        bs->ld - (len_t)md->np);
             }
         }
 

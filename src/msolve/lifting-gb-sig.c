@@ -57,8 +57,12 @@ int32_t msolve_gb_lifting = 2;
 /* number of products of the first primes kept by this lifting (their
    memory grows with the square of their number) */
 #define MR_PRODUCTS 2048
-/* number of primes from which on this lifting uses a product tree */
-#define MR_COMB 256
+/* number of primes from which on this lifting may use a product tree: the
+   digits of a coefficient are computed one after another for up to MR_COMB
+   of them, the cost of which grows with their square, and by a product tree
+   for the coefficients of a polynomial which need more digits */
+#define MR_COMB 100
+#define MR_DIGITS MR_COMB
 #ifndef MIN
 #define MIN(x, y) ((x) > (y) ? (y) : (x))
 #endif
@@ -1826,6 +1830,7 @@ typedef struct{
   fmpz_comb_temp_t comb_temp;
   int comb;
   double tcrt, trrec;
+  uint32_t pred;  /* digits the last coefficient needed */
 } mr_scratch_t;
 
 static void mr_scratch_init(mr_scratch_t *sc, const uint32_t np,
@@ -1847,6 +1852,7 @@ static void mr_scratch_init(mr_scratch_t *sc, const uint32_t np,
   }
   sc->tcrt  = 0;
   sc->trrec = 0;
+  sc->pred  = 0;
 }
 
 static void mr_scratch_clear(mr_scratch_t *sc){
@@ -1877,6 +1883,7 @@ static int lift_poly_mr(gl_gb_modpoly_t modgbs, gl_data_lift_t dl, const int32_t
   uint64_t *dmod = sc->dmod, *dmods = sc->dmods;
   uint32_t *ep = sc->ep;
   double rt = realtime();
+  sc->pred = 0;
   /* the lcm of the witness denominators is the first guess */
   mpz_set(sc->d, dl->cden[k]);
   for(uint32_t i = 0; i < np; i++){
@@ -1895,8 +1902,9 @@ static int lift_poly_mr(gl_gb_modpoly_t modgbs, gl_data_lift_t dl, const int32_t
   mpz_set(sc->eden[ne++], sc->d);
   for(int32_t l = 0; l < pol[0]->len; l++){
     uint32_t i = np;
-    if(sc->comb){
-      /* x from all primes by a product tree, in balanced form */
+    if(sc->comb && np > MR_DIGITS && sc->pred >= MR_DIGITS){
+      /* the coefficients of the polynomial need many digits: x from all
+         primes by a product tree, in balanced form */
       for(uint32_t j = 0; j < np; j++){
         const uint64_t c = modgbs->wide ?
           MODCF64(pol[0], l, j + 1) : (uint64_t)GL_MODCF(pol[0], l, j + 1);
@@ -1904,8 +1912,9 @@ static int lift_poly_mr(gl_gb_modpoly_t modgbs, gl_data_lift_t dl, const int32_t
       }
       fmpz_multi_CRT_ui(sc->y, sc->res, comb, sc->comb_temp, 1);
       fmpz_get_mpz(*x, sc->y);
-      if(mpz_cmpabs(*x, sc->rd->N) <= 0){
-        i = 0;
+      i = mpz_cmpabs(*x, sc->rd->N) <= 0 ? 0 : np;
+      if(i == 0){
+        sc->pred = (uint32_t)(mpz_sizeinbase(*x, 2) / 30 + 1);
       }
     }
     else{
@@ -1913,7 +1922,10 @@ static int lift_poly_mr(gl_gb_modpoly_t modgbs, gl_data_lift_t dl, const int32_t
       /* sign of the run of digits ending x (0: digits 0, 1: digits
          p_i - 1) and its number of bits */
       int sgn = -1, bits = 0;
-      for(i = 0; i < np; i++){
+      /* with the product tree at hand, the digits are only computed for
+         as many primes as their cost stays below the one of the tree */
+      const uint32_t lim = sc->comb && np > MR_DIGITS ? MR_DIGITS : np;
+      for(i = 0; i < lim; i++){
         const uint64_t p = pr[i];
         const uint64_t c = modgbs->wide ?
           MODCF64(pol[0], l, i + 1) : (uint64_t)GL_MODCF(pol[0], l, i + 1);
@@ -1952,6 +1964,26 @@ static int lift_poly_mr(gl_gb_modpoly_t modgbs, gl_data_lift_t dl, const int32_t
           }
           break;
         }
+      }
+      if(i == lim && lim < np){
+        /* x from all primes by a product tree, in balanced form */
+        for(uint32_t j = 0; j < np; j++){
+          const uint64_t c = modgbs->wide ?
+            MODCF64(pol[0], l, j + 1) : (uint64_t)GL_MODCF(pol[0], l, j + 1);
+          sc->res[j] = shoup_mod_mul(dmod[j], dmods[j], c, pr[j]);
+        }
+        fmpz_multi_CRT_ui(sc->y, sc->res, comb, sc->comb_temp, 1);
+        fmpz_get_mpz(*x, sc->y);
+        i = mpz_cmpabs(*x, sc->rd->N) <= 0 ? 0 : np;
+        if(i == 0){
+          sc->pred = (uint32_t)(mpz_sizeinbase(*x, 2) / 30 + 1);
+        }
+      }
+      else if(i == lim){
+        i = np;
+      }
+      else{
+        sc->pred = i + 1;
       }
     }
     if(i < np){

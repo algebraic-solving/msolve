@@ -446,6 +446,24 @@ struct trace_t
 
 
 /* meta data stuff */
+/* rows kept between the rounds of F4: the row of the multiple of the basis
+ * element bi by the monomial em, its terms are positions in the hash table
+ * of the basis, which keeps them over the rounds, see symbolic_preprocessing() */
+typedef struct
+{
+    uint32_t *slot;     /* hash map, entry index + 1 or 0 */
+    uint64_t smask;     /* size of slot - 1 */
+    uint64_t *key;
+    hm_t **ids;         /* terms of the rows */
+    len_t *bi;
+    exp_t *em;          /* evl entries per row */
+    uint64_t nr;        /* number of rows */
+    uint64_t esz;       /* allocated rows */
+    uint64_t bytes;     /* memory used by the terms */
+    uint64_t hits;
+    uint64_t tries;
+} rc_t;
+
 typedef struct md_t md_t;
 struct md_t
 {
@@ -566,6 +584,7 @@ struct md_t
     /* over GF(2): an element is also redundant if the lead monomial of an
      * earlier new element divides its own, see insert_and_update_spairs() */
     int32_t crit_early;
+    rc_t *rc;             /* rows kept between rounds, NULL if none */
     /* if not NULL, F4 is guided by a known reduced Groebner basis: its
      * ngref lead terms are in gref, gcov marks the ones divisible by the
      * lead term of an element of the basis of F4 among the first gchk

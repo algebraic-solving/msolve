@@ -838,7 +838,7 @@ static int32_t initialize_f4(
      * that the next applications find them there, and the new basis
      * elements need not be inserted, see round_hash_table(). Otherwise a
      * hash table per round, which holds only its columns, is faster. */
-    if (md->trace_level == APPLY_TRACER && bs->ght && !bs->ht->boolean) {
+    if ((md->trace_level == APPLY_TRACER && bs->ght && !bs->ht->boolean) || (md->trace_level == NO_TRACER && !bs->ht->boolean && md->zz == 0 && md->fc != 2)) {
         start_matrix_columns(bs->ht);
     }
 
@@ -1265,7 +1265,10 @@ static void reduce_final_basis(
             multiplied_polys_to_matrix_rows(mat->tr, lml, hs, ems, polys,
                     sht, bht, md->nthrds);
             for (i = 0; i < lml; ++i) {
-                sht->hd[mat->tr[i][OFFSET]].idx  = 1;
+                /* the lead terms need no reducer; if the columns are kept
+                 * in ht, idx 1 asks for one, 2 marks a reducer and 3 a
+                 * column without reducer */
+                sht->hd[mat->tr[i][OFFSET]].idx  = sht->cl != NULL ? 3 : 1;
             }
             free(polys);
             free(hs);
@@ -1274,6 +1277,14 @@ static void reduce_final_basis(
             mat->nc = 0;
 
             symbolic_preprocessing(mat, bs, md);
+            if (sht->cl != NULL) {
+                /* the columns without reducer are right columns */
+                for (i = 0; i < sht->cld; ++i) {
+                    if (sht->hd[sht->cl[i]].idx == 3) {
+                        sht->hd[sht->cl[i]].idx = 1;
+                    }
+                }
+            }
             if (md->trace_level == LEARN_TRACER) {
                 record_final_reduction(mat, bs, md);
             }
@@ -1914,6 +1925,15 @@ static bs_t *run_f4(
         if (!done && md->trace_level != APPLY_TRACER) {
             done = update(bs, md);
             rd++;
+            /* the rows kept over the rounds do not pay if few are found
+             * again, then the rounds go back to a table of their own */
+            if (md->rc != NULL && bs->ht->cl != NULL
+                    && md->trace_level == NO_TRACER
+                    && md->rc->tries >= 50000
+                    && 10 * md->rc->hits < 6 * md->rc->tries) {
+                stop_matrix_columns(bs->ht);
+                free_row_cache(md);
+            }
             if (md->zz_max_rd > 0 && rd >= md->zz_max_rd) {
                 done = 1;
             }

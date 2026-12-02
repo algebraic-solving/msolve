@@ -998,8 +998,11 @@ static len_t fr_new_terms_of_multiple(
     const len_t len = b[LENGTH] < RED_TERMS ? b[LENGTH] + OFFSET
         : RED_TERMS + OFFSET;
     for (k = OFFSET + 1; k < len && n < bound; ++k) {
-        if (find_multiplied_in_hash_table(h + bht->hd[b[k]].val, em,
-                    bht->ev[b[k]], sht) == 0) {
+        const hi_t c = find_multiplied_in_hash_table(h + bht->hd[b[k]].val, em,
+                bht->ev[b[k]], sht);
+        /* if sht keeps its terms over the rounds, the terms which are no
+         * columns of the matrix yet are new, too */
+        if (c == 0 || (sht->cl != NULL && sht->hd[c].idx == 0)) {
             n++;
         }
     }
@@ -1017,9 +1020,6 @@ static inline len_t fr_find_reducer(
         const ht_t * const sht
         )
 {
-    if (sht->cl != NULL) {
-        return fr_search_reducer(ri, sht->hd[m].sdm, sht->ev[m]);
-    }
     /* the divisors of the shortest length, up to FR_TIES of them; of
      * these the one whose multiple adds the fewest monomials new to the
      * matrix, ties to the newest one. Which of equally short reducers is
@@ -1300,6 +1300,177 @@ static inline len_t find_reducer(
     return search_reducer(ri, sht->hd[m].sdm, sht->ev[m], bs);
 }
 
+/* the rows of the multiples of basis elements are the same in many
+ * rounds of F4. If the terms of the rows are kept in the hash table of the
+ * basis, rows already made are copied from a cache instead of looking up
+ * their terms in the hash table. */
+#define RC_MAX_BYTES (1ULL << 29)
+
+static inline uint64_t rc_key(
+        const len_t bi,
+        const exp_t * const em,
+        const len_t evl
+        )
+{
+    uint64_t h = 0x9E3779B97F4A7C15ULL * ((uint64_t)bi + 1);
+    for (len_t k = 0; k < evl; ++k) {
+        h = (h ^ em[k]) * 0x100000001B3ULL;
+        h ^= h >> 29;
+    }
+    return h;
+}
+
+/* returns the entry of the row of em * bs->hm[bi] or -1 */
+static inline int64_t rc_find(
+        const rc_t * const rc,
+        const uint64_t key,
+        const len_t bi,
+        const exp_t * const em,
+        const len_t evl
+        )
+{
+    uint64_t p = key & rc->smask;
+    while (rc->slot[p] != 0) {
+        const uint64_t e = rc->slot[p] - 1;
+        if (rc->key[e] == key && rc->bi[e] == bi
+                && memcmp(rc->em + e * evl, em, evl * sizeof(exp_t)) == 0) {
+            return (int64_t)e;
+        }
+        p = (p + 1) & rc->smask;
+    }
+    return -1;
+}
+
+static void rc_insert(
+        rc_t *rc,
+        const uint64_t key,
+        const len_t bi,
+        const exp_t * const em,
+        const len_t evl,
+        const hm_t * const row
+        )
+{
+    if (rc->bytes > RC_MAX_BYTES) {
+        return;
+    }
+    if (rc->nr == rc->esz) {
+        rc->esz *= 2;
+        rc->key = realloc(rc->key, rc->esz * sizeof(uint64_t));
+        rc->ids = realloc(rc->ids, rc->esz * sizeof(hm_t *));
+        rc->bi  = realloc(rc->bi, rc->esz * sizeof(len_t));
+        rc->em  = realloc(rc->em, rc->esz * evl * sizeof(exp_t));
+    }
+    if (2 * (rc->nr + 1) > rc->smask) {
+        const uint64_t ns = 2 * (rc->smask + 1);
+        free(rc->slot);
+        rc->slot  = calloc(ns, sizeof(uint32_t));
+        rc->smask = ns - 1;
+        for (uint64_t e = 0; e < rc->nr; ++e) {
+            uint64_t p = rc->key[e] & rc->smask;
+            while (rc->slot[p] != 0) {
+                p = (p + 1) & rc->smask;
+            }
+            rc->slot[p] = (uint32_t)(e + 1);
+        }
+    }
+    const uint64_t e = rc->nr++;
+    const len_t len  = row[LENGTH];
+    hm_t *ids = (hm_t *)malloc((unsigned long)len * sizeof(hm_t));
+    memcpy(ids, row + OFFSET, (unsigned long)len * sizeof(hm_t));
+    rc->bytes += (uint64_t)len * sizeof(hm_t);
+    rc->key[e] = key;
+    rc->ids[e] = ids;
+    rc->bi[e]  = bi;
+    memcpy(rc->em + e * evl, em, evl * sizeof(exp_t));
+    uint64_t p = key & rc->smask;
+    while (rc->slot[p] != 0) {
+        p = (p + 1) & rc->smask;
+    }
+    rc->slot[p] = (uint32_t)(e + 1);
+}
+
+/* as multiplied_polys_to_matrix_rows() for the multiples of the basis
+ * elements bi[i] if sht keeps its terms over the rounds */
+static void cached_multiplied_polys_to_matrix_rows(
+        md_t *md,
+        hm_t **rows,
+        const len_t nr,
+        const len_t * const bi,
+        val_t *hs,
+        exp_t *ems,
+        hm_t **polys,
+        ht_t *sht,
+        const ht_t * const bht
+        )
+{
+    len_t i, nm = 0;
+    const len_t evl = bht->evl;
+    if (md->rc == NULL) {
+        rc_t *rc  = (rc_t *)calloc(1, sizeof(rc_t));
+        rc->esz   = 1024;
+        rc->smask = 4095;
+        rc->slot  = (uint32_t *)calloc(rc->smask + 1, sizeof(uint32_t));
+        rc->key   = (uint64_t *)malloc(rc->esz * sizeof(uint64_t));
+        rc->ids   = (hm_t **)malloc(rc->esz * sizeof(hm_t *));
+        rc->bi    = (len_t *)malloc(rc->esz * sizeof(len_t));
+        rc->em    = (exp_t *)malloc(rc->esz * evl * sizeof(exp_t));
+        md->rc    = rc;
+    }
+    rc_t *rc = md->rc;
+    uint64_t *keys  = (uint64_t *)malloc((unsigned long)nr * sizeof(uint64_t));
+    len_t *miss     = (len_t *)malloc((unsigned long)nr * sizeof(len_t));
+    hm_t **hrows    = (hm_t **)malloc((unsigned long)nr * sizeof(hm_t *));
+    len_t nh = 0;
+    for (i = 0; i < nr; ++i) {
+        keys[i] = rc_key(bi[i], ems + (unsigned long)i * evl, evl);
+        const int64_t e = rc_find(rc, keys[i], bi[i],
+                ems + (unsigned long)i * evl, evl);
+        rc->tries++;
+        if (e < 0) {
+            miss[nm++] = i;
+            continue;
+        }
+        rc->hits++;
+        const hm_t *poly = polys[i];
+        hm_t *row = (hm_t *)malloc((unsigned long)(poly[LENGTH] + OFFSET)
+                * sizeof(hm_t));
+        row[COEFFS]  = poly[COEFFS];
+        row[PRELOOP] = poly[PRELOOP];
+        row[LENGTH]  = poly[LENGTH];
+        memcpy(row + OFFSET, rc->ids[e], (unsigned long)poly[LENGTH]
+                * sizeof(hm_t));
+        rows[i]      = row;
+        hrows[nh++]  = row;
+    }
+    add_matrix_columns(sht, hrows, nh);
+    free(hrows);
+    if (nm > 0) {
+        hm_t **mrows  = (hm_t **)malloc((unsigned long)nm * sizeof(hm_t *));
+        val_t *mhs    = (val_t *)malloc((unsigned long)nm * sizeof(val_t));
+        exp_t *mems   = (exp_t *)malloc((unsigned long)nm * evl * sizeof(exp_t));
+        hm_t **mpolys = (hm_t **)malloc((unsigned long)nm * sizeof(hm_t *));
+        for (i = 0; i < nm; ++i) {
+            mhs[i] = hs[miss[i]];
+            memcpy(mems + (unsigned long)i * evl,
+                    ems + (unsigned long)miss[i] * evl, evl * sizeof(exp_t));
+            mpolys[i] = polys[miss[i]];
+        }
+        multiplied_polys_to_matrix_rows(mrows, nm, mhs, mems, mpolys, sht,
+                bht, md->nthrds);
+        for (i = 0; i < nm; ++i) {
+            rows[miss[i]] = mrows[i];
+            rc_insert(rc, keys[miss[i]], bi[miss[i]],
+                    ems + (unsigned long)miss[i] * evl, evl, mrows[i]);
+        }
+        free(mrows);
+        free(mhs);
+        free(mems);
+        free(mpolys);
+    }
+    free(keys);
+    free(miss);
+}
+
 static void symbolic_preprocessing(
         mat_t *mat,
         bs_t *bs,
@@ -1380,7 +1551,7 @@ static void symbolic_preprocessing(
             /* the columns of the lcms have idx 2 */
             for (i = lo; i < hi; ++i) {
                 const hi_t m = sht->cl[i];
-                if (sht->hd[m].idx != 2) {
+                if (sht->hd[m].idx == 1) {
                     mat->nc++;
                     cols[nc++] = m;
                 }
@@ -1472,8 +1643,14 @@ static void symbolic_preprocessing(
             md->deadline_hit = 1;
             break;
         }
-        multiplied_polys_to_matrix_rows(mat->rr + nrr, nr, hs, ems, polys,
-                sht, bht, md->nthrds);
+        if (sht->cl != NULL && md->zz == 0 && !md->in_final_reduction_step
+                && md->trace_level == NO_TRACER && !bht->boolean) {
+            cached_multiplied_polys_to_matrix_rows(md, mat->rr + nrr, nr, red,
+                    hs, ems, polys, sht, bht);
+        } else {
+            multiplied_polys_to_matrix_rows(mat->rr + nrr, nr, hs, ems, polys,
+                    sht, bht, md->nthrds);
+        }
         if (md->zz != 0) {
             for (j = 0; j < nr; ++j) {
                 mat->rr[nrr+j][BINDEX]  = red[j];

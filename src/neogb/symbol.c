@@ -1471,6 +1471,166 @@ static void cached_multiplied_polys_to_matrix_rows(
     free(miss);
 }
 
+/* rows shorter than this are not kept, see sig_cached_multiplied_polys() */
+#define RC_SIG_MIN_LEN 64
+
+/* as multiplied_polys_to_matrix_rows() for the signature-based rounds.
+ * Their symbolic hash table sht is emptied after each round, so the rows are
+ * kept with the terms in cht, a hash table which keeps its terms over the
+ * rounds. map[c] is the position in sht of the term c of cht in this round,
+ * 0 if it is not in sht yet, so a row of the cache is copied through map
+ * without looking up its terms in sht. map has to be zeroed in each round, it
+ * grows with cht */
+static void sig_cached_multiplied_polys(
+        md_t *md,
+        hm_t **rows,
+        const len_t nr,
+        const len_t * const bi,
+        val_t *hs,
+        exp_t *ems,
+        hm_t **polys,
+        ht_t *sht,
+        const ht_t * const bht,
+        ht_t *cht,
+        hi_t **map,
+        hl_t *msz
+        )
+{
+    len_t i;
+    const len_t evl = bht->evl;
+    if (md->rc == NULL) {
+        rc_t *rc  = (rc_t *)calloc(1, sizeof(rc_t));
+        rc->esz   = 1024;
+        rc->smask = 4095;
+        rc->slot  = (uint32_t *)calloc(rc->smask + 1, sizeof(uint32_t));
+        rc->key   = (uint64_t *)malloc(rc->esz * sizeof(uint64_t));
+        rc->ids   = (hm_t **)malloc(rc->esz * sizeof(hm_t *));
+        rc->bi    = (len_t *)malloc(rc->esz * sizeof(len_t));
+        rc->em    = (exp_t *)malloc(rc->esz * evl * sizeof(exp_t));
+        md->rc    = rc;
+    }
+    rc_t *rc = md->rc;
+    /* the rows made in the last 1000 tries are hit less than 4 of 10 times:
+     * the terms are not kept any more, looking them up in cht and copying
+     * them costs more than it saves */
+    if (rc->tries - rc->wtries >= 1000) {
+        rc->off = rc->off || (rc->tries >= 3000
+                && 10 * (rc->hits - rc->whits) < 4 * (rc->tries - rc->wtries));
+        rc->wtries = rc->tries;
+        rc->whits  = rc->hits;
+    }
+    /* rows made in cht (miss) or in sht directly */
+    len_t *miss     = (len_t *)malloc((unsigned long)nr * sizeof(len_t));
+    len_t *direct   = (len_t *)malloc((unsigned long)nr * sizeof(len_t));
+    uint64_t *keys  = (uint64_t *)malloc((unsigned long)nr * sizeof(uint64_t));
+    /* the terms in cht of the rows made, NULL for the direct ones */
+    const hm_t **src = (const hm_t **)calloc((unsigned long)nr, sizeof(hm_t *));
+    len_t nm = 0, nd = 0;
+    for (i = 0; i < nr; ++i) {
+        const exp_t * const em = ems + (unsigned long)i * evl;
+        if (polys[i][LENGTH] < RC_SIG_MIN_LEN || rc->bytes > RC_MAX_BYTES
+                || rc->off) {
+            direct[nd++] = i;
+            continue;
+        }
+        keys[i] = rc_key(bi[i], em, evl);
+        const int64_t e = rc_find(rc, keys[i], bi[i], em, evl);
+        rc->tries++;
+        if (e < 0) {
+            miss[nm++] = i;
+        } else {
+            rc->hits++;
+            src[i] = rc->ids[e];
+        }
+    }
+    hm_t **mrows = NULL;
+    if (nm > 0) {
+        mrows         = (hm_t **)malloc((unsigned long)nm * sizeof(hm_t *));
+        val_t *mhs    = (val_t *)malloc((unsigned long)nm * sizeof(val_t));
+        exp_t *mems   = (exp_t *)malloc((unsigned long)nm * evl * sizeof(exp_t));
+        hm_t **mpolys = (hm_t **)malloc((unsigned long)nm * sizeof(hm_t *));
+        for (i = 0; i < nm; ++i) {
+            mhs[i] = hs[miss[i]];
+            memcpy(mems + (unsigned long)i * evl,
+                    ems + (unsigned long)miss[i] * evl, evl * sizeof(exp_t));
+            mpolys[i] = polys[miss[i]];
+        }
+        multiplied_polys_to_matrix_rows(mrows, nm, mhs, mems, mpolys, cht,
+                bht, md->nthrds);
+        for (i = 0; i < nm; ++i) {
+            const uint64_t nr0 = rc->nr;
+            rc_insert(rc, keys[miss[i]], bi[miss[i]],
+                    ems + (unsigned long)miss[i] * evl, evl, mrows[i]);
+            /* the cache may be full, then the row made is used and freed */
+            src[miss[i]] = rc->nr > nr0 ? rc->ids[nr0] : mrows[i] + OFFSET;
+        }
+        free(mhs);
+        free(mems);
+        free(mpolys);
+    }
+    if (*msz < cht->eld) {
+        const hl_t nsz = 2 * cht->eld;
+        *map = (hi_t *)realloc(*map, (unsigned long)nsz * sizeof(hi_t));
+        memset(*map + *msz, 0, (unsigned long)(nsz - *msz) * sizeof(hi_t));
+        *msz = nsz;
+    }
+    hi_t *mp = *map;
+    for (i = 0; i < nr; ++i) {
+        if (src[i] == NULL) {
+            continue;
+        }
+        const hm_t *poly = polys[i];
+        const len_t len  = poly[LENGTH];
+        hm_t *row = (hm_t *)malloc((unsigned long)(len + OFFSET)
+                * sizeof(hm_t));
+        row[COEFFS]  = poly[COEFFS];
+        row[PRELOOP] = poly[PRELOOP];
+        row[LENGTH]  = len;
+        const hm_t * const ids = src[i];
+        for (len_t l = 0; l < len; ++l) {
+            hi_t c = mp[ids[l]];
+            if (c == 0) {
+                if (sht->eld >= sht->esz) {
+                    enlarge_hash_table(sht);
+                }
+                c = insert_in_hash_table(cht->ev[ids[l]], sht);
+                mp[ids[l]] = c;
+            }
+            row[OFFSET + l] = c;
+        }
+        rows[i] = row;
+    }
+    for (i = 0; i < nm; ++i) {
+        free(mrows[i]);
+    }
+    free(mrows);
+    free(keys);
+    free(src);
+    free(miss);
+    if (nd > 0) {
+        hm_t **drows  = (hm_t **)malloc((unsigned long)nd * sizeof(hm_t *));
+        val_t *dhs    = (val_t *)malloc((unsigned long)nd * sizeof(val_t));
+        exp_t *dems   = (exp_t *)malloc((unsigned long)nd * evl * sizeof(exp_t));
+        hm_t **dpolys = (hm_t **)malloc((unsigned long)nd * sizeof(hm_t *));
+        for (i = 0; i < nd; ++i) {
+            dhs[i] = hs[direct[i]];
+            memcpy(dems + (unsigned long)i * evl,
+                    ems + (unsigned long)direct[i] * evl, evl * sizeof(exp_t));
+            dpolys[i] = polys[direct[i]];
+        }
+        multiplied_polys_to_matrix_rows(drows, nd, dhs, dems, dpolys, sht, bht,
+                md->nthrds);
+        for (i = 0; i < nd; ++i) {
+            rows[direct[i]] = drows[i];
+        }
+        free(drows);
+        free(dhs);
+        free(dems);
+        free(dpolys);
+    }
+    free(direct);
+}
+
 static void symbolic_preprocessing(
         mat_t *mat,
         bs_t *bs,

@@ -476,6 +476,11 @@ struct sg_t
     /* the signatures of the rows of a round: most rows are reducer rows,
      * their signatures are not kept in bht */
     ht_t *rst;
+    /* the terms of the rows kept in md->rc, and their positions in sht in
+     * this round, see sig_cached_multiplied_polys() */
+    ht_t *cht;
+    hi_t *cmap;
+    hl_t cmsz;
     exp_t *e0, *e1, *e2, *e3; /* scratch exponent vectors */
     /* handover state */
     int early_done;
@@ -2060,6 +2065,9 @@ static int64_t sg_round(
     const double ct0 = cputime();
     const len_t npend = sg->pld; /* the pending signatures before the selection */
     clean_hash_table(rst);
+    if (sg->cmap != NULL) {
+        memset(sg->cmap, 0, (unsigned long)sg->cmsz * sizeof(hi_t));
+    }
     const uint64_t nly0 = sg->nearly;
     /* select the pending signatures of least degree */
     deg_t d = sg->ps[0].deg;
@@ -2279,8 +2287,21 @@ static int64_t sg_round(
             ws[n]    = wr[j] - 1;
             n++;
         }
-        multiplied_polys_to_matrix_rows(wrows, n, hs, ems, polys, sht, bht,
-                md->nthrds);
+        if (bht->boolean) {
+            multiplied_polys_to_matrix_rows(wrows, n, hs, ems, polys, sht,
+                    bht, md->nthrds);
+        } else {
+            if (sg->cht == NULL) {
+                sg->cht = initialize_secondary_hash_table(bht, md);
+            }
+            len_t *wbi = (len_t *)malloc((unsigned long)n * sizeof(len_t));
+            for (j = 0; j < n; ++j) {
+                wbi[j] = ro[ws[j]];
+            }
+            sig_cached_multiplied_polys(md, wrows, n, wbi, hs, ems, polys,
+                    sht, bht, sg->cht, &sg->cmap, &sg->cmsz);
+            free(wbi);
+        }
         for (j = 0; j < n; ++j) {
             const sg_el_t *e = sg->e + ro[ws[j]];
             const exp_t * const q   = ems + (unsigned long)j * evl;
@@ -2916,6 +2937,12 @@ static void sg_free(
         free_hash_table(&(sg->rst));
         sg->rst = NULL;
     }
+    if (sg->cht != NULL) {
+        free_hash_table(&(sg->cht));
+        sg->cht = NULL;
+    }
+    free(sg->cmap);
+    sg->cmap = NULL;
     for (i = 0; i < sg->ld; ++i) {
         /* the input generators keep their polynomials in bs, only their
          * coefficients were copied for the elements */
@@ -3100,6 +3127,9 @@ static int sig_f4(
     sg.nthrds = md->nthrds;
     sg.sht  = md->ht;
     sg.rst  = initialize_secondary_hash_table(bht, md);
+    sg.cht  = NULL;
+    sg.cmap = NULL;
+    sg.cmsz = 0;
     sg.fc   = (uint32_t)md->fc;
     sg.gx   = is_gf2_ext(md->fc) ? gf2x_table(md->fc) : NULL;
     sg.seed = 0x9E3779B97F4A7C15ULL ^ md->fc;
@@ -3266,12 +3296,14 @@ static int sig_f4(
         free(ecf);
         sg.ld = 0;
         sg_free(&sg);
+        free_row_cache(md);
         clean_hash_table(md->ht);
         md->sig_f4_rtime = realtime() - rt;
         return 2;
     }
     if (ok == 0) {
         sg_free(&sg);
+        free_row_cache(md);
         clean_hash_table(md->ht);
         md->sig_f4_rtime = realtime() - rt;
         return 0;
@@ -3294,6 +3326,7 @@ static int sig_f4(
     sg.ld = 0;
     /* the input generators are freed above, their coefficients copied */
     sg_free(&sg);
+    free_row_cache(md);
     clean_hash_table(md->ht);
     md->sig_f4_rtime = realtime() - rt;
     return 1;

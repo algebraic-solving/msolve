@@ -464,6 +464,9 @@ typedef struct
     uint64_t bytes;     /* memory used by the terms */
     uint64_t hits;
     uint64_t tries;
+    uint64_t wtries;    /* tries and hits at the last check of the hit rate */
+    uint64_t whits;
+    int off;            /* the hit rate is too low to keep rows */
 } rc_t;
 
 typedef struct md_t md_t;

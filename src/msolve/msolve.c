@@ -2420,6 +2420,9 @@ static int32_t *initial_modular_step(
                            necessarily correct */
                         free_fglm_param(bparam[0]);
                         *bparam = *test_nmod_param;
+                        /* the failure of the first run came from
+                           unlucky random vectors */
+                        *success = 1;
                     } else {
                         if(boo == 0) {
                             /* both parametrizations might be incorrect */

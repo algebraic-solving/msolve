@@ -3,6 +3,25 @@ Prerequisites
 
 The current version of `msolve` does not support 32 bit architectures.
 
+OpenMP support
+==============
+
+Both `./configure` and `./configure --enable-openmp` try to compile and
+link an OpenMP program. If the probe succeeds, msolve uses OpenMP. If it
+fails, msolve builds in serial mode.
+
+On Linux, GCC uses `libgomp` and LLVM Clang normally uses `libomp`.
+The MSYS2 UCRT64 GCC toolchain on Windows includes `libgomp`. With the
+matching headers and runtime installed, configure normally selects
+`-fopenmp` for these compilers.
+
+Use `./configure --enable-openmp=force` to require OpenMP. A failed probe
+then stops configuration. Only this mode adds a `make check` test that
+requires two threads to execute a parallel region.
+
+For a serial build, use `./configure --disable-openmp` and omit any OpenMP
+flags from your compiler and linker settings.
+
 If you are working with the git repository OR the *tar.gz from github
 =====================================================================
 
@@ -63,25 +82,33 @@ the required dependencies with Homebrew:
 brew install autoconf automake flint gmp libomp libtool llvm mpfr
 ```
 
-Before building as described above, make sure to set these environment
-variables so the build uses the correct compiler and flags:
+Set the Homebrew dependency paths for either compiler. These examples leave
+CFLAGS available for your optimization and architecture options.
+
+```shell
+prefix=$(brew --prefix)
+libomp=$(brew --prefix libomp)
+export CPPFLAGS="${CPPFLAGS:+$CPPFLAGS }-I$prefix/include -I$libomp/include"
+export LDFLAGS="${LDFLAGS:+$LDFLAGS }-L$prefix/lib -L$libomp/lib"
+```
+
+For Homebrew LLVM Clang, configure detects the compiler's `-fopenmp` flag:
 
 ```shell
 export CC="$(brew --prefix llvm)/bin/clang"
-export CFLAGS="-I$(brew --prefix)/include -I$(brew --prefix libomp)/include"
-export LDFLAGS="-L$(brew --prefix)/lib -L$(brew --prefix libomp)/lib"
 ```
 
-If you choose to use Apple Clang while linking against Homebrew's `libomp`
-(note that this setup is not officially supported), set the environment
-variables as follows:
+For Apple Clang, enable OpenMP during compilation and link its runtime:
 
 ```shell
-export CC="/usr/bin/clang"
-export CFLAGS="-I$(brew --prefix)/include -I$(brew --prefix libomp)/include"
-export CPPFLAGS="-Xpreprocessor -fopenmp"
-export LDFLAGS="-L$(brew --prefix)/lib -L$(brew --prefix libomp)/lib -lomp"
+export CC=/usr/bin/clang
+export CPPFLAGS="-Xpreprocessor -fopenmp $CPPFLAGS"
+export LIBS="-lomp${LIBS:+ $LIBS}"
 ```
+
+Then run `./configure --enable-openmp=force` and `make check`. With the Apple
+Clang flags above, the OpenMP probe reports `none needed` because the
+supplied flags already enable OpenMP and link its runtime.
 
 For other compiler toolchains, such as GCC, make sure only one OpenMP runtime
 is linked. You can verify this with

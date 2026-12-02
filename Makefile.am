@@ -19,6 +19,12 @@ check_PROGRAMS  = \
 			  line_endings_support \
 			  hensel_lifting
 
+if REQUIRE_OPENMP
+check_PROGRAMS += openmp_threads
+endif
+openmp_threads_SOURCES = test/openmp_threads.c
+openmp_threads_LDADD =
+
 checkdiff       = \
 			  test/diff/diff_boolean-elim10.sh \
 			  test/diff/diff_boolean-random12.sh \

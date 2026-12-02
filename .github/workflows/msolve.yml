@@ -123,7 +123,7 @@ jobs:
                     # sharutils is for uudecode
                     sudo apt install libgmp-dev libflint-dev libmpfr-dev libntl-dev
                elif [ "$RUNNER_OS" == "macOS" ]; then
-                    brew install autoconf automake libtool gmp flint mpfr ntl
+                    brew install autoconf automake libtool gmp flint mpfr ntl libomp
                elif [ "$RUNNER_OS" == "Windows" ]; then
                     pacman -S --noconfirm autotools mingw-w64-ucrt-x86_64-toolchain mingw-w64-ucrt-x86_64-gmp mingw-w64-ucrt-x86_64-flint mingw-w64-ucrt-x86_64-mpfr mingw-w64-ucrt-x86_64-ntl
                else
@@ -132,35 +132,43 @@ jobs:
                fi
       - name: autogen
         run: ./autogen.sh
-      - name: configure
+      - &apple-clang-openmp
+        name: Set Apple Clang OpenMP flags
+        if: runner.os == 'macOS'
         run: |
-               if [ "$RUNNER_OS" == "Linux" ] || [ "$RUNNER_OS" == "Windows" ]; then
-                    ./configure
-               elif [ "$RUNNER_OS" == "macOS" ]; then
-                    ./configure LDFLAGS="-L$(brew --prefix)/lib/" \
-                    CFLAGS="-g -O2 -I$(brew --prefix)/include/"
-               else
-                    echo "$RUNNER_OS not supported"
-                    exit 1
-               fi
+          prefix=$(brew --prefix)
+          libomp=$(brew --prefix libomp)
+          {
+            echo 'CC=/usr/bin/clang'
+            echo "CPPFLAGS=-Xpreprocessor -fopenmp ${CPPFLAGS:+$CPPFLAGS }-I$prefix/include -I$libomp/include"
+            echo "LDFLAGS=${LDFLAGS:+$LDFLAGS }-L$prefix/lib -L$libomp/lib"
+            echo "LIBS=-lomp${LIBS:+ $LIBS}"
+          } >> "$GITHUB_ENV"
+      - name: Check configure fallback when OpenMP is unavailable
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          CPPFLAGS: -U_OPENMP
+        run: |
+          ./configure --enable-openmp
+          if ./configure --enable-openmp=force > force-openmp.log 2>&1; then
+            echo "configure accepted --enable-openmp=force without OpenMP"
+            exit 1
+          fi
+          grep -F -- '--enable-openmp=force requires OpenMP' force-openmp.log
+      - name: configure
+        run: ./configure --enable-openmp=force
       - name: make
         run: make
       - name: make check
         run: make check
+      - name: Show OpenMP team size
+        run: cat openmp_threads.log
       - name: show test-suite.log if test failed
         if: failure()
         run: cat test-suite.log || true
       - name: make distcheck
-        run: |
-               if [ "$RUNNER_OS" == "Linux" ] || [ "$RUNNER_OS" == "Windows" ]; then
-                    make distcheck
-               elif [ "$RUNNER_OS" == "macOS" ]; then
-                    make distcheck LDFLAGS="-L$(brew --prefix)/lib/" \
-                    CFLAGS="-g -O2 -I$(brew --prefix)/include/"
-               else
-                    echo "$RUNNER_OS not supported"
-                    exit 1
-               fi
+        run: make distcheck DISTCHECK_CONFIGURE_FLAGS=--enable-openmp=force
       - name: show test-suite.log if test failed
         if: failure()
         run: cat msolve-*/_build/sub/test-suite.log || true
@@ -199,7 +207,7 @@ jobs:
                     # sharutils is for uudecode
                     sudo apt install libgmp-dev libflint-dev libmpfr-dev libntl-dev
                elif [ "$RUNNER_OS" == "macOS" ]; then
-                    brew install autoconf automake libtool gmp flint mpfr ntl
+                    brew install autoconf automake libtool gmp flint mpfr ntl libomp
                elif [ "$RUNNER_OS" == "Windows" ]; then
                     pacman -S --noconfirm autotools mingw-w64-ucrt-x86_64-toolchain mingw-w64-ucrt-x86_64-gmp mingw-w64-ucrt-x86_64-flint mingw-w64-ucrt-x86_64-mpfr mingw-w64-ucrt-x86_64-ntl
                else
@@ -211,35 +219,20 @@ jobs:
         run: echo 'CFLAGS=-O2 -march=native' >> "$GITHUB_ENV"
       - name: autogen
         run: ./autogen.sh
+      - *apple-clang-openmp
       - name: configure
-        run: |
-               if [ "$RUNNER_OS" == "Linux" ] || [ "$RUNNER_OS" == "Windows" ]; then
-                    ./configure
-               elif [ "$RUNNER_OS" == "macOS" ]; then
-                    ./configure LDFLAGS="-L$(brew --prefix)/lib/" \
-                    CFLAGS="${CFLAGS:--g -O2} -I$(brew --prefix)/include/"
-               else
-                    echo "$RUNNER_OS not supported"
-                    exit 1
-               fi
+        run: ./configure --enable-openmp=force
       - name: make
         run: make
       - name: make check with fixed seed
         run: SEED=1617753600 make check
+      - name: Show OpenMP team size
+        run: cat openmp_threads.log
       - name: show test-suite.log if test failed
         if: failure()
         run: cat test-suite.log || true
       - name: make distcheck with fixed seed
-        run: |
-               if [ "$RUNNER_OS" == "Linux" ] || [ "$RUNNER_OS" == "Windows" ]; then
-                    SEED=1617753600 make distcheck
-               elif [ "$RUNNER_OS" == "macOS" ]; then
-                    SEED=1617753600 make distcheck LDFLAGS="-L$(brew --prefix)/lib/" \
-                    CFLAGS="${CFLAGS:--g -O2} -I$(brew --prefix)/include/"
-               else
-                    echo "$RUNNER_OS not supported"
-                    exit 1
-               fi
+        run: SEED=1617753600 make distcheck DISTCHECK_CONFIGURE_FLAGS=--enable-openmp=force
       - name: show test-suite.log if test failed
         if: failure()
         run: cat msolve-*/_build/sub/test-suite.log || true

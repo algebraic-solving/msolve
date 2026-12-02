@@ -816,23 +816,7 @@ typedef struct
     len_t ebl;
 } fr_red_idx_t;
 
-/* mask of the variables of the monomial with exponents e, the variable
- * of index i, i.e. exponent e[i], gives bit (i-1) mod 64 */
-static inline uint64_t fr_reducer_variable_mask(
-        const exp_t * const e,
-        const len_t evl,
-        const len_t ebl
-        )
-{
-    len_t i;
-    uint64_t m = 0;
-    for (i = 1; i < evl; ++i) {
-        if (e[i] != 0 && i != ebl) {
-            m |= (uint64_t)1 << ((i - 1) & 63);
-        }
-    }
-    return m;
-}
+#define fr_reducer_variable_mask exp_variable_mask
 
 typedef struct
 {
@@ -945,7 +929,7 @@ static len_t fr_search_reducer(
         const exp_t * const e
         )
 {
-    len_t l0, k;
+    len_t l0;
 
     const len_t n     = ri->n;
     const len_t evl   = ri->evl;
@@ -959,12 +943,7 @@ static len_t fr_search_reducer(
             const len_t l = l0 + (len_t)__builtin_ctzll(bits);
             bits &= bits - 1;
             const exp_t * const f = ri->ev + (unsigned long)l * evl;
-            for (k = 0; k < evl; ++k) {
-                if (e[k] < f[k]) {
-                    break;
-                }
-            }
-            if (k == evl) {
+            if (exp_is_multiple(e, f, evl)) {
                 return ri->pos[l] + 1;
             }
         }
@@ -1040,12 +1019,7 @@ static inline len_t fr_find_reducer(
             const len_t l = l0 + (len_t)__builtin_ctzll(bits);
             bits &= bits - 1;
             const exp_t * const f = ri->ev + (unsigned long)l * evl;
-            for (k = 0; k < evl; ++k) {
-                if (e[k] < f[k]) {
-                    break;
-                }
-            }
-            if (k == evl) {
+            if (exp_is_multiple(e, f, evl)) {
                 const len_t len = bs->hm[bs->lmps[ri->pos[l]]][LENGTH];
                 if (nc > 0 && len != clen) {
                     l0 = n;

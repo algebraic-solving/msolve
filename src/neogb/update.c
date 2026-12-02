@@ -629,11 +629,17 @@ static void insert_and_update_spairs(
     const uint64_t np = off[npivs];
 
     /* variable masks of the lead monomials */
-    uint64_t *vm  = (uint64_t *)malloc((uint64_t)(bl + npivs) * sizeof(uint64_t));
+    if (st->vmn < bl + npivs) {
+        st->vm = (uint64_t *)realloc(st->vm,
+                (uint64_t)(bl + npivs) * sizeof(uint64_t));
+        /* the masks of the elements known are kept over the rounds */
 #pragma omp parallel for num_threads(nthrds) private(i)
-    for (i = 0; i < bl + npivs; ++i) {
-        vm[i] = variable_mask(bht->ev[bs->hm[i][OFFSET]], bht);
+        for (i = st->vmn; i < bl + npivs; ++i) {
+            st->vm[i] = variable_mask(bht->ev[bs->hm[i][OFFSET]], bht);
+        }
+        st->vmn = bl + npivs;
     }
+    uint64_t *vm = st->vm;
 
     /* the data of the lead monomials of the candidates side by side, the
      * candidate loop below reads them for each new element */
@@ -1036,7 +1042,6 @@ static void insert_and_update_spairs(
     bs->ld += npivs;
 
     free(nch);
-    free(vm);
     free(ndeg);
     free(marks);
     free(off);

@@ -590,6 +590,10 @@ struct md_t
      * earlier new element divides its own, see insert_and_update_spairs() */
     int32_t crit_early;
     rc_t *rc;             /* rows kept between rounds, NULL if none */
+    /* variable masks of the lead monomials of the first vmn basis elements,
+     * see insert_and_update_spairs() */
+    uint64_t *vm;
+    len_t vmn;
     /* if not NULL, F4 is guided by a known reduced Groebner basis: its
      * ngref lead terms are in gref, gcov marks the ones divisible by the
      * lead term of an element of the basis of F4 among the first gchk

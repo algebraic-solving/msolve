@@ -268,6 +268,8 @@ struct mat_t
                          * matrix does not own them */
     cf8_t **cf_8;       /* coefficients for finite fields (8 bit) */
     cf16_t **cf_16;     /* coefficients for finite fields (16 bit) */
+    cf16_t **dnp;       /* dense copies of new pivots, indexed as cf_16, only
+                         * during the probabilistic reduction */
     cf32_t **cf_32;     /* coefficients for finite fields (32 bit) */
     cf64_t **cf_64;     /* coefficients for finite fields (64 bit) */
     mpz_t **cf_qq;      /* coefficients for rationals */

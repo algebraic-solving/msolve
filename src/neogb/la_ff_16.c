@@ -166,14 +166,33 @@ static hm_t *reduce_dense_row_by_known_pivots_sparse_ff_16(
         }
         cfs   = mcf[dts[COEFFS]];
 #if defined HAVE_AVX512_BW
+        int continue_after_dense = 0;
         const uint16_t mul16 = (uint16_t)(fc - dr[i]);
-        const len_t len = dts[LENGTH];
+        const __m512i mulq = _mm512_set1_epi64(mul16);
+        const cf16_t * const dn = mat->dnp != NULL ? mat->dnp[dts[COEFFS]] : NULL;
+        if (dn != NULL) {
+            /* a dense pivot row: the entries from column i on */
+            const len_t sp = ncols - i;
+            int64_t * const y = dr + i;
+            len_t t;
+            for (t = 0; t + 8 <= sp; t += 8) {
+                const __m512i cv = _mm512_cvtepu16_epi64(
+                        _mm_loadu_si128((const __m128i *)(dn+t)));
+                _mm512_storeu_si512((void *)(y+t), _mm512_add_epi64(
+                            _mm512_loadu_si512((const void *)(y+t)),
+                            _mm512_mul_epu32(mulq, cv)));
+            }
+            for (; t < sp; ++t) {
+                y[t] += mul * dn[t];
+            }
+            continue_after_dense = 1;
+        }
+        const len_t len = continue_after_dense ? 0 : dts[LENGTH];
         const len_t os  = len % 8;
         const hm_t * const ds  = dts + OFFSET;
         for (j = 0; j < os; ++j) {
             dr[ds[j]]  +=  mul * cfs[j];
         }
-        const __m512i mulq = _mm512_set1_epi64(mul16);
         /* the columns of a row are distinct */
         for (; j < len; j += 8) {
             const __m512i cv = _mm512_cvtepu16_epi64(
@@ -346,4 +365,9 @@ static hm_t *reduce_dense_row_by_known_pivots_sparse_ff_16(
 #else
 #define LA_ACC_BITS 32
 #endif
+#if defined HAVE_AVX512_BW
+/* the new pivots which are dense are added with contiguous loads */
+#define LA_DENSE_PIVOTS 1
+#endif
 #include "la_ff_common.c"
+#undef LA_DENSE_PIVOTS

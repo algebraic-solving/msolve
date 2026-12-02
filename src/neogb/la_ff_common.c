@@ -1116,6 +1116,34 @@ static int LA_FF(interreduce_new_pivots_dense)(
  * drl and mull are buffers of ncols and b1 - b0 entries, *dmp a buffer for
  * LA_NR combinations, allocated here if needed. Returns the number of new
  * pivots if maxp > 0. */
+#if defined LA_DENSE_PIVOTS
+/* A new pivot row which fills a fourth of its columns or more is also
+ * kept as a dense array from its lead column on, it is added to the dense
+ * rows with contiguous loads, see LA_FF(reduce_dense_row_by_known_pivots_sparse) */
+static void LA_FF(add_dense_pivot)(
+        mat_t *mat,
+        const hm_t * const piv
+        )
+{
+    if (mat->dnp == NULL) {
+        return;
+    }
+    const len_t len = piv[LENGTH];
+    const len_t sc  = piv[OFFSET];
+    const len_t sp  = mat->nc - sc;
+    if (len < 64 || 4 * (uint64_t)len < sp) {
+        return;
+    }
+    cf16_t *d = (cf16_t *)calloc((uint64_t)sp + 8, sizeof(cf16_t));
+    const cf16_t * const cfs = mat->cf_16[piv[COEFFS]];
+    const hm_t * const ds    = piv + OFFSET;
+    for (len_t j = 0; j < len; ++j) {
+        d[ds[j]-sc] = cfs[j];
+    }
+    mat->dnp[piv[COEFFS]] = d;
+}
+#endif
+
 static len_t LA_FF(probabilistic_reduce_block)(
         mat_t *mat,
         const bs_t * const bs,
@@ -1261,6 +1289,11 @@ static len_t LA_FF(probabilistic_reduce_block)(
                 cfs = mat->LA_CF[npiv[COEFFS]];
                 sc  = npiv[OFFSET];
                 k   = __sync_bool_compare_and_swap(&pivs[npiv[OFFSET]], NULL, npiv);
+#if defined LA_DENSE_PIVOTS
+                if (k) {
+                    LA_FF(add_dense_pivot)(mat, npiv);
+                }
+#endif
             } while (!k);
             if (npiv != NULL) {
                 bctr++;
@@ -1374,6 +1407,11 @@ static len_t LA_FF(probabilistic_reduce_block)(
                         sc  = npiv[OFFSET];
                         k   = __sync_bool_compare_and_swap(
                                 &pivs[npiv[OFFSET]], NULL, npiv);
+#if defined LA_DENSE_PIVOTS
+                        if (k) {
+                            LA_FF(add_dense_pivot)(mat, npiv);
+                        }
+#endif
                     } while (!k);
                     if (!npiv) {
                         if (++nz >= zs) {
@@ -1444,6 +1482,9 @@ static void LA_FF(probabilistic_sparse_reduced_echelon_form)(
         ++j;
     }
 
+#if defined LA_DENSE_PIVOTS
+    mat->dnp = (cf16_t **)calloc((uint64_t)mat->nr, sizeof(cf16_t *));
+#endif
     /* unkown pivot rows we have to reduce with the known pivots first */
     hm_t **upivs  = mat->tr;
 
@@ -1546,6 +1587,14 @@ static void LA_FF(probabilistic_sparse_reduced_echelon_form)(
         free(drm);
     }
 
+#if defined LA_DENSE_PIVOTS
+    /* the pivots are reduced by each other below, their rows change */
+    for (i = 0; i < mat->nr; ++i) {
+        free(mat->dnp[i]);
+    }
+    free(mat->dnp);
+    mat->dnp = NULL;
+#endif
     /* we do not need the old pivots anymore */
     for (i = 0; i < ncl; ++i) {
         pivs[i] = NULL;

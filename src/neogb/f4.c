@@ -797,7 +797,21 @@ static int32_t initialize_f4(
         if (md->trace_level == LEARN_TRACER) {
             rec = (sg_rec_t *)calloc(1, sizeof(sg_rec_t));
         }
-        if (sig_f4(bs, md, rec)) {
+        const int sr = sig_f4(bs, md, rec);
+        if (sr == 2) {
+            /* F4 goes on from the elements of the signature-based run */
+            for (len_t i = 0; i < ng0; ++i) {
+                free(gh0[i]);
+                free(gc0[i]);
+            }
+            free(gh0);
+            free(gc0);
+            md->ngens = (int32_t)bs->ld;
+            bs->ld  = 0;
+            bs->lo  = 0;
+            bs->lml = 0;
+            bs->constant = 0;
+        } else if (sr) {
             if (rec != NULL) {
                 md->tr->sgr = rec;
             }
@@ -808,7 +822,7 @@ static int32_t initialize_f4(
             free(gh0);
             free(gc0);
             return 1;
-        }
+        } else {
         sg_rec_free(rec);
         restore_generators(gh0, gc0, bs, ng0, md);
         if (md->trace_level == LEARN_TRACER) {
@@ -818,6 +832,7 @@ static int32_t initialize_f4(
             md->tr->gnlm = 0;
         }
         bs->ld = 0;
+        }
     }
 
     /* move input generators to basis and generate first spairs.

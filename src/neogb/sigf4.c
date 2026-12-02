@@ -54,10 +54,13 @@
 #define SG_PAIR_WORK_DEN 2
 /* a round is stopped once its reductions take more than SG_WORK_GROWTH
  * times the multiply-adds of the round before and more than SG_WORK_MIN,
- * see sg_round(). Dense quadratic systems over GF(65521) grow by up to 22
- * times in their fifth degree, where F4 has many more zero reductions,
- * while the rounds handing over better grow by more than 27 times. */
-#define SG_WORK_GROWTH 24
+ * see sg_round(). F4 goes on from the elements found so far, so the work
+ * of a round which is finished is not lost, but rounds much larger than
+ * the one before are the ones where F4 is faster. Dense quadratic systems
+ * over GF(65521) grow by up to 22 times in their fifth degree, where F4
+ * has many more zero reductions, while the rounds handing over better grow
+ * by more than 27 times. */
+#define SG_WORK_GROWTH 400
 #define SG_WORK_MIN ((uint64_t)1 << 27)
 #define SG_EARLY        2     /* gap between signature and lead degree */
 #define SG_GAP          4
@@ -2749,6 +2752,8 @@ static int64_t sg_round(
     const len_t ob = sg->ld;
     int constant   = 0;
     sg->ndiv       = 0;
+    /* each column is entered in bht once */
+    hm_t *bmap = (hm_t *)calloc((unsigned long)nc, sizeof(hm_t));
     for (i = 0; i < nn; ++i) {
         hm_t *r = nw[i].r;
         const len_t len = r[LENGTH]+OFFSET;
@@ -2756,7 +2761,11 @@ static int64_t sg_round(
             rd->ec[i] = sg_copy_terms(r + OFFSET, r[LENGTH]);
         }
         for (j = OFFSET; j < len; ++j) {
-            r[j] = sg_insert(sht->ev[hcm[r[j]]], bht);
+            const hm_t c = r[j];
+            if (bmap[c] == 0) {
+                bmap[c] = sg_insert(sht->ev[hcm[c]], bht);
+            }
+            r[j] = bmap[c];
         }
         if (rd != NULL) {
             rd->eb[i] = sg_copy_terms(r + OFFSET, r[LENGTH]);
@@ -2795,6 +2804,7 @@ static int64_t sg_round(
         sg_add_element(sg, r, (cf32_t *)nw[i].cf, nw[i].ix,
                 sg_insert(rst->ev[nw[i].sm], bht), sc);
     }
+    free(bmap);
 
     for (i = 0; i < nr; ++i) {
         free(rows[i].r);
@@ -3072,8 +3082,9 @@ static len_t *sg_generator_order(
 /* Computes a Groebner basis of the input generators bs->hm[0], ...,
  * bs->hm[ngens-1] by the signature-based F4 algorithm. On success the
  * basis replaces the generators, bs->ld, bs->lmps and bs->lml are set for
- * the final reduction, and 1 is returned. If the run hands over, bs is
- * unchanged and 0 is returned. */
+ * the final reduction, and 1 is returned. If the run hands over without a
+ * trace to learn, the elements found so far replace the generators and 2
+ * is returned, else bs is unchanged and 0 is returned. */
 static int sig_f4(
         bs_t *bs,
         md_t *md,
@@ -3237,6 +3248,27 @@ static int sig_f4(
                 (unsigned long)sg.cnt_syz, (unsigned long)sg.cnt_koszul,
                 (unsigned long)sg.cnt_queued, (unsigned long)sg.nearly,
                 (unsigned long)sg.ntested);
+    }
+    if (ok == 0 && sg.wide == 0 && md->trace_level == NO_TRACER
+            && md->zz == 0 && sg.ld > ng) {
+        /* F4 goes on from the elements found so far, which lie in the
+         * ideal and contain the input generators */
+        hm_t **ep    = (hm_t **)malloc((unsigned long)(sg.ld + 1) * sizeof(hm_t *));
+        cf32_t **ecf = (cf32_t **)malloc((unsigned long)(sg.ld + 1) * sizeof(cf32_t *));
+        for (i = 0; i < sg.ld; ++i) {
+            ep[i]       = sg.e[i].p;
+            ecf[i]      = sg.e[i].cf;
+            sg.e[i].p   = NULL;
+            sg.e[i].cf  = NULL;
+        }
+        sg_load_basis(bs, md, ep, (void **)ecf, sg.ld, ng);
+        free(ep);
+        free(ecf);
+        sg.ld = 0;
+        sg_free(&sg);
+        clean_hash_table(md->ht);
+        md->sig_f4_rtime = realtime() - rt;
+        return 2;
     }
     if (ok == 0) {
         sg_free(&sg);

@@ -1290,12 +1290,22 @@ static void get_coeffs_and_exponents_ff32(FILE *fh, nelts_t all_nterms,
     }
     free(line);
     /* generators all of whose coefficients are zero modulo the
-     * characteristic are left out */
+     * characteristic are left out; the generators after the last one
+     * left out are counted, as options -S, -C and -n give the last
+     * generators a role of their own */
     int32_t ng = 0;
+    gens->ngens_last_kept = *nr_gens;
     for (int32_t i = 0; i < *nr_gens; i++) {
         if (gens->lens[i] > 0) {
             gens->lens[ng++] = gens->lens[i];
+        } else {
+            gens->ngens_last_kept = *nr_gens - 1 - i;
         }
+    }
+    if (ng == 0) {
+        fprintf(ERRSTREAM, "All input generators vanish modulo %" PRId64 ".\n",
+                gens->field_char);
+        exit(1);
     }
     *nr_gens     = ng;
     gens->ngens  = ng;
@@ -1359,6 +1369,7 @@ static inline void initialize_data_gens(int32_t nvars, int32_t ngens, int64_t fi
   gens->linear_form_base_coef = 0;
   gens->rand_linear = 0;
   gens->zz = 0;
+  gens->ngens_last_kept = ngens;
   gens->lens = (int32_t *)malloc(sizeof(int32_t) * ngens);
 }
 

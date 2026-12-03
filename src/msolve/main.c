@@ -876,6 +876,17 @@ int main(int argc, char **argv){
     data_gens_ff_t *gens = allocate_data_gens();
 
     get_data_from_file(files->in_file, &nr_vars, &field_char, &nr_gens, gens);
+    /* the last generator with -S and -C, the last normal_form ones with
+     * -n have a role of their own: none of them may be left out because
+     * it vanishes modulo the field characteristic */
+    {
+      const int32_t nlast = MAX(saturate || colon ? 1 : 0, normal_form);
+      if (nlast > gens->ngens_last_kept) {
+        fprintf(ERRSTREAM, "An input generator used by option -S, -C or -n ");
+        fprintf(ERRSTREAM, "vanishes modulo %" PRId64 ".\n", field_char);
+        exit(1);
+      }
+    }
     if (boolean) {
       if (field_char != 2) {
         fprintf(ERRSTREAM, "The boolean ring (option --boolean) needs ");

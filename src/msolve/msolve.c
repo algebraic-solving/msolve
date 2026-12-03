@@ -382,6 +382,7 @@ data_gens_ff_t *allocate_data_gens() {
 
   gens->elim = 0;
   gens->elim_drl = 2;
+  gens->ngens_last_kept = 0;
   return gens;
 }
 

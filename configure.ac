@@ -598,8 +598,10 @@ AC_CONFIG_LINKS([
  test/diff/diff_threads-qq.sh:test/diff/diff_threads-qq.sh
  test/diff/diff_trace-cache-compressed-qq.sh:test/diff/diff_trace-cache-compressed-qq.sh
  test/diff/diff_zero-coefficients-p7.sh:test/diff/diff_zero-coefficients-p7.sh
+ test/diff/diff_zero-generator-last-p31.sh:test/diff/diff_zero-generator-last-p31.sh
  test/diff/diff_source-gb-sig.sh:test/diff/diff_source-gb-sig.sh
  input_files/zero-coefficients-p7.ms:input_files/zero-coefficients-p7.ms
+ input_files/zero-generator-last-p31.ms:input_files/zero-generator-last-p31.ms
  output_files/zero-coefficients-p7.g2.res:output_files/zero-coefficients-p7.g2.res
  output_files/kat7-qq.g2.res:output_files/kat7-qq.g2.res
 ])

@@ -210,7 +210,9 @@ Over the rationals `msolve` computes the Groebner basis modulo primes: the
 computation at a first prime learns a *trace*, which is applied at more
 primes (unlucky primes are detected and skipped). The coefficients are
 reconstructed from the images by the Chinese remainder theorem and rational
-reconstruction, and the result is verified. With the default
+reconstruction, and each reconstructed polynomial is checked against its
+images at further primes (a probabilistic check, not a certificate that the
+result is a Groebner basis). With the default
 `--signature-f4 1` the trace is the record of the signature-based run, which
 is replayed at the other primes: rows reducing to zero are not computed again.
 The replay uses 31 bit primes or, where the first applications show that this

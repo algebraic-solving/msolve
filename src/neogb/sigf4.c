@@ -1554,7 +1554,7 @@ static inline uint64_t sg_neg(
     return gx != NULL ? v : p - v;
 }
 
-/* Over prime fields of 2^31 <= p < 2^52 the coefficient arrays of the
+/* Over prime fields of 2^31 <= p < 2^62 the coefficient arrays of the
  * elements and rows hold cf64_t, the entries of the dense rows are kept
  * in [0,p), products are reduced at once by Shoup's method. A pointer
  * typed cf32_t holds such an array where w is set. */
@@ -1564,7 +1564,7 @@ static inline uint64_t sg_neg(
 #define SG_CFSET(a, j, v, w) do { if (w) { ((cf64_t *)(a))[j] = (cf64_t)(v); } \
         else { ((cf32_t *)(a))[j] = (cf32_t)(v); } } while (0)
 
-/* sg_sub_row() for 2^31 <= p < 2^52: subtracts mul times the pivot row
+/* sg_sub_row() for 2^31 <= p < 2^62: subtracts mul times the pivot row
  * (pr, pf) but its lead entry from the dense row dr with entries in
  * [0,p) */
 static inline void sg_sub_row_w(
@@ -2046,12 +2046,13 @@ static void sg_band_reduce_w(
 }
 #endif
 
+/* the least rows of a band reduced in a wide one */
+#define SG_BAND16_MIN 16
+
 #if defined(__AVX512BW__)
 /* the rows of a wide band: over prime fields below 2^16 the dense rows of
  * SG_BAND16 rows are interleaved with 16 bits, see sg_band_reduce16() */
 #define SG_BAND16 32
-/* the least rows of a band reduced in a wide one */
-#define SG_BAND16_MIN 16
 
 /* Subtracts the multiples m[b] of the pivot row (pr, pf) of length pl from
  * the interleaved dense rows of the wide band in bd, all entries stay in
@@ -2722,7 +2723,7 @@ static int64_t sg_round(
     /* the tables of GF(16) resp. GF(256), NULL over prime fields */
     const gf2x_t * const gx = sg->gx;
     hm_t *nrow      = (hm_t *)malloc((unsigned long)(nc+OFFSET) * sizeof(hm_t));
-    /* primes of 2^31 <= p < 2^52 have 64-bit coefficients */
+    /* primes of 2^31 <= p < 2^62 have 64-bit coefficients */
     const int w64   = p >= ((uint64_t)1 << 31);
     cf32_t *ncf     = (cf32_t *)malloc((unsigned long)nc * SG_CFSZ(w64));
     /* A row is reduced by a dense scan over the columns from its lead
@@ -2740,10 +2741,12 @@ static int64_t sg_round(
         ents += rows[i].r[LENGTH];
     }
 #ifdef FF64_VL
-    const int band_rows = ents >= 64 * (uint64_t)nr;
+    /* the vector arithmetic needs p < 2^52 */
+    const int band_rows = ents >= 64 * (uint64_t)nr
+        && !(w64 && p >= ((uint64_t)1 << 52));
     ff64_t f64;
     ff64_vc_t vc64;
-    if (w64) {
+    if (w64 && band_rows) {
         f64  = ff64_init(p);
         vc64 = ff64_vc_init(&f64);
     }
@@ -3387,7 +3390,7 @@ static int sig_f4_applicable(
     return (md->sig_f4 > 0 || (md->sig_f4 < 0 && md->trace_level == NO_TRACER
                 && !is_gf2_ext(md->fc)))
         && md->trace_level != APPLY_TRACER
-        && md->fc > 2 && md->fc < ((uint64_t)1 << 52)
+        && md->fc > 2 && md->fc < ((uint64_t)1 << 62)
         && (md->fc < ((uint64_t)1 << 31)
                 || (md->ff_bits == 64 && md->trace_level == NO_TRACER))
         && md->nev == 0 && bs->ht->mo == 0

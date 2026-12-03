@@ -969,8 +969,8 @@ static void get_characteristic(FILE *fh, char * line, int max_line_size,
     }
     if(tmp_mod >= 0){
       *field_char = tmp_mod;
-      if(tmp_mod >= ((int64_t)1 << 52)){
-        fprintf(ERRSTREAM, "Warning: characteristic must be < 2^52\n");
+      if(tmp_mod >= ((int64_t)1 << 62)){
+        fprintf(ERRSTREAM, "Warning: characteristic must be < 2^62\n");
         free(vnames);
         free(line);
         fclose(fh);

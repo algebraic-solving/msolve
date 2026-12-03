@@ -825,7 +825,7 @@ int validate_input_data_64(
 {
     /* biggest prime msolve can handle: primes < 2^31 use 32 bit
      * coefficients, larger primes 64 bit coefficients */
-    if (*field_charp >= ((uint64_t)1 << 52)) {
+    if (*field_charp >= ((uint64_t)1 << 62)) {
         fprintf(ERRSTREAM, "Field characteristic not valid.\n");
         return 0;
     }

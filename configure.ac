@@ -601,6 +601,8 @@ AC_CONFIG_LINKS([
  test/diff/diff_multi-primes-support-qq.sh:test/diff/diff_multi-primes-support-qq.sh
  input_files/multi-primes-support-qq.ms:input_files/multi-primes-support-qq.ms
  output_files/multi-primes-support-qq.res:output_files/multi-primes-support-qq.res
+ input_files/multi-primes-support2-qq.ms:input_files/multi-primes-support2-qq.ms
+ output_files/multi-primes-support2-qq.res:output_files/multi-primes-support2-qq.res
  test/diff/diff_threads-qq.sh:test/diff/diff_threads-qq.sh
  test/diff/diff_trace-cache-compressed-qq.sh:test/diff/diff_trace-cache-compressed-qq.sh
  test/diff/diff_zero-coefficients-p7.sh:test/diff/diff_zero-coefficients-p7.sh

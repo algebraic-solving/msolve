@@ -239,8 +239,12 @@ signature-based F4 with `1` or `2`), the coefficients are reconstructed by
 CRT and rational reconstruction, or by LLL for the coefficients missed by the
 witness denominators, with primes of 31 or 52 bits (`--gb-prime-bits`), and
 the primes of a batch can be applied on threads of their own
-(`--local-threads`). Both options are only known to this lifting, which is
-used whenever one of them is given. All values of `GBL` give the same
+(`--local-threads`). Where a trial shows that this costs less per bit of the
+modulus, a trace learned by F4 is applied at eight primes of 31 bits at once
+(with several threads, each thread applies it at eight primes, but only where
+an application at one prime is short). The options `--gb-prime-bits` and
+`--local-threads` are only known to this lifting, which is used whenever one
+of them is given. All values of `GBL` give the same
 Groebner basis.
 
 ## Linear algebra

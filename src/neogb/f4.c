@@ -698,6 +698,11 @@ static void reduce_tails_by_linear_elements_p(
         const len_t nold
         );
 
+static void substitute_linear_generators_p(
+        bs_t *bs,
+        md_t *md
+        );
+
 static int32_t initialize_f4(
         bs_t **lbsp,
         md_t **lmdp,
@@ -760,6 +765,14 @@ static int32_t initialize_f4(
     if (md->trace_level == LEARN_TRACER) {
         md->tr = initialize_trace(bs, md);
         md->min_deg_in_first_deg_fall = INT32_MAX;
+    }
+
+    /* the linear input generators give values to variables, which are
+     * substituted in the other generators before any computation */
+    if (md->trace_level == NO_TRACER && md->nev == 0
+            && (md->fc & (md->fc - 1)) != 0 && md->zz == 0 && md->ff_bits >= 8
+            && md->ff_bits <= 32 && bs->ht->mo == 0 && !bs->ht->boolean) {
+        substitute_linear_generators_p(bs, md);
     }
 
     /* the signature-based F4 computes the basis or hands over to F4,
@@ -2009,6 +2022,483 @@ static void reduce_tails_by_linear_elements_p(
     free(av);
 
     md->update_rtime += realtime() - rt;
+}
+
+/* decreasing order of the monomials */
+static int gen_cmp_monomial(
+        const void *a,
+        const void *b,
+        void *ctx
+        )
+{
+    return monomial_cmp(*(const hi_t *)b, *(const hi_t *)a, (const ht_t *)ctx);
+}
+
+/* modular power for the inverses of the linear algebra on the linear
+ * generators, p < 2^32 */
+static uint64_t gen_powmod(uint64_t b, uint64_t e, const uint64_t p)
+{
+    uint64_t r = 1;
+    b %= p;
+    while (e > 0) {
+        if (e & 1) {
+            r = r * b % p;
+        }
+        b = b * b % p;
+        e >>= 1;
+    }
+    return r;
+}
+
+/* The input generators of degree 1 give values to some of the variables:
+ * in reduced row echelon form over the variables, a row x + L says x = -L.
+ * Every other generator in which one of these variables occurs is replaced
+ * by the generator with the variables replaced by their values, if that has
+ * fewer terms. The linear generators stay, no variable is removed from the
+ * ring, and the leading monomial of a generator may change. It runs once
+ * before the generators enter the pair set. */
+static void substitute_linear_generators_p(
+        bs_t *bs,
+        md_t *md
+        )
+{
+    len_t i, j, k;
+    ht_t *bht   = bs->ht;
+    const len_t evl = bht->evl;
+    const len_t ebl = bht->ebl;
+    const int bits  = md->ff_bits;
+    const uint64_t p = md->fc;
+    const len_t ng  = (len_t)md->ngens;
+
+    /* the linear generators: variable index (column of the dense matrix)
+     * of their terms, 0 is the constant term */
+    len_t nl = 0;
+    len_t *lin = (len_t *)malloc((unsigned long)(ng + 1) * sizeof(len_t));
+    char *islin = (char *)calloc((unsigned long)(ng + 1), 1);
+    len_t *colvar = (len_t *)calloc((unsigned long)evl, sizeof(len_t));
+    hi_t *hvar  = (hi_t *)calloc((unsigned long)evl, sizeof(hi_t));
+    int *has    = (int *)calloc((unsigned long)evl, sizeof(int));
+    for (i = 0; i < ng; ++i) {
+        const hm_t * const b = bs->hm[i];
+        const len_t len = b[LENGTH] + OFFSET;
+        int ok = bht->hd[b[OFFSET]].deg == 1;
+        for (j = OFFSET; j < len && ok; ++j) {
+            ok = bht->hd[b[j]].deg <= 1;
+        }
+        if (ok) {
+            islin[i]    = 1;
+            lin[nl++]   = i;
+            for (j = OFFSET; j < len; ++j) {
+                if (bht->hd[b[j]].deg == 1) {
+                    for (k = 1; k < evl; ++k) {
+                        if (k != ebl && bht->ev[b[j]][k] == 1) {
+                            hvar[k] = b[j];
+                            has[k]  = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (nl == 0) {
+        free(lin);
+        free(islin);
+        free(colvar);
+        free(hvar);
+        free(has);
+        return;
+    }
+    /* the dense matrix of the linear generators, columns in the order of
+     * the variables, the last one is the constant term */
+    len_t nc = 0;
+    for (k = 1; k < evl; ++k) {
+        if (k != ebl && has[k]) {
+            colvar[nc++] = k;
+        }
+    }
+    len_t *colof = (len_t *)calloc((unsigned long)evl, sizeof(len_t));
+    for (k = 0; k < nc; ++k) {
+        colof[colvar[k]] = k;
+    }
+    hi_t hconst = 0;
+    int hasconst = 0;
+    const len_t W = nc + 1;
+    uint64_t *M = (uint64_t *)calloc((unsigned long)nl * W, sizeof(uint64_t));
+    for (i = 0; i < nl; ++i) {
+        const hm_t * const b = bs->hm[lin[i]];
+        const len_t len = b[LENGTH] + OFFSET;
+        for (j = OFFSET; j < len; ++j) {
+            const uint64_t c = bs_coefficient(bs, bits, b[COEFFS], j - OFFSET);
+            if (bht->hd[b[j]].deg == 0) {
+                M[(unsigned long)i * W + nc] = c;
+                hconst  = b[j];
+                hasconst = 1;
+            } else {
+                for (k = 1; k < evl; ++k) {
+                    if (k != ebl && bht->ev[b[j]][k] == 1) {
+                        M[(unsigned long)i * W + colof[k]] = c;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    /* reduced row echelon form */
+    len_t rk = 0;
+    len_t *pivcol = (len_t *)malloc((unsigned long)(nl + 1) * sizeof(len_t));
+    for (k = 0; k < nc && rk < nl; ++k) {
+        len_t r;
+        for (r = rk; r < nl; ++r) {
+            if (M[(unsigned long)r * W + k] != 0) {
+                break;
+            }
+        }
+        if (r == nl) {
+            continue;
+        }
+        if (r != rk) {
+            for (j = 0; j < W; ++j) {
+                const uint64_t t = M[(unsigned long)r * W + j];
+                M[(unsigned long)r * W + j]  = M[(unsigned long)rk * W + j];
+                M[(unsigned long)rk * W + j] = t;
+            }
+        }
+        const uint64_t inv = gen_powmod(M[(unsigned long)rk * W + k], p - 2, p);
+        for (j = 0; j < W; ++j) {
+            M[(unsigned long)rk * W + j] = M[(unsigned long)rk * W + j] * inv % p;
+        }
+        for (r = 0; r < nl; ++r) {
+            const uint64_t f = M[(unsigned long)r * W + k];
+            if (r == rk || f == 0) {
+                continue;
+            }
+            for (j = 0; j < W; ++j) {
+                M[(unsigned long)r * W + j] = (M[(unsigned long)r * W + j]
+                        + (p - f) * M[(unsigned long)rk * W + j]) % p;
+            }
+        }
+        pivcol[rk++] = k;
+    }
+    /* a row of the constant term alone: 1 is in the ideal, leave it to
+     * the computation */
+    int inconsistent = 0;
+    for (i = rk; i < nl; ++i) {
+        if (M[(unsigned long)i * W + nc] != 0) {
+            inconsistent = 1;
+        }
+    }
+    /* the variables with a value: pv[], their exponent index, and the terms
+     * of the value of pv[t] as hash index and coefficient of the term in
+     * vh/vc, from the offset vo[t] on, vn[t] of them */
+    len_t *pv = (len_t *)malloc((unsigned long)(rk + 1) * sizeof(len_t));
+    len_t *vo = (len_t *)malloc((unsigned long)(rk + 1) * sizeof(len_t));
+    len_t *vn = (len_t *)malloc((unsigned long)(rk + 1) * sizeof(len_t));
+    hi_t *vh  = (hi_t *)malloc((unsigned long)(rk * W + 1) * sizeof(hi_t));
+    uint64_t *vc = (uint64_t *)malloc((unsigned long)(rk * W + 1) * sizeof(uint64_t));
+    len_t nvt = 0;
+    sdm_t mor = 0;
+    for (i = 0; i < rk && !inconsistent; ++i) {
+        pv[i]   = colvar[pivcol[i]];
+        vo[i]   = nvt;
+        vn[i]   = 0;
+        mor    |= bht->hd[hvar[pv[i]]].sdm;
+        for (k = 0; k < nc; ++k) {
+            const uint64_t c = M[(unsigned long)i * W + k];
+            if (k != pivcol[i] && c != 0) {
+                vh[nvt]   = hvar[colvar[k]];
+                vc[nvt++] = (p - c) % p;
+                vn[i]++;
+            }
+        }
+        const uint64_t c = M[(unsigned long)i * W + nc];
+        if (c != 0 && hasconst) {
+            vh[nvt]   = hconst;
+            vc[nvt++] = (p - c) % p;
+            vn[i]++;
+        }
+    }
+    if (inconsistent) {
+        rk = 0;
+    }
+    if (rk > 0) {
+        const double rt = realtime();
+        exp_t *buf  = (exp_t *)malloc((unsigned long)(evl + 2) * sizeof(exp_t));
+        hl_t tsz    = 1024;
+        hi_t *touch = (hi_t *)malloc((unsigned long)tsz * sizeof(hi_t));
+        hl_t psz    = bht->esz;
+        uint8_t *par = (uint8_t *)calloc((unsigned long)psz, 1);
+        uint64_t *acc = (uint64_t *)calloc((unsigned long)psz, sizeof(uint64_t));
+        char *done = (char *)malloc((unsigned long)rk + 1);
+
+        for (i = 0; i < ng; ++i) {
+            if (islin[i]) {
+                continue;
+            }
+            const hm_t * const b = bs->hm[i];
+            const len_t len = b[LENGTH] + OFFSET;
+            int hit = 0;
+            for (j = OFFSET; j < len && !hit; ++j) {
+                if (!(bht->hd[b[j]].sdm & mor)) {
+                    continue;
+                }
+                for (k = 0; k < rk; ++k) {
+                    if (bht->ev[b[j]][pv[k]] > 0) {
+                        hit = 1;
+                        break;
+                    }
+                }
+            }
+            if (!hit) {
+                continue;
+            }
+            /* Horner's rule over the variables with a value: the terms
+             * are written x^e * m for the variable x of the value L, and
+             * the result is ((g_d L + g_(d-1)) L + ...) L + g_0 with equal
+             * monomials added after each step */
+            hl_t n = (hl_t)(len - OFFSET);
+            hl_t cap = 2 * n + 16;
+            hi_t *ch = (hi_t *)malloc((unsigned long)cap * sizeof(hi_t));
+            uint64_t *cc = (uint64_t *)malloc((unsigned long)cap * sizeof(uint64_t));
+            for (j = OFFSET; j < len; ++j) {
+                ch[j - OFFSET] = b[j];
+                cc[j - OFFSET] = bs_coefficient(bs, bits, b[COEFFS], j - OFFSET);
+            }
+            int giveup = 0;
+            const hl_t rmax = 64 * (hl_t)(len - OFFSET) + 4096;
+            memset(done, 0, (unsigned long)rk);
+            for (len_t kk = 0; kk < rk && !giveup; ++kk) {
+                /* the variable of least degree in the terms first: the
+                 * polynomials stay smaller */
+                exp_t dmax = 0;
+                k = rk;
+                for (len_t q = 0; q < rk; ++q) {
+                    if (done[q]) {
+                        continue;
+                    }
+                    exp_t dq = 0;
+                    for (hl_t t = 0; t < n; ++t) {
+                        if (bht->ev[ch[t]][pv[q]] > dq) {
+                            dq = bht->ev[ch[t]][pv[q]];
+                        }
+                    }
+                    if (dq == 0) {
+                        done[q] = 1;
+                    } else if (k == rk || dq < dmax) {
+                        k = q;
+                        dmax = dq;
+                    }
+                }
+                if (k == rk) {
+                    break;
+                }
+                done[k] = 1;
+                /* the terms by decreasing exponent of x, x^e removed */
+                hl_t *cnt = (hl_t *)calloc((unsigned long)dmax + 2, sizeof(hl_t));
+                for (hl_t t = 0; t < n; ++t) {
+                    cnt[dmax - bht->ev[ch[t]][pv[k]] + 1]++;
+                }
+                for (exp_t e = 0; e <= dmax; ++e) {
+                    cnt[e + 1] += cnt[e];
+                }
+                hi_t *gh = (hi_t *)malloc((unsigned long)(n + 1) * sizeof(hi_t));
+                uint64_t *gc = (uint64_t *)malloc((unsigned long)(n + 1) * sizeof(uint64_t));
+                hl_t *pos = (hl_t *)malloc((unsigned long)(dmax + 2) * sizeof(hl_t));
+                memcpy(pos, cnt, (unsigned long)(dmax + 2) * sizeof(hl_t));
+                for (hl_t t = 0; t < n; ++t) {
+                    const exp_t e = bht->ev[ch[t]][pv[k]];
+                    while (bht->esz - bht->eld <= 1) {
+                        enlarge_hash_table(bht);
+                    }
+                    const exp_t * const ev = bht->ev[ch[t]];
+                    const exp_t * const x  = bht->ev[hvar[pv[k]]];
+                    for (len_t q = 0; q < evl; ++q) {
+                        buf[q] = (exp_t)(ev[q] - e * x[q]);
+                    }
+                    const hl_t at = pos[dmax - e]++;
+                    gh[at] = insert_in_hash_table(buf, bht);
+                    gc[at] = cc[t];
+                }
+                free(pos);
+                hl_t rn = 0;
+                hi_t *rh = (hi_t *)malloc((unsigned long)cap * sizeof(hi_t));
+                uint64_t *rc = (uint64_t *)malloc((unsigned long)cap * sizeof(uint64_t));
+                hl_t rcap = cap;
+                for (exp_t e = dmax + 1; e-- > 0 && !giveup; ) {
+                    hl_t nt0 = 0;
+                    /* R * L into the sums */
+                    if (e < dmax) {
+                        for (hl_t t = 0; t < rn && !giveup; ++t) {
+                            for (len_t u = vo[k]; u < vo[k] + vn[k]; ++u) {
+                                while (bht->esz - bht->eld <= 1) {
+                                    enlarge_hash_table(bht);
+                                }
+                                const hi_t h = insert_multiplied_in_hash_table(
+                                        bht->hd[rh[t]].val + bht->hd[vh[u]].val,
+                                        bht->ev[rh[t]], bht->ev[vh[u]], bht);
+                                if (h >= psz) {
+                                    const hl_t onsz = psz;
+                                    psz = bht->esz;
+                                    par = (uint8_t *)realloc(par, (unsigned long)psz);
+                                    acc = (uint64_t *)realloc(acc, (unsigned long)psz * sizeof(uint64_t));
+                                    memset(par + onsz, 0, (unsigned long)(psz - onsz));
+                                    memset(acc + onsz, 0, (unsigned long)(psz - onsz) * sizeof(uint64_t));
+                                }
+                                acc[h] = (acc[h] + rc[t] * vc[u]) % p;
+                                if (!par[h]) {
+                                    par[h] = 1;
+                                    if (nt0 == tsz) {
+                                        tsz *= 2;
+                                        touch = (hi_t *)realloc(touch, (unsigned long)tsz * sizeof(hi_t));
+                                    }
+                                    touch[nt0++] = h;
+                                }
+                            }
+                        }
+                    }
+                    /* + g_e */
+                    for (hl_t t = cnt[dmax - e]; t < cnt[dmax - e + 1]; ++t) {
+                        const hi_t h = gh[t];
+                        if (h >= psz) {
+                            const hl_t onsz = psz;
+                            psz = bht->esz;
+                            par = (uint8_t *)realloc(par, (unsigned long)psz);
+                            acc = (uint64_t *)realloc(acc, (unsigned long)psz * sizeof(uint64_t));
+                            memset(par + onsz, 0, (unsigned long)(psz - onsz));
+                            memset(acc + onsz, 0, (unsigned long)(psz - onsz) * sizeof(uint64_t));
+                        }
+                        acc[h] = (acc[h] + gc[t]) % p;
+                        if (!par[h]) {
+                            par[h] = 1;
+                            if (nt0 == tsz) {
+                                tsz *= 2;
+                                touch = (hi_t *)realloc(touch, (unsigned long)tsz * sizeof(hi_t));
+                            }
+                            touch[nt0++] = h;
+                        }
+                    }
+                    /* the new R */
+                    rn = 0;
+                    for (hl_t t = 0; t < nt0; ++t) {
+                        const hi_t h = touch[t];
+                        par[h] = 0;
+                        if (acc[h] != 0) {
+                            if (rn == rcap) {
+                                rcap *= 2;
+                                rh = (hi_t *)realloc(rh, (unsigned long)rcap * sizeof(hi_t));
+                                rc = (uint64_t *)realloc(rc, (unsigned long)rcap * sizeof(uint64_t));
+                            }
+                            rh[rn]   = h;
+                            rc[rn++] = acc[h];
+                            acc[h]   = 0;
+                        }
+                    }
+                    if (rn > rmax) {
+                        giveup = 1;
+                    }
+                }
+                free(cnt);
+                free(gh);
+                free(gc);
+                if (!giveup) {
+                    n = rn;
+                    if (n + 1 > cap) {
+                        cap = 2 * n + 16;
+                        ch = (hi_t *)realloc(ch, (unsigned long)cap * sizeof(hi_t));
+                        cc = (uint64_t *)realloc(cc, (unsigned long)cap * sizeof(uint64_t));
+                    }
+                    memcpy(ch, rh, (unsigned long)n * sizeof(hi_t));
+                    memcpy(cc, rc, (unsigned long)n * sizeof(uint64_t));
+                }
+                free(rh);
+                free(rc);
+            }
+            /* the result in touch and acc */
+            hl_t nr = 0;
+            if (!giveup) {
+                if (n > tsz) {
+                    tsz = 2 * n;
+                    touch = (hi_t *)realloc(touch, (unsigned long)tsz * sizeof(hi_t));
+                }
+                for (hl_t t = 0; t < n; ++t) {
+                    if (ch[t] >= psz) {
+                        const hl_t onsz = psz;
+                        psz = bht->esz;
+                        par = (uint8_t *)realloc(par, (unsigned long)psz);
+                        acc = (uint64_t *)realloc(acc, (unsigned long)psz * sizeof(uint64_t));
+                        memset(par + onsz, 0, (unsigned long)(psz - onsz));
+                        memset(acc + onsz, 0, (unsigned long)(psz - onsz) * sizeof(uint64_t));
+                    }
+                    touch[nr++] = ch[t];
+                    acc[ch[t]]  = cc[t];
+                }
+            }
+            free(ch);
+            free(cc);
+            if (giveup || nr == 0 || nr >= (hl_t)(len - OFFSET)) {
+                for (hl_t q = 0; q < nr; ++q) {
+                    acc[touch[q]] = 0;
+                }
+                continue;
+            }
+            sort_r(touch, (unsigned long)nr, sizeof(hi_t), gen_cmp_monomial, bht);
+            const len_t nln = (len_t)nr;
+            hm_t *row = (hm_t *)malloc((unsigned long)(nln + OFFSET) * sizeof(hm_t));
+            memcpy(row, b, (unsigned long)OFFSET * sizeof(hm_t));
+            row[LENGTH]  = nln;
+            row[PRELOOP] = nln % UNROLL;
+            const len_t ci = b[COEFFS];
+            const uint64_t inv = gen_powmod(acc[touch[0]], p - 2, p);
+            void *cfn = bits == 8 ? (void *)malloc((unsigned long)nln * sizeof(cf8_t))
+                : (bits == 16 ? (void *)malloc((unsigned long)nln * sizeof(cf16_t))
+                        : (void *)malloc((unsigned long)nln * sizeof(cf32_t)));
+            for (hl_t q = 0; q < nr; ++q) {
+                const hi_t h = touch[q];
+                row[OFFSET + q] = h;
+                const uint64_t v = acc[h] * inv % p;
+                if (bits == 8) {
+                    ((cf8_t *)cfn)[q] = (cf8_t)v;
+                } else if (bits == 16) {
+                    ((cf16_t *)cfn)[q] = (cf16_t)v;
+                } else {
+                    ((cf32_t *)cfn)[q] = (cf32_t)v;
+                }
+                acc[h] = 0;
+            }
+            row[DEG] = bht->hd[row[OFFSET]].deg;
+            if (bits == 8) {
+                free(bs->cf_8[ci]);
+                bs->cf_8[ci] = (cf8_t *)cfn;
+            } else if (bits == 16) {
+                free(bs->cf_16[ci]);
+                bs->cf_16[ci] = (cf16_t *)cfn;
+            } else {
+                free(bs->cf_32[ci]);
+                bs->cf_32[ci] = (cf32_t *)cfn;
+            }
+            free(bs->hm[i]);
+            bs->hm[i] = row;
+        }
+        free(buf);
+        free(touch);
+        free(par);
+        free(acc);
+        free(done);
+        md->update_rtime += realtime() - rt;
+    }
+    free(lin);
+    free(islin);
+    free(colvar);
+    free(colof);
+    free(hvar);
+    free(has);
+    free(M);
+    free(pivcol);
+    free(pv);
+    free(vo);
+    free(vn);
+    free(vh);
+    free(vc);
 }
 
 static void free_local_data(

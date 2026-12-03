@@ -1130,6 +1130,15 @@ static int get_coefficient_ff_and_term_from_line(char *line, int32_t nterms,
     } else {
       cf_tmp  = coefficient_mod_p(term, field_char);
       if (cf_tmp == 0) {
+        /* the term is left out, but it is checked as the others are:
+         * its exponents are read into the row of the next term, which
+         * is cleared again */
+        if (store_exponent(term, gens, (pos + w) * (int64_t)gens->nvars)) {
+          free(term);
+          return 1;
+        }
+        memset(gens->exps + (pos + w) * (int64_t)gens->nvars, 0,
+               (size_t)gens->nvars * sizeof(int32_t));
         continue;
       }
     }

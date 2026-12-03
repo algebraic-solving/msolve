@@ -599,6 +599,7 @@ AC_CONFIG_LINKS([
  test/diff/diff_trace-cache-compressed-qq.sh:test/diff/diff_trace-cache-compressed-qq.sh
  test/diff/diff_zero-coefficients-p7.sh:test/diff/diff_zero-coefficients-p7.sh
  test/diff/diff_zero-generator-last-p31.sh:test/diff/diff_zero-generator-last-p31.sh
+ test/diff/diff_zero-coefficients-syntax-p7.sh:test/diff/diff_zero-coefficients-syntax-p7.sh
  test/diff/diff_source-gb-sig.sh:test/diff/diff_source-gb-sig.sh
  input_files/zero-coefficients-p7.ms:input_files/zero-coefficients-p7.ms
  input_files/zero-generator-last-p31.ms:input_files/zero-generator-last-p31.ms

@@ -42,6 +42,11 @@ void free_lucky_primes(
         primes_t **lpp
         );
 
+int coefficients_collide_ui(
+        const uint32_t prime,
+        const bs_t * const bs
+        );
+
 static inline int is_lucky_prime_ui(
                           const uint32_t prime,
                           const bs_t * const bs

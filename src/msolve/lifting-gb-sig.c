@@ -2602,7 +2602,8 @@ restart:
   uint64_t prime64 = 0;
 
   prime = next_prime(rand() % (1303905301 - (1<<30) + 1) + (1<<30));
-  while(fc == 0 && is_lucky_prime_ui(prime, bs)){
+  while(fc == 0 && (is_lucky_prime_ui(prime, bs)
+                    || coefficients_collide_ui(prime, bs))){
     prime = next_prime(rand() % (1303905301 - (1<<30) + 1) + (1<<30));
   }
 

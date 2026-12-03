@@ -1887,6 +1887,174 @@ static void sg_band_reduce(
     }
 }
 
+#if defined(__AVX512BW__)
+/* the rows of a wide band: over prime fields below 2^16 the dense rows of
+ * SG_BAND16 rows are interleaved with 16 bits, see sg_band_reduce16() */
+#define SG_BAND16 32
+/* the least rows of a band reduced in a wide one */
+#define SG_BAND16_MIN 16
+
+/* Subtracts the multiples m[b] of the pivot row (pr, pf) of length pl from
+ * the interleaved dense rows of the wide band in bd, all entries stay in
+ * [0,p). The multipliers are given as m[b]*2^16 mod p, the products are
+ * Montgomery products, see la_ff_common.c. */
+static inline void sg_band16_sub(
+        uint16_t *bd,
+        const hm_t * const pr,
+        const cf32_t * const pf,
+        const len_t pl,
+        const uint16_t * const mm,
+        const uint16_t p,
+        const uint16_t pinv
+        )
+{
+    const __m512i pv  = _mm512_set1_epi16((int16_t)p);
+    const __m512i piv = _mm512_set1_epi16((int16_t)pinv);
+    const __m512i mulv = _mm512_loadu_si512((const void *)mm);
+    for (len_t j = 1; j < pl; ++j) {
+        uint16_t * const t = bd + (unsigned long)pr[j] * SG_BAND16;
+        const __m512i cfv = _mm512_set1_epi16((int16_t)pf[j]);
+        const __m512i hv  = _mm512_mulhi_epu16(mulv, cfv);
+        const __m512i bv  = _mm512_mulhi_epu16(_mm512_mullo_epi16(
+                    _mm512_mullo_epi16(mulv, cfv), piv), pv);
+        __m512i prodv = _mm512_sub_epi16(hv, bv);
+        prodv = _mm512_mask_add_epi16(prodv,
+                _mm512_cmplt_epu16_mask(hv, bv), prodv, pv);
+        const __m512i tv = _mm512_loadu_si512((const void *)t);
+        __m512i resv     = _mm512_sub_epi16(tv, prodv);
+        resv = _mm512_mask_add_epi16(resv,
+                _mm512_cmplt_epu16_mask(tv, prodv), resv, pv);
+        _mm512_storeu_si512((void *)t, resv);
+    }
+}
+
+/* As sg_band_reduce() for up to SG_BAND16 rows over a prime field below
+ * 2^16 with 16-bit entries, a pivot row is applied to 32 rows by one
+ * vector operation for each of its terms. */
+static void sg_band_reduce16(
+        const len_t * const g,
+        const len_t nb,
+        const sg_row_t * const rows,
+        hm_t **pc,
+        cf32_t **pcf,
+        uint16_t *bd,
+        const len_t nc,
+        const uint64_t p,
+        uint8_t *used,
+        hm_t **ncol,
+        cf32_t **nval,
+        len_t *nnl,
+        uint64_t *nsubs
+        )
+{
+    len_t b, a, j, k;
+    hm_t from = nc;
+    len_t lead[SG_BAND16];
+    uint64_t inv[SG_BAND16], e[SG_BAND16];
+    /* rel[b][a]: the multiple of row a to be subtracted from row b */
+    uint64_t (*rel)[SG_BAND16] = calloc(SG_BAND16, sizeof(*rel));
+    /* the Montgomery constants: pinv = p^(-1) mod 2^16 */
+    uint16_t pinv = (uint16_t)p;
+    for (b = 0; b < 4; ++b) {
+        pinv = (uint16_t)(pinv * (uint16_t)(2 - (uint16_t)p * pinv));
+    }
+    const uint32_t rp = (uint32_t)(((uint32_t)1 << 16) % p);
+    const uint32_t r2 = (uint32_t)(((uint64_t)rp * rp) % p);
+    for (b = 0; b < nb; ++b) {
+        const sg_row_t * const row = rows + g[b];
+        const hm_t * const rh   = row->pr != NULL ? row->pr : row->r;
+        const cf32_t * const rc = row->pr != NULL ? row->pv : row->cf;
+        const hm_t * const r = rh + OFFSET;
+        const len_t len = rh[LENGTH];
+        for (j = 0; j < len; ++j) {
+            bd[(unsigned long)r[j] * SG_BAND16 + b] = (uint16_t)rc[j];
+        }
+        if (r[0] < from) {
+            from = r[0];
+        }
+        lead[b] = nc;
+        nnl[b]  = 0;
+    }
+    const __m512i zero = _mm512_setzero_si512();
+    for (k = from; k < nc; ++k) {
+        uint16_t * const x = bd + (unsigned long)k * SG_BAND16;
+        if (_mm512_test_epi16_mask(_mm512_loadu_si512((const void *)x),
+                    _mm512_loadu_si512((const void *)x)) == 0) {
+            continue;
+        }
+        if (pc[k] != NULL) {
+            uint16_t mm[SG_BAND16];
+            len_t nz = 0;
+            for (b = 0; b < SG_BAND16; ++b) {
+                const uint32_t v = x[b];
+                nz += v != 0;
+                /* v * 2^16 mod p by a Montgomery product with 2^32 */
+                const uint32_t xx = v * r2;
+                const uint32_t u  = (uint16_t)((uint16_t)xx * pinv);
+                const uint32_t h  = xx >> 16;
+                const uint32_t bb = (u * (uint32_t)p) >> 16;
+                mm[b] = (uint16_t)(h >= bb ? h - bb : h + (uint32_t)p - bb);
+            }
+            if (nz == 1) {
+                /* one row: scalar operations on its lane */
+                len_t o = 0;
+                while (x[o] == 0) {
+                    ++o;
+                }
+                const uint32_t v = x[o];
+                x[o] = 0;
+                const hm_t * const pr = pc[k] + OFFSET;
+                const cf32_t * const pf = pcf[k];
+                const len_t pl = pc[k][LENGTH];
+                for (j = 1; j < pl; ++j) {
+                    uint16_t * const t = bd + (unsigned long)pr[j] * SG_BAND16 + o;
+                    const uint32_t d = (v * pf[j]) % (uint32_t)p;
+                    *t = (uint16_t)(*t >= d ? *t - d : *t + p - d);
+                }
+                *nsubs += pl;
+                if (used != NULL) {
+                    used[k] = 1;
+                }
+                continue;
+            }
+            _mm512_storeu_si512((void *)x, zero);
+            sg_band16_sub(bd, pc[k] + OFFSET, pcf[k], pc[k][LENGTH], mm,
+                    (uint16_t)p, pinv);
+            *nsubs += (uint64_t)pc[k][LENGTH] * nz;
+            if (used != NULL) {
+                used[k] = 1;
+            }
+            continue;
+        }
+        /* a column without pivot: the entries of the rows in turn */
+        len_t owner = nb;
+        for (b = 0; b < nb; ++b) {
+            uint64_t v = x[b];
+            for (a = 0; a < b; ++a) {
+                if (rel[b][a] != 0 && e[a] != 0) {
+                    v = (v + p - (rel[b][a] * e[a]) % p) % p;
+                }
+            }
+            if (v != 0 && owner < b) {
+                rel[b][owner] = (v * inv[owner]) % p;
+                v = 0;
+            } else if (v != 0 && lead[b] == nc) {
+                lead[b]  = k;
+                owner    = b;
+                inv[b]   = mod_p_inverse_32((int64_t)v, (int64_t)p);
+            }
+            e[b] = v;
+            if (v != 0) {
+                ncol[b][nnl[b]]   = k;
+                nval[b][nnl[b]++] = (cf32_t)v;
+            }
+        }
+        _mm512_storeu_si512((void *)x, zero);
+    }
+    free(rel);
+}
+#endif
+
 /* the least number of rows to be reduced in a round for which they are
  * reduced by the reducer rows in parallel first, see
  * sg_reduce_by_reducers() */
@@ -2411,6 +2579,13 @@ static int64_t sg_round(
         ents += rows[i].r[LENGTH];
     }
     const int band_rows = ents >= 64 * (uint64_t)nr;
+    /* over odd prime fields below 2^16 the bands have 32 rows */
+#if defined(__AVX512BW__)
+    const int wide = band_rows && gx == NULL && p > 2 && small;
+#else
+    const int wide = 0;
+#endif
+    const len_t bmax = wide ? 32 : SG_BAND;
     len_t *bres_n   = NULL;
     hm_t **bres_c   = NULL;
     cf32_t **bres_v = NULL;
@@ -2511,9 +2686,9 @@ static int64_t sg_round(
         } else if (band_rows) {
             /* the band: this row and the next ones to be reduced, up to a
              * row setting a pivot or a row which may be dropped */
-            len_t g[SG_BAND], nb = 1, l;
+            len_t g[32], nb = 1, l;
             g[0] = i;
-            for (l = i + 1; l < nr && nb < SG_BAND; ++l) {
+            for (l = i + 1; l < nr && nb < bmax; ++l) {
                 const sg_row_t * const x = rows + l;
                 if (x->r == NULL) {
                     continue;
@@ -2530,6 +2705,26 @@ static int64_t sg_round(
                 }
                 g[nb++] = l;
             }
+            /* a wide band pays off for many rows */
+            int wb = wide && nb >= SG_BAND16_MIN;
+            if (wb) {
+                /* the rows of a band reduce each other in the columns
+                 * without pivot, the cost of which grows with the square
+                 * of the band: the wide band pays off where the pivot
+                 * rows have many more terms */
+                uint64_t np = 0, work = 0;
+                for (len_t c = lr; c < nc; ++c) {
+                    if (pc[c] == NULL) {
+                        np++;
+                    } else {
+                        work += pc[c][LENGTH];
+                    }
+                }
+                wb = work > 2000 * np;
+            }
+            if (wide && !wb && nb > SG_BAND) {
+                nb = SG_BAND;
+            }
             if (nb > 1) {
                 if (bres_n == NULL) {
                     bres_n = (len_t *)malloc((unsigned long)nr * sizeof(len_t));
@@ -2542,13 +2737,19 @@ static int64_t sg_round(
                     const size_t bsz = (size_t)(nc + 1) * SG_BAND * sizeof(uint64_t);
                     bd = sg_alloc_band(bsz);
                 }
-                hm_t *bc[SG_BAND];
-                cf32_t *bv[SG_BAND];
-                len_t bn[SG_BAND];
+                hm_t *bc[32];
+                cf32_t *bv[32];
+                len_t bn[32];
                 for (l = 0; l < nb; ++l) {
                     bc[l] = (hm_t *)malloc((unsigned long)(nc + 1) * sizeof(hm_t));
                     bv[l] = (cf32_t *)malloc((unsigned long)(nc + 1) * sizeof(cf32_t));
                 }
+#if defined(__AVX512BW__)
+                if (wb) {
+                    sg_band_reduce16(g, nb, rows, pc, pcf, (uint16_t *)bd, nc,
+                            p, used, bc, bv, bn, &sg->nsubs);
+                } else
+#endif
                 sg_band_reduce(g, nb, rows, pc, pcf, bd, nc, p, big, small,
                         gx, used, bc, bv, bn, &sg->nsubs);
                 nl = bn[0];

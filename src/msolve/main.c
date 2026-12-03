@@ -303,13 +303,12 @@ static inline void display_help(char *str){
   display_option_help_noopt("    coefficient.\n");
   display_option_help_noopt("1 - mixed radix digits of the coefficients times\n");
   display_option_help_noopt("    their common denominator, rational\n");
-  display_option_help_noopt("    reconstruction only for new denominators\n");
-  display_option_help_noopt("    (default).\n");
+  display_option_help_noopt("    reconstruction only for new denominators.\n");
   display_option_help_noopt("2 - the lifting of the multi-threaded version\n");
   display_option_help_noopt("    (F4 traces learned guided by a signature-\n");
   display_option_help_noopt("    based run, CRT and rational reconstruction\n");
   display_option_help_noopt("    or LLL, 31 or 52 bit primes, options\n");
-  display_option_help_noopt("    --gb-prime-bits, --local-threads).\n");
+  display_option_help_noopt("    --gb-prime-bits, --local-threads; default).\n");
   display_option_help(0, "random-seed", "SEED", "Random seed to initialize the pseudo-random\n");
   display_option_help_noopt("generator.\n");
   display_option_help_noopt("-1       - time(0) will be used (default).\n");
@@ -677,7 +676,7 @@ static void getoptions(
     case GB_LIFTING_OPTION:
       msolve_gb_lifting = strtol(optarg, NULL, 10);
       if (msolve_gb_lifting < 0 || msolve_gb_lifting > 2) {
-          msolve_gb_lifting = 1;
+          msolve_gb_lifting = 2;
       }
       break;
     /* Below is the template for the next long option with

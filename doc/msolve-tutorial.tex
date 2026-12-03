@@ -714,7 +714,9 @@ where \verb+<int>+ is
   learned by F4 selecting only the S-pairs which do not reduce to zero in a
   signature-based run.
 \end{itemize}
-The default is \verb+-1+, and \verb+1+ for Gr\"obner bases over the rationals.
+The default is \verb+-1+; for Gr\"obner bases over the rationals it is \verb+3+
+with the default lifting \verb+--gb-lifting 2+, and \verb+1+ with
+\verb+--gb-lifting 0+ or \verb+1+.
 The computed reduced Gr\"obner basis is the same as with F4.
 
 The signature-based F4 is only used for the grevlex order (not for
@@ -743,16 +745,22 @@ it is not available.
 \msolve computes the Gr\"obner basis modulo primes: the computation at a first
 prime learns a \emph{trace}, which is applied at further primes, unlucky primes
 being detected and skipped. The coefficients are lifted from the images by the
-Chinese remainder theorem and rational reconstruction and the result is
-verified. With the default \verb+--signature-f4 1+ the trace is the record of the
-signature-based run, which is replayed at the other primes: the rows reducing to
-zero are not computed again. The replay uses $31$ bit primes or, if the first
+Chinese remainder theorem and rational reconstruction, and each reconstructed
+polynomial is checked against its images at further primes (a probabilistic
+check, not a certificate that the result is a Gr\"obner basis). By default the
+trace is learned by F4 guided by a signature-based run: F4 only reduces the
+S-pairs whose lcms are lead terms of that run, so that it reduces few rows to
+zero, and its trace is cheaper to apply than the record of the signature-based
+run. With \verb+--gb-lifting 0+ or \verb+1+ and the default
+\verb+--signature-f4 1+ the trace is the record of the signature-based run,
+which is replayed at the other primes: the rows reducing to zero are not
+computed again. The replay uses $31$ bit primes or, if the first
 applications show that this pays off, $61$ bit primes, which need fewer primes.
 Where many primes are needed the signature-based trace is replaced by a trace
 learned by F4 guided by it, which is cheaper to apply; if the signature-based run
 hands over to F4, the trace is learned by F4 as usual. The value \verb+3+ always
-learns the trace by this guided F4 (costlier where the signature-based run is
-expensive, hence optional), \verb+0+ by plain F4.
+learns the trace by this guided F4, as the default lifting does (costlier where
+the signature-based run is expensive), \verb+0+ by plain F4.
 
 The lifting of the coefficients is chosen with
 \begin{tcolorbox}
@@ -761,11 +769,12 @@ The lifting of the coefficients is chosen with
   \end{verbatim}
 \end{tcolorbox}
 where \verb+0+ reconstructs each coefficient by the Chinese remainder theorem and
-rational reconstruction, and \verb+1+ (default) computes the mixed radix digits
+rational reconstruction, and \verb+1+ computes the mixed radix digits
 of the coefficients times their common denominator, so that a coefficient costs
 as many primes as it has bits, and uses rational reconstruction only for new
 denominators.
-The value \verb+2+ selects the lifting of the multi-threaded version of \msolve,
+The value \verb+2+ (default) selects the lifting of the multi-threaded version
+of \msolve,
 which is also used for strong Gr\"obner bases over the integers: by default the
 traces are learned by F4 guided by a signature-based run, as with
 \verb+--signature-f4 3+ (by plain F4 with \verb+0+ or \verb+-1+, by the

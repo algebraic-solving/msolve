@@ -2,8 +2,7 @@
 
 # Groebner bases over Q lifted from their images modulo primes by CRT
 # and rational reconstruction of each coefficient (--gb-lifting 0) must
-# be the same as with the default lifting by the mixed radix digits of
-# the coefficients.
+# be the same as with the other liftings.
 
 source test/diff/diff_source.sh
 

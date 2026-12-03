@@ -21,7 +21,7 @@ source test/diff/diff_source.sh
 
 $(pwd)/msolve -f input_files/$file.ms -o test/diff/$file.wide.res \
       --random-seed $seed \
-      --signature-f4 2 \
+      --signature-f4 2 --gb-lifting 1 \
       -g 2 -v 2 -t 1 > test/diff/$file.wide.log 2>&1
 if [ $? -gt 0 ]; then
     rm -f test/diff/$file.wide.res test/diff/$file.wide.log

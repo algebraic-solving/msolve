@@ -2920,9 +2920,11 @@ restart:
     int *bbad = (int *)calloc(nb, sizeof(int));
     double *bstf4 = (double *)calloc(nb, sizeof(double));
     int bpos = nb;
+#ifdef __GLIBC__
     /* number of polynomials lifted when the free memory was last returned
        to the system (see below) */
     int32_t trimmed = 0;
+#endif
     while(apply){
 
       if(bpos == nb){

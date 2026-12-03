@@ -560,6 +560,18 @@ int core_f4sat(
      * even so they are homogeneous. */
     update_basis_f4(ps, bs, bht, st, st->ngens);
 
+    /* a constant input generator spans the whole ring: no round and no
+     * saturation step are needed, the latter even fails on a basis
+     * without an element of positive degree */
+    for (i = 0; i < (int32_t)bs->lml; ++i) {
+        const exp_t * const ev = bht->ev[bs->hm[bs->lmps[i]][OFFSET]];
+        for (j = 0; j < (int32_t)bht->evl && ev[j] == 0; ++j);
+        if (j == (int32_t)bht->evl) {
+            ps->ld = 0;
+            break;
+        }
+    }
+
     /* let's start the f4 rounds,  we are done when no more spairs
      * are left in the pairset */
     print_round_information_header(VERBSTREAM, st);

@@ -337,6 +337,9 @@ AC_CONFIG_LINKS([
  input_files/f4sat-zero-input.ms:input_files/f4sat-zero-input.ms
  output_files/f4sat-zero-input.res:output_files/f4sat-zero-input.res
  test/diff/diff_f4sat-zero-input.sh:test/diff/diff_f4sat-zero-input.sh
+ input_files/f4sat-constant-input.ms:input_files/f4sat-constant-input.ms
+ output_files/f4sat-constant-input.res:output_files/f4sat-constant-input.res
+ test/diff/diff_f4sat-constant-input.sh:test/diff/diff_f4sat-constant-input.sh
  input_files/fekete-valdes-n5-qq.ms:input_files/fekete-valdes-n5-qq.ms
  output_files/fekete-valdes-n5-qq.P1.d0.p128.res:output_files/fekete-valdes-n5-qq.P1.d0.p128.res
  output_files/fekete-valdes-n5-qq.P1.d0.p1024.res:output_files/fekete-valdes-n5-qq.P1.d0.p1024.res

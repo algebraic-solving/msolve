@@ -65,6 +65,7 @@ checkdiff       = \
 			  test/diff/diff_f4sat-field-char.sh \
 			  test/diff/diff_f4sat-is-saturated-check.sh \
 			  test/diff/diff_f4sat-zero-input.sh \
+			  test/diff/diff_f4sat-constant-input.sh \
 			  test/diff/diff_fekete-valdes-n5-qq.sh \
 			  test/diff/diff_groebner-g2.sh \
 			  test/diff/diff_hankel-degenerate-16.sh \

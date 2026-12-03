@@ -572,8 +572,10 @@ static void copy_generators(
         memcpy(h[i], b, (unsigned long)(len + OFFSET) * sizeof(hm_t));
         const void *src  = md->ff_bits == 8 ? (const void *)bs->cf_8[ci]
             : md->ff_bits == 16 ? (const void *)bs->cf_16[ci]
+            : md->ff_bits == 64 ? (const void *)bs->cf_64[ci]
             : (const void *)bs->cf_32[ci];
-        const size_t sz  = md->ff_bits == 8 ? 1 : (md->ff_bits == 16 ? 2 : 4);
+        const size_t sz  = md->ff_bits == 8 ? 1 : (md->ff_bits == 16 ? 2
+                : (md->ff_bits == 64 ? 8 : 4));
         c[i] = malloc((unsigned long)len * sz);
         memcpy(c[i], src, (unsigned long)len * sz);
     }
@@ -602,6 +604,10 @@ static void restore_generators(
                 free(bs->cf_16[ci]);
                 bs->cf_16[ci] = NULL;
                 break;
+            case 64:
+                free(bs->cf_64[ci]);
+                bs->cf_64[ci] = NULL;
+                break;
             default:
                 free(bs->cf_32[ci]);
                 bs->cf_32[ci] = NULL;
@@ -619,6 +625,9 @@ static void restore_generators(
                 break;
             case 16:
                 bs->cf_16[i] = (cf16_t *)c[i];
+                break;
+            case 64:
+                bs->cf_64[i] = (cf64_t *)c[i];
                 break;
             default:
                 bs->cf_32[i] = (cf32_t *)c[i];

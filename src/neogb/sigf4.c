@@ -2692,7 +2692,7 @@ static int64_t sg_round(
             ne   += rows[i].r[LENGTH];
             nred += rows[i].reducer == 0;
         }
-        if (nred >= 1000 && 5 * ne >= (uint64_t)nr * nc) {
+        if (nred >= 1000 && 20 * ne >= 7 * (uint64_t)nr * nc) {
             for (i = 0; i < nr; ++i) {
                 free(rows[i].r);
             }

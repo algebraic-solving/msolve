@@ -89,7 +89,7 @@ is doing. Try this.
 
 `msolve` computes Groebner bases when the base field is either the field of rational numbers 
 or a prime field
-(characteristic should be less than 2^52; for characteristics of at least 2^31
+(characteristic should be less than 2^62; for characteristics of at least 2^31
 only Groebner bases can be computed), or GF(16) resp. GF(256), see below.
 It also computes Groebner bases in the boolean ring over GF(2), see below.
 

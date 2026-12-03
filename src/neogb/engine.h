@@ -84,13 +84,15 @@ bs_t *core_gba(
         );
 
 /* applies the trace md->tr at up to 8 primes below 2^31 at once, see
- * multi.c */
+ * multi.c; bit l of *und is set if the pass could not tell whether p[l]
+ * is good, the trace is then to be applied at p[l] alone */
 int core_f4_multi(
         bs_t *gbs,
         md_t *gmd,
         const uint64_t * const p,
         const len_t n,
-        bs_t **out
+        bs_t **out,
+        uint32_t *und
         );
 
 /* 1 if core_f4_multi() only reads the hash table of gbs, so that it can

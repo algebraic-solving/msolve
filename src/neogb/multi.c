@@ -30,8 +30,13 @@
  * instruction. All lanes share the supports of the basis elements, those
  * of the elements stored in the trace: a coefficient vanishing at one
  * prime is a zero entry of its lane. A lane whose new element has
- * another lead term, or a term outside of the stored support, is the one
- * of a bad prime and is dropped; the other lanes go on. */
+ * another lead term is the one of a bad prime and is dropped; the other
+ * lanes go on. A lane whose new element has a term outside of the stored
+ * support is dropped, too, but its prime is not taken as a bad one: the
+ * stored support comes from a single prime, at which a coefficient may
+ * vanish by chance, so that the support of the good primes is larger.
+ * Such primes are left to an application of the trace at that prime
+ * alone. */
 
 #define ML 8
 
@@ -43,6 +48,8 @@ struct ml_t
     uint64_t big[ML];   /* the largest multiple of p below 2^63 */
     uint64_t mu[ML];    /* floor(2^64 / p) for the reductions mod p */
     uint32_t act;       /* the lanes still alive */
+    uint32_t und;       /* the lanes dropped for a term outside of a
+                           stored support, see above */
     len_t ld;           /* basis elements */
     len_t sz;
     hm_t **hm;          /* the elements, COEFFS is the index of cf */
@@ -419,7 +426,8 @@ static int64_t ml_round(
                 np[i] = NULL;
                 const len_t bi = ml->ld;
                 /* the support of the element: the one stored in the trace
-                 * if there is one, lanes with terms outside of it are bad */
+                 * if there is one, lanes with terms outside of it are
+                 * dropped, see above */
                 const hm_t * const ref = bi < tr->bsz ? tr->bsp[bi] : NULL;
                 hm_t *er;
                 uint32_t *ec;
@@ -439,8 +447,10 @@ static int64_t ml_round(
                         if (q == rl) {
                             /* a term outside of the stored support */
                             for (l = 0; l < ML; ++l) {
-                                if (pc[(unsigned long)j*ML + l] != 0) {
+                                if ((ml->act >> l & 1)
+                                        && pc[(unsigned long)j*ML + l] != 0) {
                                     ml->act &= ~((uint32_t)1 << l);
+                                    ml->und |= (uint32_t)1 << l;
                                 }
                             }
                             q = 0;
@@ -705,7 +715,11 @@ static int ml_sig_rounds(
                 }
                 const hm_t * const g = lb[l]->hm[gi[i]];
                 if (!ml_place(cf, gs, g + OFFSET, lb[l]->cf_32[g[COEFFS]],
-                            g[LENGTH], l) || cf[l] != 1) {
+                            g[LENGTH], l)) {
+                    ml->act &= ~((uint32_t)1 << l);
+                    ml->und |= (uint32_t)1 << l;
+                }
+                else if (cf[l] != 1) {
                     ml->act &= ~((uint32_t)1 << l);
                 }
             }
@@ -766,8 +780,9 @@ static int ml_sig_rounds(
                 ok = 0;
                 break;
             }
-            /* the remainder in the columns of the run, lanes with terms
-             * elsewhere or without its lead term are bad */
+            /* the remainder in the columns of the run: lanes without its
+             * lead term are bad, lanes with terms elsewhere are dropped,
+             * see above */
             const hm_t * const ec = rd->ec[nn];
             const len_t el = ec[0];
             uint32_t *ncf = (uint32_t *)calloc((unsigned long)el * ML + 1, sizeof(uint32_t));
@@ -779,7 +794,11 @@ static int ml_sig_rounds(
                 for (k = 0; k < nrem; ++k) {
                     c[k] = rv[(unsigned long)k*ML + l];
                 }
-                if (!ml_place(ncf, ec, rc, c, nrem, l) || ncf[l] == 0) {
+                if (!ml_place(ncf, ec, rc, c, nrem, l)) {
+                    ml->act &= ~((uint32_t)1 << l);
+                    ml->und |= (uint32_t)1 << l;
+                }
+                else if (ncf[l] == 0) {
                     ml->act &= ~((uint32_t)1 << l);
                 }
             }
@@ -856,17 +875,22 @@ int core_f4_multi_read_only(
 /* Applies the trace gmd->tr at the primes p[0], ..., p[n-1] < 2^31,
  * n <= ML, in one pass, see above. All matrices of the trace must be
  * stored, as after its first application. out[l] gets the reduced basis
- * modulo p[l], or NULL if p[l] is a bad prime. Returns 0 if the trace
- * cannot be applied this way, then out is not set. */
+ * modulo p[l], or NULL if p[l] is a bad prime or if the pass could not
+ * tell: then bit l of *und is set, and the trace is to be applied at p[l]
+ * alone. Returns 0 if the trace cannot be applied this way, then out is
+ * not set and *und is 0. */
 int core_f4_multi(
         bs_t *gbs,
         md_t *gmd,
         const uint64_t * const p,
         const len_t n,
-        bs_t **out
+        bs_t **out,
+        uint32_t *und
         )
 {
     len_t i, j, l, r;
+
+    *und = 0;
 
     trace_t *tr = gmd->tr;
     if (tr == NULL || (tr->sgr == NULL && tr->ech) || !tr->fin
@@ -923,6 +947,7 @@ int core_f4_multi(
         }
         free(ml.hm);
         free(ml.cf);
+        *und = ml.und & (((uint32_t)1 << n) - 1);
         /* the trace applies, bad lanes or not */
         return 1;
     }
@@ -999,5 +1024,6 @@ int core_f4_multi(
     }
     free(ml.hm);
     free(ml.cf);
+    *und = ml.und & (((uint32_t)1 << n) - 1);
     return 1;
 }

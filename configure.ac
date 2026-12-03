@@ -595,6 +595,9 @@ AC_CONFIG_LINKS([
  test/diff/diff_guided-learning-qq.sh:test/diff/diff_guided-learning-qq.sh
  test/diff/diff_kat7-qq-wide.sh:test/diff/diff_kat7-qq-wide.sh
  test/diff/diff_multi-primes-qq.sh:test/diff/diff_multi-primes-qq.sh
+ test/diff/diff_multi-primes-support-qq.sh:test/diff/diff_multi-primes-support-qq.sh
+ input_files/multi-primes-support-qq.ms:input_files/multi-primes-support-qq.ms
+ output_files/multi-primes-support-qq.res:output_files/multi-primes-support-qq.res
  test/diff/diff_threads-qq.sh:test/diff/diff_threads-qq.sh
  test/diff/diff_trace-cache-compressed-qq.sh:test/diff/diff_trace-cache-compressed-qq.sh
  test/diff/diff_zero-coefficients-p7.sh:test/diff/diff_zero-coefficients-p7.sh

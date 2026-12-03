@@ -1149,25 +1149,30 @@ static int apply_in_parallel(bs_t *bs_qq, md_t *st, const uint64_t *p,
   n primes in all. So the pass is timed under the same load as the
   batches of single primes. The bases go to out, the time of the pass to
   tp, -1 if it is not possible, then the bases of the single primes and
-  their primes are moved to the front of out and p. The mean time of
-  the single primes goes to ts. Returns the number of bases in out.
+  their primes are moved to the front of out and p. The primes of the
+  pass to be applied alone, see core_f4_multi(), go to und. The mean time
+  of the single primes goes to ts. Returns the number of bases in out.
  */
 static int trial_pass(bs_t *bs_qq, md_t *st, uint64_t *p, const int n,
-                      const int nthrds, bs_t **out, double *tp, double *ts){
+                      const int nthrds, bs_t **out, double *tp, double *ts,
+                      uint32_t *und){
   st->info_level  = 0;
   st->f4_qq_round = 2;
   st->share_ht    = 0;
+  *und = 0;
   int ok = 0, pdone = 0, next = MULTI_PRIMES, ns = 0;
   double sum = 0, tpass = -1;
   const double t0 = realtime();
 #pragma omp parallel num_threads(nthrds)
   {
     if(omp_get_thread_num() == 0){
-      const int r = core_f4_multi(bs_qq, st, p, MULTI_PRIMES, out);
+      uint32_t u = 0;
+      const int r = core_f4_multi(bs_qq, st, p, MULTI_PRIMES, out, &u);
       const double te = realtime();
 #pragma omp critical(trial_pass)
       {
         ok    = r;
+        *und  = u;
         tpass = te - t0;
         pdone = 1;
       }
@@ -2767,6 +2772,9 @@ restart:
     const int qsz = par > 1 ? par * MULTI_PRIMES : MULTI_PRIMES;
     bs_t **mbs    = (bs_t **)calloc((size_t)qsz, sizeof(bs_t *));
     uint64_t *mpr = (uint64_t *)calloc((size_t)qsz, sizeof(uint64_t));
+    /* the primes of the queue a pass could not tell good or bad, see
+       core_f4_multi(): the trace is applied at each of them alone */
+    int8_t *mun   = (int8_t *)calloc((size_t)qsz, sizeof(int8_t));
     int mld = 0, mnx = 0;
     /* the time of such a pass, -1 before the first one, whether passes
        are not possible, and the primes used so far, in units of ~31-bit
@@ -2880,9 +2888,14 @@ restart:
         }
         if(tppass < 0 && !force){
           double tp, ts;
+          uint32_t und;
           st->nthrds = 1;
-          const int na = trial_pass(bs, st, mpr, np, par, mbs, &tp, &ts);
+          const int na = trial_pass(bs, st, mpr, np, par, mbs, &tp, &ts,
+                                    &und);
           st->nthrds = par;
+          for(int l = 0; l < MULTI_PRIMES; l++){
+            mun[l] = und >> l & 1;
+          }
           if(info_level > 1 && tp >= 0){
             fprintf(VERBSTREAM, "(x1x%d)", MULTI_PRIMES);
           }
@@ -2893,7 +2906,10 @@ restart:
           if(ts > 0){
             ubatch = ts;
           }
-          if(tp < 0 || ts <= 0 || tp >= 0.6 * MULTI_PRIMES * ts){
+          /* passes are not taken either if most primes of the pass
+             are left to single applications */
+          if(tp < 0 || ts <= 0 || tp >= 0.6 * MULTI_PRIMES * ts
+             || __builtin_popcount(und) > MULTI_PRIMES / 2){
             mpar_off = 1;
           }
           mld = na;
@@ -2901,16 +2917,27 @@ restart:
         }
         else{
           int ok = 1;
+          uint32_t *und = (uint32_t *)calloc((size_t)par, sizeof(uint32_t));
           const double t0 = realtime();
 #pragma omp parallel for num_threads(par) schedule(static, 1) reduction(min:ok)
           for(int l = 0; l < par; l++){
             ok = core_f4_multi(bs, st, mpr + l * MULTI_PRIMES, MULTI_PRIMES,
-                               mbs + l * MULTI_PRIMES);
+                               mbs + l * MULTI_PRIMES, und + l);
           }
           if(ok){
             tppass = realtime() - t0;
             if(info_level > 1){
               fprintf(VERBSTREAM, "(x%dx%d)", par, MULTI_PRIMES);
+            }
+            int nun = 0;
+            for(int l = 0; l < np; l++){
+              mun[l] = und[l / MULTI_PRIMES] >> (l % MULTI_PRIMES) & 1;
+              nun += mun[l];
+            }
+            /* no more passes if most of their primes are left to single
+               applications */
+            if(nun > np / 2){
+              mpar_off = 1;
             }
             mld = np;
             mnx = 0;
@@ -2921,6 +2948,7 @@ restart:
             mpar_off = 1;
             mpar_now = 0;
           }
+          free(und);
         }
       }
       if(mpar_now){
@@ -3135,9 +3163,18 @@ restart:
             mpr[l] = q;
           }
           const double t0 = realtime();
-          if(core_f4_multi(bs, st, mpr, MULTI_PRIMES, mbs)){
+          uint32_t und;
+          if(core_f4_multi(bs, st, mpr, MULTI_PRIMES, mbs, &und)){
             if(info_level > 1){
               fprintf(VERBSTREAM, "(x%d)", MULTI_PRIMES);
+            }
+            for(int l = 0; l < MULTI_PRIMES; l++){
+              mun[l] = und >> l & 1;
+            }
+            /* no more passes if most of their primes are left to single
+               applications */
+            if(__builtin_popcount(und) > MULTI_PRIMES / 2){
+              multi_off = 1;
             }
             tpass = realtime() - t0;
             if(!relearned){
@@ -3165,8 +3202,12 @@ restart:
       }
 
       const double tapp = realtime();
-      const int pre = mnx < mld;
-      const uint64_t afc = pre ? mpr[mnx]
+      const int queued_now = mnx < mld;
+      /* a prime of a pass that it could not tell good or bad is applied
+         alone */
+      const int alone = queued_now && mbs[mnx] == NULL && mun[mnx];
+      const int pre = queued_now && !alone;
+      const uint64_t afc = queued_now ? mpr[mnx]
         : (wide_walk && !multi_now ? prime64 : (uint64_t)prime);
       r31 += afc > UINT32_MAX ? (double)(63 - __builtin_clzll(afc)) / 30 : 1;
       gb_modular_trace_application((*modgbsp), msd->mgb,
@@ -3179,10 +3220,11 @@ restart:
                                    afc,
                                    dlift->S, &stf4, msd->bad_primes,
                                    pre, pre ? mbs[mnx] : NULL);
-      if(pre){
+      if(queued_now){
+        mun[mnx]   = 0;
         mbs[mnx++] = NULL;
       }
-      else if(!relearned){
+      if(!pre && !relearned){
         tsig += realtime() - tapp;
       }
       if(probe < 3){
@@ -3282,6 +3324,7 @@ restart:
         }
         free(mbs);
         free(mpr);
+        free(mun);
         /* return gl_core_groebner_qq(modgbsp, bs, msd, st, errp, fc, print_gb); */
         goto restart;
 
@@ -3340,6 +3383,7 @@ restart:
     }
     free(mbs);
     free(mpr);
+    free(mun);
     if (info_level){
       fprintf(VERBSTREAM, " \n-------------------------------------------------\
 -----------------------------------------------------\n");

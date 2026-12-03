@@ -3932,6 +3932,10 @@ int msolve_trace_qq(mpz_param_t *mpz_paramp,
           if (split) {
             split_data_clear(&sp);
           }
+          /* the caller starts again with another initial prime, which
+           * initializes the parametrization again */
+          mpz_param_clear(*mpz_paramp);
+          mpz_param_init(*mpz_paramp);
           return -4;
         }
       }

@@ -326,6 +326,7 @@ static len_t zz_equal_lcm_criterion(
 /* the splitting of a degree over GF(2) */
 #define GF2_SPLIT_LEAST 4096
 #define GF2_SPLIT_TAKE  512
+#define GFP_SPLIT_LEAST 2048
 
 /* selection of spairs, at the moment only selection
 by minial degree of the spairs is supported
@@ -448,8 +449,12 @@ static int32_t select_spairs_by_minimal_degree(
     /* if we stopped due to maximal selection size we still get the following
      * pairs of the same lcm in this matrix */
     len_t msel = (len_t)md->mnsel;
-    if (md->mnsel == 2147483647 && md->fc == 2 && md->nev == 0
+    const int odd = (md->fc & (md->fc - 1)) != 0;
+    if (md->mnsel == 2147483647 && (md->fc == 2 || (odd
+            && md->trace_level == NO_TRACER && md->zz == 0
+            && md->ff_bits >= 8 && md->ff_bits <= 32)) && md->nev == 0
             && bs->ht->mo == 0 && !bs->ht->boolean) {
+        const len_t least = odd ? GFP_SPLIT_LEAST : GF2_SPLIT_LEAST;
         /* Over GF(2) a degree with more than GF2_SPLIT_LEAST pairs is
          * reduced in pieces of the GF2_SPLIT_TAKE pairs of least lcms, the
          * other pairs stay in the pair set, where the new elements may
@@ -475,7 +480,8 @@ static int32_t select_spairs_by_minimal_degree(
                     break;
                 }
             }
-            md->split_cont = 2 * (int32_t)nn < md->split_sel || fell;
+            md->split_cont = (2 * (int32_t)nn < md->split_sel || fell)
+                && !odd;
             md->split_pend = 0;
         }
         /* no pair of the degree split before is left */
@@ -493,7 +499,7 @@ static int32_t select_spairs_by_minimal_degree(
                     md->split_closed = mdeg;
                     md->split_deg    = 0;
                 }
-            } else if (md->split_deg == 0 && npd > GF2_SPLIT_LEAST) {
+            } else if (md->split_deg == 0 && npd > least) {
                 split = 1;
             }
         }

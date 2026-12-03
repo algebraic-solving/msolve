@@ -766,14 +766,16 @@ of the coefficients times their common denominator, so that a coefficient costs
 as many primes as it has bits, and uses rational reconstruction only for new
 denominators.
 The value \verb+2+ selects the lifting of the multi-threaded version of \msolve,
-which is also used for strong Gr\"obner bases over the integers: the traces are
-learned by F4 (not by the signature-based F4, unless \verb+--signature-f4+ asks
-for it), the coefficients are reconstructed by the Chinese remainder theorem and
-rational reconstruction, or by LLL for the coefficients missed by the witness
-denominators, with primes of $31$ or $52$ bits (option \verb+--gb-prime-bits+),
-and the primes of a batch can be applied on threads of their own (option
-\verb+--local-threads+). These two options are only known to this lifting, which
-is used whenever one of them is given. All values give the same Gr\"obner basis.
+which is also used for strong Gr\"obner bases over the integers: by default the
+traces are learned by F4 guided by a signature-based run, as with
+\verb+--signature-f4 3+ (by plain F4 with \verb+0+ or \verb+-1+, by the
+signature-based F4 with \verb+1+ or \verb+2+), the coefficients are
+reconstructed by the Chinese remainder theorem and rational reconstruction,
+or by LLL for the coefficients missed by the witness denominators, with primes
+of $31$ or $52$ bits (option \verb+--gb-prime-bits+), and the primes of a batch
+can be applied on threads of their own (option \verb+--local-threads+). These
+two options are only known to this lifting, which is used whenever one of them
+is given. All values give the same Gr\"obner basis.
 
 \paragraph{Linear algebra.}
 The flag \verb+-l <int>+ selects the linear algebra over prime fields: \verb+1+

@@ -233,8 +233,9 @@ coefficients times their common denominator, so that a coefficient costs as
 many primes as it has bits, and uses rational reconstruction only for new
 denominators. `GBL=2` selects the lifting of the multi-threaded version of
 `msolve`, which is also used for the strong Groebner bases over the integers:
-the traces are learned by F4 (the signature-based F4 is not used for them
-unless `--signature-f4` asks for it), the coefficients are reconstructed by
+by default the traces are learned by F4 guided by a signature-based run, as
+with `--signature-f4 3` (by plain F4 with `--signature-f4 0` or `-1`, by the
+signature-based F4 with `1` or `2`), the coefficients are reconstructed by
 CRT and rational reconstruction, or by LLL for the coefficients missed by the
 witness denominators, with primes of 31 or 52 bits (`--gb-prime-bits`), and
 the primes of a batch can be applied on threads of their own

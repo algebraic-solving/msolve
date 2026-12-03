@@ -1026,7 +1026,20 @@ static int32_t gb_modular_trace_learning(gb_modpoly_t modgbs,
     bs_t *bs = NULL;
     int32_t err     = 0;
     st->f4_qq_round = 1;
-    bs = core_gba(bs_qq, st, &err, fc);
+    if ((neogb_sig_f4 == SIG_F4_DEFAULT
+         || (msolve_guided_learning && neogb_sig_f4 == -1))
+        && st->trace_level == NO_TRACER
+        && st->laopt < 40 && st->reduce_gb == 1 && st->nev == 0
+        && st->mo == 0 && !bs_qq->ht->boolean
+        && fc > ((uint64_t)1 << 16) && fc < ((uint64_t)1 << 31)) {
+        /* by default the trace is learned by F4 guided by a
+           signature-based run, see guided_trace_learning(): F4 then
+           reduces few rows to zero, and its trace is applied as any trace
+           of F4 */
+        bs = guided_trace_learning(bs_qq, st, (int32_t)fc, info_level, &err);
+    } else {
+        bs = core_gba(bs_qq, st, &err, fc);
+    }
     /* over the integers a lead coefficient other than +-1 ends the
      * modular computation, see st->zz_unit */
     if (st->zz_nonunit != 0) {

@@ -294,8 +294,9 @@ static inline void display_help(char *str){
   display_option_help_noopt("     learned by F4 selecting the S-pairs which\n");
   display_option_help_noopt("     do not reduce to zero in a signature-based\n");
   display_option_help_noopt("     run.\n");
-  display_option_help_noopt("By default as -1, and as 1 for Groebner bases over\n");
-  display_option_help_noopt("the rationals (option -g).\n");
+  display_option_help_noopt("By default as -1; for Groebner bases over the\n");
+  display_option_help_noopt("rationals (option -g) as 1 with --gb-lifting 0\n");
+  display_option_help_noopt("or 1, as 3 with --gb-lifting 2.\n");
   display_option_help(0, "gb-lifting", "GBL", "Lifting of Groebner bases over the rationals\n");
   display_option_help_noopt("from their images modulo primes.\n");
   display_option_help_noopt("0 - CRT and rational reconstruction of each\n");
@@ -305,10 +306,10 @@ static inline void display_help(char *str){
   display_option_help_noopt("    reconstruction only for new denominators\n");
   display_option_help_noopt("    (default).\n");
   display_option_help_noopt("2 - the lifting of the multi-threaded version\n");
-  display_option_help_noopt("    (traces and primes as before the signature-\n");
-  display_option_help_noopt("    based F4: plain F4 traces, CRT and rational\n");
-  display_option_help_noopt("    reconstruction or LLL, 31 or 52 bit primes,\n");
-  display_option_help_noopt("    options --gb-prime-bits, --local-threads).\n");
+  display_option_help_noopt("    (F4 traces learned guided by a signature-\n");
+  display_option_help_noopt("    based run, CRT and rational reconstruction\n");
+  display_option_help_noopt("    or LLL, 31 or 52 bit primes, options\n");
+  display_option_help_noopt("    --gb-prime-bits, --local-threads).\n");
   display_option_help(0, "random-seed", "SEED", "Random seed to initialize the pseudo-random\n");
   display_option_help_noopt("generator.\n");
   display_option_help_noopt("-1       - time(0) will be used (default).\n");

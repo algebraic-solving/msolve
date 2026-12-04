@@ -3045,12 +3045,13 @@ restart:
        GB_PASS_PRIMES, are taken after a trial pass following the batch
        GB_PASS_TRIAL_BATCH of single primes; a batch then holds
        GB_PASS_PRIMES primes per thread, the batch of the trial nb +
-       GB_PASS_PRIMES. Only traces learned by F4 are applied this way. */
+       GB_PASS_PRIMES. Only traces learned by F4 are applied this way;
+       for an elimination order computed via the DRL Groebner basis, both
+       traces, see core_f4_multi(). */
     const int bmax = nb * (GB_PASS_PRIMES + 1);
     int passes = 0;
     int pass_trial = msolve_multi_primes && fc == 0 && lthrds == 1
-      && st->nev == 0 && st->zz_unit == 0
-      && st->tr != NULL && st->tr->sgr == NULL;
+      && st->zz_unit == 0 && core_f4_multi_learned(st);
     /* the last prime of pbits bits taken, and the last one of 31 bits of
        the passes where pbits is 52 */
     uint64_t gcur = prime;

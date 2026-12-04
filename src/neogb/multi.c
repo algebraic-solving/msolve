@@ -1023,6 +1023,27 @@ static void ml_lane_bases(
     }
 }
 
+/* 1 if all matrices of the trace tr of F4 are stored, as needed by the
+ * passes */
+static int ml_trace_stored(
+        const trace_t * const tr
+        )
+{
+    len_t r;
+
+    if (tr == NULL || tr->sgr != NULL || tr->ech || !tr->fin
+            || tr->tc == NULL) {
+        return 0;
+    }
+    for (r = 0; r <= tr->ltd; ++r) {
+        const tc_t * const tc = __atomic_load_n(tr->tc + r, __ATOMIC_ACQUIRE);
+        if (tc == NULL) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* 1 if the positions of the columns of all matrices of the trace tr in
  * the hash table they are applied on are stored, see
  * core_f4_multi_read_only() */
@@ -1044,15 +1065,167 @@ static int ml_trace_read_only(
     return 1;
 }
 
+/* Over the rationals a Groebner basis w.r.t. an elimination order may be
+ * computed via the DRL one, see core_f4_elim_via_drl(): a trace of F4
+ * computes the DRL Groebner basis, whose elements w.r.t. the elimination
+ * order are the input generators of a second trace. A pass applies both
+ * at the primes of the lanes of ml: the reduced DRL basis of the first
+ * trace is written w.r.t. the elimination order for all lanes at once,
+ * then the second trace is applied to it. core_f4_elim_via_drl() rejects
+ * a prime whose DRL basis has not the support of the one of the first
+ * prime: a lane with a vanishing coefficient in the DRL basis is left to
+ * an application of the traces at its prime alone, as all lanes are if
+ * the support of the DRL basis differs. Returns the number of reduced
+ * elements as ml_f4_rounds(). */
+static int64_t ml_elim_via_drl(
+        ml_t *ml,
+        const bs_t * const gbs,
+        const md_t * const gmd,
+        hm_t ***finp,
+        uint32_t ***fcfp
+        )
+{
+    len_t i, j, l;
+
+    *finp = NULL;
+    *fcfp = NULL;
+
+    const md_t * const dmd  = gmd->drl_md;
+    const md_t * const emd  = gmd->elim_md;
+    const trace_t * const dtr = dmd->tr;
+    const trace_t * const etr = emd->tr;
+    const bs_t * const dbs  = gmd->drl_bs;
+
+    /* the DRL Groebner basis */
+    const len_t dng = (len_t)dmd->ngens;
+    hm_t **dfin    = NULL;
+    uint32_t **dfc = NULL;
+    ml_alloc_elements(ml, dtr, dng);
+    ml_inputs_qq(ml, dbs, dng);
+    ml_permute_inputs(ml, dtr, dng);
+    const int64_t dnf = ml_f4_rounds(ml, dtr, dbs->ht, &dfin, &dfc);
+    ml_free_elements(ml);
+    if (dnf < 0) {
+        ml_free_final(dfin, dfc, dnf);
+        return -1;
+    }
+
+    /* the lanes whose DRL basis has a vanishing coefficient */
+    for (i = 0; i < (len_t)dnf; ++i) {
+        const len_t len = dfin[i][LENGTH];
+        for (j = 0; j < len; ++j) {
+            for (l = 0; l < ML; ++l) {
+                if ((ml->act >> l & 1)
+                        && dfc[i][(unsigned long)j*ML + l] == 0) {
+                    ml->act &= ~((uint32_t)1 << l);
+                    ml->und |= (uint32_t)1 << l;
+                }
+            }
+        }
+    }
+
+    /* the elements of the DRL basis w.r.t. the elimination order, as in
+     * core_f4_elim_via_drl(): the terms are only looked up in the hash
+     * table of gbs, the coefficients of the copy are the positions of
+     * the terms in the elements of the DRL basis */
+    bs_t src;
+    memset(&src, 0, sizeof(bs_t));
+    src.ht    = dbs->ht;
+    src.hm    = dfin;
+    src.ld    = (len_t)dnf;
+    src.cf_32 = (cf32_t **)malloc((unsigned long)dnf * sizeof(cf32_t *));
+    bl_t *idx = (bl_t *)malloc((unsigned long)dnf * sizeof(bl_t));
+    for (i = 0; i < (len_t)dnf; ++i) {
+        const len_t len = dfin[i][LENGTH];
+        dfin[i][COEFFS] = i;
+        src.cf_32[i] = (cf32_t *)malloc((unsigned long)(len + 1) * sizeof(cf32_t));
+        for (j = 0; j < len; ++j) {
+            src.cf_32[i][j] = j;
+        }
+        idx[i] = i;
+    }
+    md_t tmd    = *emd;
+    tmd.ff_bits = 32;
+    bs_t *ebs   = initialize_basis(&tmd, gbs->ht);
+    int ok = ml->act != 0 && copy_basis_to_other_order(ebs, &src, idx,
+            (len_t)dnf, gmd->nev, &tmd, 1);
+    if (ok) {
+        sort_r(ebs->hm, (unsigned long)ebs->ld, sizeof(hm_t *),
+                initial_input_cmp, ebs->ht);
+        ok = ebs->ld == (len_t)emd->ngens && same_supports(ebs, gmd->elim_bs);
+    }
+
+    int64_t nf = -1;
+    if (!ok) {
+        /* left to the applications at the primes alone, see above */
+        ml->und |= ml->act;
+        ml->act  = 0;
+    } else {
+        /* the input generators of the elimination step, monic in each
+         * lane; as in core_f4_elim_via_drl() the coefficients of the
+         * element hm[i] are those of the element hm[i][COEFFS] of the
+         * DRL basis */
+        const len_t eng = (len_t)emd->ngens;
+        ml_alloc_elements(ml, etr, eng);
+        for (i = 0; i < eng; ++i) {
+            const hm_t * const h = ebs->hm[i];
+            const len_t len = h[LENGTH];
+            const len_t k   = h[COEFFS];
+            const cf32_t * const pos = ebs->cf_32[k];
+            ml->hm[i] = (hm_t *)malloc((unsigned long)(len + OFFSET) * sizeof(hm_t));
+            memcpy(ml->hm[i], h, (unsigned long)(len + OFFSET) * sizeof(hm_t));
+            uint32_t *cf = (uint32_t *)malloc((unsigned long)(len + 1) * ML * sizeof(uint32_t));
+            for (j = 0; j < len; ++j) {
+                memcpy(cf + (unsigned long)j * ML, dfc[k] + (unsigned long)pos[j] * ML,
+                        ML * sizeof(uint32_t));
+            }
+            ml_normalize(ml, cf, len);
+            ml->cf[k] = cf;
+        }
+        ml->ld = eng;
+        ml_permute_inputs(ml, etr, eng);
+        nf = ml_f4_rounds(ml, etr, gbs->ht, finp, fcfp);
+        ml_free_elements(ml);
+    }
+
+    free_basis_without_hash_table(&ebs);
+    for (i = 0; i < (len_t)dnf; ++i) {
+        free(src.cf_32[i]);
+    }
+    free(src.cf_32);
+    free(idx);
+    ml_free_final(dfin, dfc, dnf);
+    return nf;
+}
+
+/* 1 if both traces of a computation via the DRL Groebner basis, see
+ * ml_elim_via_drl(), can be applied by a pass */
+static int ml_elim_via_drl_stored(
+        const md_t * const gmd
+        )
+{
+    return gmd->drl_md != NULL && gmd->elim_md != NULL
+        && gmd->drl_bs != NULL && gmd->elim_bs != NULL
+        && ml_trace_stored(gmd->drl_md->tr)
+        && ml_trace_stored(gmd->elim_md->tr);
+}
+
 /* A trace of F4 is applied without new monomials in the hash table
  * once the positions of the columns of all its matrices in it are known,
  * as after an application on that hash table, see ml_round(). A trace of
  * a signature-based run reduces the input generators first, which works
- * on that hash table, too. */
+ * on that hash table, too. Via the DRL Groebner basis, see
+ * ml_elim_via_drl(), both traces are applied this way, the conversion
+ * between the orders only looks the terms up. */
 int core_f4_multi_read_only(
         const md_t * const gmd
         )
 {
+    if (use_drl_for_elimination(gmd)) {
+        return gmd->drl_md != NULL && gmd->elim_md != NULL
+            && ml_trace_read_only(gmd->drl_md->tr)
+            && ml_trace_read_only(gmd->elim_md->tr);
+    }
     const trace_t * const tr = gmd->tr;
     if (tr == NULL || tr->sgr != NULL) {
         return 0;
@@ -1060,9 +1233,26 @@ int core_f4_multi_read_only(
     return ml_trace_read_only(tr);
 }
 
+/* 1 if the traces learned for gmd are traces of F4, which the passes of
+ * core_f4_multi() apply once all their matrices are stored, see
+ * core_f4_multi() */
+int core_f4_multi_learned(
+        const md_t * const gmd
+        )
+{
+    if (use_drl_for_elimination(gmd)) {
+        return gmd->drl_md != NULL && gmd->elim_md != NULL
+            && gmd->drl_md->tr != NULL && gmd->drl_md->tr->sgr == NULL
+            && gmd->elim_md->tr != NULL && gmd->elim_md->tr->sgr == NULL;
+    }
+    return gmd->tr != NULL && gmd->tr->sgr == NULL;
+}
+
 /* Applies the trace gmd->tr at the primes p[0], ..., p[n-1] < 2^31,
- * n <= ML, in one pass, see above. All matrices of the trace must be
- * stored, as after its first application. out[l] gets the reduced basis modulo p[l], or NULL if p[l]
+ * n <= ML, in one pass, see above, or both traces of a computation via
+ * the DRL Groebner basis for an elimination order, see ml_elim_via_drl().
+ * All matrices of the traces must be stored, as after their first
+ * application. out[l] gets the reduced basis modulo p[l], or NULL if p[l]
  * is a bad prime or if the pass could not tell: then bit l of *und is
  * set, and the trace is to be applied at p[l] alone. Returns 0 if the
  * trace cannot be applied this way, then out is not set and *und is 0. */
@@ -1079,10 +1269,30 @@ int core_f4_multi(
 
     *und = 0;
 
+    if (use_drl_for_elimination(gmd)) {
+        if (n == 0 || n > ML || gbs->ht->boolean
+                || !ml_elim_via_drl_stored(gmd)) {
+            return 0;
+        }
+        for (l = 0; l < n; ++l) {
+            if (p[l] >= ((uint64_t)1 << 31)) {
+                return 0;
+            }
+        }
+        ml_t ml;
+        ml_init(&ml, p, n);
+        hm_t **fin    = NULL;
+        uint32_t **fc = NULL;
+        const int64_t nf = ml_elim_via_drl(&ml, gbs, gmd, &fin, &fc);
+        ml_lane_bases(&ml, fin, fc, nf, n, gbs->ht, out);
+        ml_free_final(fin, fc, nf);
+        *und = ml.und & (((uint32_t)1 << n) - 1);
+        return 1;
+    }
+
     trace_t *tr = gmd->tr;
     if (tr == NULL || (tr->sgr == NULL && tr->ech) || !tr->fin
-            || tr->tc == NULL || n == 0 || n > ML || gbs->ht->boolean
-            || gmd->nev > 0) {
+            || tr->tc == NULL || n == 0 || n > ML || gbs->ht->boolean) {
         return 0;
     }
     for (r = 0; r <= tr->ltd; ++r) {
@@ -1133,7 +1343,8 @@ int core_f4_multi(
     }
 
     /* the input generators, monic in each lane, in the order of the
-     * trace */
+     * trace; with an elimination order computed without the DRL Groebner
+     * basis the trace is applied as for DRL */
     const len_t ng = (len_t)gmd->ngens;
     ml_alloc_elements(&ml, tr, ng);
     ml_inputs_qq(&ml, gbs, ng);

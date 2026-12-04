@@ -16,21 +16,22 @@ source test/diff/diff_source.sh
 # seed is fixed since the trap depends on the primes (those of rand() of
 # the GNU C library); the output does not depend on them.
 code=1
-for t in 1 2; do
-    $(pwd)/msolve -f input_files/$file.ms -o test/diff/$file.res \
-          -P 2 -L 1 --random-seed 7 -t $t
-    if [ $? -gt 0 ]; then
-        rm -f test/diff/$file.res
-        print_exit $code
-    fi
+for L in 0 1; do
+    for t in 1 2; do
+        $(pwd)/msolve -f input_files/$file.ms -o test/diff/$file.$code.res \
+              -P 2 -L 1 --random-seed 7 -t $t
+        if [ $? -gt 0 ]; then
+            print_exit $code
+        fi
 
-    diff test/diff/$file.res output_files/$file.res
-    if [ $? -gt 0 ]; then
-        rm -f test/diff/$file.res
-        print_exit $((code + 1))
-    fi
-    rm -f test/diff/$file.res
-    code=$((code + 2))
+        diff test/diff/$file.$code.res output_files/$file.P2.res
+        if [ $? -gt 0 ]; then
+            print_exit $((code + 1))
+        fi
+        rm -f test/diff/$file.$code.res
+        code=$((code + 2))
+    done
+    code=81
 done
 
 normal_exit

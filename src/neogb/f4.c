@@ -2777,6 +2777,8 @@ static bs_t *run_f4(
                     : md->round_base);
         }
         done = preprocessing(mat, bs, md);
+        /* no pair is left: there is no round to print the times of */
+        const int no_round = done;
         if (md->deadline_hit) {
             /* the matrix grows past the bound on the row work: the run is
              * given up, its rows are not used */
@@ -2851,7 +2853,9 @@ static bs_t *run_f4(
             }
         }
 
-        print_round_timings(VERBSTREAM, md, rrt, crt);
+        if (!no_round) {
+            print_round_timings(VERBSTREAM, md, rrt, crt);
+        }
     }
     if (md->zz_nonunit != 0) {
         /* rd is not counted when the trace is applied: the trace keeps

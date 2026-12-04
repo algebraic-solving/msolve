@@ -1457,7 +1457,7 @@ static int fglm_classic_learn(sp_multimatfglm_t *Mt, const int ord,
                         curvar);
             }
             fprintf(VERBSTREAM,
-                    "%16lu new           ",npols);
+                    "%16llu new           ",(unsigned long long)npols);
             fprintf (VERBSTREAM, "%15.2f | %-13.2f\n",rt,ct);
             fflush(VERBSTREAM);
         }
@@ -1720,7 +1720,7 @@ static int fglm_classic_learn(sp_multimatfglm_t *Mt, const int ord,
                   "variable %3d                            ", curvar);
       }
       fprintf(VERBSTREAM,
-              "%16lu new           ",npols);
+              "%16llu new           ",(unsigned long long)npols);
       fprintf (VERBSTREAM, "%15.2f | %-13.2f\n",rt,ct);
       fflush(VERBSTREAM);
   }

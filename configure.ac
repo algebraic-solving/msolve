@@ -401,10 +401,10 @@ AC_CONFIG_LINKS([
  output_files/kat8-qq-truncate.res:output_files/kat8-qq-truncate.res
  test/diff/diff_kat8-qq-truncate.sh:test/diff/diff_kat8-qq-truncate.sh
  input_files/kat8-qq-trapped-1st-prime.ms:input_files/kat8-qq-trapped-1st-prime.ms
- output_files/kat8-qq-trapped-1st-prime.res:output_files/kat8-qq-trapped-1st-prime.res
+ output_files/kat8-qq-trapped-1st-prime.P2.res:output_files/kat8-qq-trapped-1st-prime.P2.res
  test/diff/diff_kat8-qq-trapped-1st-prime.sh:test/diff/diff_kat8-qq-trapped-1st-prime.sh
  input_files/kat8-qq-trapped-L.ms:input_files/kat8-qq-trapped-L.ms
- output_files/kat8-qq-trapped-L.res:output_files/kat8-qq-trapped-L.res
+ output_files/kat8-qq-trapped-L.P2.res:output_files/kat8-qq-trapped-L.P2.res
  test/diff/diff_kat8-qq-trapped-L.sh:test/diff/diff_kat8-qq-trapped-L.sh
  input_files/lexgb-longchain-31.ms:input_files/lexgb-longchain-31.ms
  output_files/lexgb-longchain-31.x2.res:output_files/lexgb-longchain-31.x2.res

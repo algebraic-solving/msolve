@@ -299,6 +299,92 @@ static void sba_convert_hashes_to_columns(
 /* sorts the columns hcm[0],...,hcm[n-1] w.r.t. hcm_cmp: blocks of hcm
  * are sorted in parallel and then merged. hcm_cmp is a total order on
  * the columns, so the result is the same as for a serial sort. */
+/* DRL: sorts the columns by integer keys built once per column, in the
+ * order of cmp: the known pivots first if split, then by decreasing
+ * degree, then by increasing exponents from the last variable on. Each
+ * field takes the bits the largest value in the columns needs; the keys
+ * are sorted by a radix sort on 16 bits at a time. Columns whose keys
+ * agree because not all variables fit into 96 bits are sorted by cmp. */
+static void sort_columns_by_keys(
+        hi_t *hcm,
+        const len_t n,
+        ht_t *sht,
+        const int split,
+        int (*cmp)(const void *, const void *, void *)
+        )
+{
+    len_t i, j;
+    const len_t evl = sht->evl;
+    exp_t mx[evl];
+    unsigned w[evl];
+    memset(w, 0, (unsigned long)evl * sizeof(unsigned));
+    memset(mx, 0, (unsigned long)evl * sizeof(exp_t));
+    for (i = 0; i < n; ++i) {
+        const exp_t * const e = sht->ev[hcm[i]];
+        for (j = 0; j < evl; ++j) {
+            mx[j] = e[j] > mx[j] ? e[j] : mx[j];
+        }
+    }
+    for (j = 0; j < evl; ++j) {
+        w[j] = mx[j] == 0 ? 0 : 64 - (unsigned)__builtin_clzll((uint64_t)mx[j]);
+    }
+    unsigned bits = 1 + w[0];
+    len_t last    = 0;
+    for (j = evl - 1; j > 0; --j) {
+        if (bits + w[j] > 96) {
+            last = j;
+            break;
+        }
+        bits += w[j];
+    }
+    unsigned __int128 *k = (unsigned __int128 *)malloc(
+            (unsigned long)n * sizeof(unsigned __int128));
+    unsigned __int128 *t = (unsigned __int128 *)malloc(
+            (unsigned long)n * sizeof(unsigned __int128));
+    for (i = 0; i < n; ++i) {
+        const exp_t * const e = sht->ev[hcm[i]];
+        unsigned __int128 x = split && sht->hd[hcm[i]].idx != 2;
+        x = (x << w[0]) | (unsigned __int128)(mx[0] - e[0]);
+        for (j = evl - 1; j > last; --j) {
+            x = (x << w[j]) | (unsigned __int128)e[j];
+        }
+        k[i] = (x << 32) | hcm[i];
+    }
+    /* LSD radix sort on the key bits 32, ..., 32+bits-1 */
+    len_t *cnt = (len_t *)malloc(65537 * sizeof(len_t));
+    unsigned sh;
+    for (sh = 32; sh < 32 + bits; sh += 16) {
+        memset(cnt, 0, 65537 * sizeof(len_t));
+        for (i = 0; i < n; ++i) {
+            cnt[((uint64_t)(k[i] >> sh) & 0xFFFF) + 1]++;
+        }
+        for (j = 0; j < 65536; ++j) {
+            cnt[j+1] += cnt[j];
+        }
+        for (i = 0; i < n; ++i) {
+            t[cnt[(uint64_t)(k[i] >> sh) & 0xFFFF]++] = k[i];
+        }
+        unsigned __int128 *x = k;
+        k = t;
+        t = x;
+    }
+    free(cnt);
+    for (i = 0; i < n; ++i) {
+        hcm[i] = (hi_t)k[i];
+    }
+    if (last > 0) {
+        for (i = 0; i < n; i = j) {
+            for (j = i + 1; j < n && (k[j] >> 32) == (k[i] >> 32); ++j) {
+            }
+            if (j - i > 1) {
+                sort_r(hcm + i, (uint64_t)(j - i), sizeof(hi_t), cmp, sht);
+            }
+        }
+    }
+    free(k);
+    free(t);
+}
+
 static void sort_columns(
         hi_t *hcm,
         const len_t n,
@@ -308,6 +394,11 @@ static void sort_columns(
 {
     len_t i;
 
+    if (sht->ebl == 0 && sht->mo == 0 && !sht->boolean && n >= 4096
+            && (nthrds == 1 || n < 8192)) {
+        sort_columns_by_keys(hcm, n, sht, 1, hcm_cmp);
+        return;
+    }
     if (nthrds == 1 || n < 8192) {
         sort_r(hcm, (uint64_t)n, sizeof(hi_t), hcm_cmp, sht);
         return;
@@ -383,17 +474,19 @@ static void convert_hashes_to_columns(
     hm_t **rrows    = mat->rr;
     hm_t **trows    = mat->tr;
 
-    /* all elements in the sht hash table represent
-     * exactly one column of the matrix */
-    hcm = realloc(hcm, (uint64_t)(esld-1) * sizeof(hi_t));
+    /* all elements in the sht hash table represent exactly one column of
+     * the matrix, unless sht collects the columns in sht->cl */
+    const hl_t ncols = sht->cl != NULL ? sht->cld : esld - 1;
+    hcm = realloc(hcm, (uint64_t)ncols * sizeof(hi_t));
     if (hcm == NULL) {
         fprintf(ERRSTREAM, "Allocating memory for hash-column lookup table failed,\n");
         fprintf(ERRSTREAM, "segmentation fault will follow.\n");
     }
-    for (k = 0, j = 0, i = 1; i < esld; ++i) {
+    for (k = 0, j = 0; j < ncols; ++j) {
+        i   = sht->cl != NULL ? sht->cl[j] : j + 1;
         hi  = hds[i].idx;
 
-        hcm[j++]  = i;
+        hcm[j]  = i;
         if (hi == 2) {
             k++;
         }
@@ -416,13 +509,13 @@ static void convert_hashes_to_columns(
     } */
 
     mat->ncl  = k;
-    mat->ncr  = (len_t)esld - 1 - mat->ncl;
+    mat->ncr  = (len_t)ncols - mat->ncl;
     mat->nc   = mat->ncl + mat->ncr;
 
     st->num_rowsred +=  mat->nrl;
 
     /* store the other direction (hash -> column) */
-    const hi_t ld = (hi_t)(esld - 1);
+    const hi_t ld = (hi_t)ncols;
     for (k = 0; k < ld; ++k) {
         hds[hcm[k]].idx  = (hi_t)k;
     }
@@ -728,6 +821,17 @@ static void return_normal_forms_to_basis(
     st->convert_rtime +=  realtime() - rt;
 }
 
+/* rows by increasing column of their lead term */
+static int compare_rows_by_lead_column(
+        const void *a,
+        const void *b
+        )
+{
+    const hm_t x = (*(hm_t * const *)a)[OFFSET];
+    const hm_t y = (*(hm_t * const *)b)[OFFSET];
+    return (x > y) - (x < y);
+}
+
 static void convert_sparse_matrix_rows_to_basis_elements(
         const int sort,
         mat_t *mat,
@@ -752,29 +856,55 @@ static void convert_sparse_matrix_rows_to_basis_elements(
     check_enlarge_basis(bs, mat->np, st);
 
     hm_t **rows = mat->tr;
+    if (sort == -1 && st->fc == 2) {
+        /* Over GF(2) the new elements are entered by increasing lead
+         * monomial: an element is redundant once the lead monomial of a
+         * later one divides its own, then it forms no pairs, and most new
+         * elements of a large round are made redundant by others. Over the
+         * other fields the order below removes more pairs. */
+        qsort(rows, np, sizeof(hm_t *), compare_rows_by_lead_column);
+    }
     deg_t pairs_deg = 0;
     if (st->tc_state == 1) {
         /* the matrix is taken from the trace, the exponent vectors
-         * of its columns are stored there */
+         * of its columns are stored there, and their positions in bht
+         * if the applications of the trace share bht */
         const tc_t * const tc = __atomic_load_n(st->tr->tc + st->trace_rd,
                 __ATOMIC_ACQUIRE);
-        while (bht->esz - bht->eld < mat->ncr) {
-            enlarge_hash_table(bht);
-        }
         hcm = realloc(hcm, (unsigned long)mat->nc * sizeof(hi_t));
-        const exp_t **evs = (const exp_t **)malloc(
-                (unsigned long)mat->ncr * sizeof(exp_t *));
-        for (i = 0; i < mat->ncr; ++i) {
-            evs[i] = tc->ev + (unsigned long)i * bht->evl;
+        if (tc->hc != NULL && bs->ght) {
+            memcpy(hcm + mat->ncl, tc->hc,
+                    (unsigned long)mat->ncr * sizeof(hi_t));
+        } else {
+            while (bht->esz - bht->eld < mat->ncr) {
+                enlarge_hash_table(bht);
+            }
+            const exp_t **evs = (const exp_t **)malloc(
+                    (unsigned long)mat->ncr * sizeof(exp_t *));
+            for (i = 0; i < mat->ncr; ++i) {
+                evs[i] = tc->ev + (unsigned long)i * bht->evl;
+            }
+            insert_in_hash_table_parallel(hcm+mat->ncl, evs, mat->ncr,
+                    bht, st->nthrds);
+            free(evs);
+            /* the applications share bht: the positions of the columns
+             * are kept for the next ones */
+            if (bs->ght) {
+                hi_t *hc = (hi_t *)malloc((unsigned long)mat->ncr * sizeof(hi_t));
+                memcpy(hc, hcm + mat->ncl, (unsigned long)mat->ncr * sizeof(hi_t));
+                if (!__sync_bool_compare_and_swap(&(((tc_t *)tc)->hc), NULL, hc)) {
+                    free(hc);
+                }
+            }
         }
-        insert_in_hash_table_parallel(hcm+mat->ncl, evs, mat->ncr,
-                bht, st->nthrds);
-        free(evs);
         st->hcm = hcm;
     } else {
         pairs_deg = sht->hd[hcm[0]].deg;
-        switch_hcm_data_to_basis_hash_table(hcm, bht, mat, sht, st->nthrds,
-                st->zz);
+        /* if the columns are in bht, hcm already maps to bht */
+        if (sht != bht) {
+            switch_hcm_data_to_basis_hash_table(hcm, bht, mat, sht, st->nthrds,
+                    st->zz);
+        }
     }
 #pragma omp parallel for num_threads(st->nthrds) \
     private(i, j, k)

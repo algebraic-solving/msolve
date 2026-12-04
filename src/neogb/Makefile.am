@@ -5,7 +5,7 @@ libneogb_la_HEADERS	=libneogb.h basis.h data.h engine.h f4.h sba.h hash.h \
 					 io.h modular.h nf.h f4sat.h sort_r.h meta_data.h \
 					 tools.h update.h
 libneogb_la_LDFLAGS	= -version-info $(LT_VERSION)
-libneogb_la_CFLAGS	= $(OPENMP_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare
+libneogb_la_CFLAGS	= $(BRANCH_ALIGN_FLAGS) $(OPENMP_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare
 
 EXTRA_DIST	=		basis.h \
 								gmp_u64.h \
@@ -27,6 +27,8 @@ EXTRA_DIST	=		basis.h \
 								data.c \
 								engine.c \
 								f4.c \
+								multi.c \
+								sigf4.c \
 								f4sat.c \
 								gf2_ext.c \
 								sba.c \

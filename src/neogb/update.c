@@ -19,7 +19,11 @@
  * Mohab Safey El Din */
 
 
-#include "update.h" 
+#include "update.h"
+
+#if defined(__AVX512F__) || defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 ps_t *initialize_pairset(
         void
@@ -72,18 +76,24 @@ static inline void lcm_exponents(
     len_t i;
     const len_t evl = ht->evl;
     const len_t ebl = ht->ebl;
+    /* sums modulo the width of exp_t, see gcd_degree() */
+    exp_t d0 = 0, d1 = 0;
 
+    /* the loops are vectorized for the SIMD extensions of the build */
+#pragma omp simd
     for (i = 1; i < evl; ++i) {
         etmp[i]  = ea[i] < eb[i] ? eb[i] : ea[i];
     }
-    etmp[0]   = 0;
-    etmp[ebl] = 0;
+#pragma omp simd reduction(+:d0)
     for (i = 1; i < ebl; ++i) {
-        etmp[0]  += etmp[i];
+        d0  += etmp[i];
     }
+#pragma omp simd reduction(+:d1)
     for (i = ebl+1; i < evl; ++i) {
-        etmp[ebl] += etmp[i];
+        d1  += etmp[i];
     }
+    etmp[0]   = d0;
+    etmp[ebl] = d1;
 }
 
 /* total degree of the monomial with exponents e as computed by
@@ -104,10 +114,14 @@ static inline deg_t gcd_degree(
         )
 {
     len_t i;
-    deg_t d = 0;
+    /* the sum is taken modulo the width of exp_t, so that the loop is
+     * vectorized for the SIMD extensions of the build without widening;
+     * the degree of the gcd fits exp_t, so the result is exact */
+    exp_t d = 0;
     const len_t evl = ht->evl;
     const len_t ebl = ht->ebl;
 
+#pragma omp simd reduction(+:d)
     for (i = 0; i < evl; ++i) {
         d += ea[i] < eb[i] ? ea[i] : eb[i];
     }
@@ -115,7 +129,45 @@ static inline deg_t gcd_degree(
     if (ebl > 0) {
         d -= ea[ebl] < eb[ebl] ? ea[ebl] : eb[ebl];
     }
+    return (deg_t)d;
+}
+
+/* total degree of the gcd of two monomials with the exponents of their
+ * variables a and b packed into bytes, padded with zeros to a multiple
+ * nb of 64 bytes, the degree lanes being zero */
+static inline deg_t gcd_degree_8(
+        const uint8_t * const a,
+        const uint8_t * const b,
+        const len_t nb
+        )
+{
+    len_t i;
+#if defined(__AVX512BW__)
+    __m512i s = _mm512_setzero_si512();
+    for (i = 0; i < nb; i += 64) {
+        const __m512i m = _mm512_min_epu8(
+                _mm512_loadu_si512((const void *)(a + i)),
+                _mm512_loadu_si512((const void *)(b + i)));
+        s = _mm512_add_epi64(s, _mm512_sad_epu8(m, _mm512_setzero_si512()));
+    }
+    return (deg_t)_mm512_reduce_add_epi64(s);
+#elif defined(__AVX2__)
+    __m256i s = _mm256_setzero_si256();
+    for (i = 0; i < nb; i += 32) {
+        const __m256i m = _mm256_min_epu8(
+                _mm256_loadu_si256((const __m256i *)(a + i)),
+                _mm256_loadu_si256((const __m256i *)(b + i)));
+        s = _mm256_add_epi64(s, _mm256_sad_epu8(m, _mm256_setzero_si256()));
+    }
+    return (deg_t)(_mm256_extract_epi64(s, 0) + _mm256_extract_epi64(s, 1)
+            + _mm256_extract_epi64(s, 2) + _mm256_extract_epi64(s, 3));
+#else
+    deg_t d = 0;
+    for (i = 0; i < nb; ++i) {
+        d += a[i] < b[i] ? a[i] : b[i];
+    }
     return d;
+#endif
 }
 
 /* mask of the variables of the monomial with exponents e, folded to 64
@@ -169,6 +221,217 @@ static int spair_cmp_update_local(
         return (sa->gen1 < sb->gen1) ? -1 : 1;
     }
     return 0;
+}
+
+/* order of the pairs of one new element with lcms of one degree for
+ * finding the equal lcms: by the hash values of the lcms, stored in the
+ * local hash table view, then as spair_cmp_update_local() for pairs of
+ * equal lcms; equal lcms have equal hash values */
+static int spair_cmp_update_hash(
+        const void *a,
+        const void *b,
+        void *ctx
+        )
+{
+    const spair_cmp_local_t *c = (spair_cmp_local_t *)ctx;
+    const len_t ta = *((len_t *)a);
+    const len_t tb = *((len_t *)b);
+    const val_t ha = c->ht->hd[ta].val;
+    const val_t hb = c->ht->hd[tb].val;
+    if (ha != hb) {
+        return ha < hb ? -1 : 1;
+    }
+    const spair_t *sa = c->p + ta;
+    const spair_t *sb = c->p + tb;
+    if (sa->deg != sb->deg) {
+        return (sa->deg < sb->deg) ? -1 : 1;
+    }
+    if (sa->gen1 != sb->gen1) {
+        return (sa->gen1 < sb->gen1) ? -1 : 1;
+    }
+    return 0;
+}
+
+/* the total degree of the lcm of the lead monomials of the elements g and
+ * n, and the degree of their pair before the criteria are applied: -1 if
+ * the pair is useless as g is redundant, -2 for coprime lead monomials */
+static inline deg_t pair_degree(
+        deg_t *ldp,
+        const bi_t g,
+        const bi_t n,
+        const int useless,
+        const uint64_t * const vm,
+        const bs_t * const bs,
+        const ht_t * const bht,
+        const md_t * const st
+        )
+{
+    const hm_t lg = bs->hm[g][OFFSET];
+    const hm_t ln = bs->hm[n][OFFSET];
+    const exp_t * const ea  = bht->ev[lg];
+    const exp_t * const eb  = bht->ev[ln];
+    const deg_t gdeg  = (vm[g] & vm[n]) == 0 ? 0 : gcd_degree(ea, eb, bht);
+    const deg_t ldeg  = total_degree(ea, bht) + total_degree(eb, bht) - gdeg;
+    *ldp = ldeg;
+    if (useless) {
+        return -1;
+    }
+    if (gdeg == 0) {
+        return -2;
+    }
+    /* total degree of the pair, not trivial if block order is chosen */
+    if (st->nev == 0) {
+        return ldeg;
+    }
+    const deg_t deg1  = ldeg - bht->hd[lg].deg + bs->hm[g][DEG];
+    const deg_t deg2  = ldeg - bht->hd[ln].deg + bs->hm[n][DEG];
+    return deg1 > deg2 ? deg1 : deg2;
+}
+
+/* bit i - b0 is set for each i = b0, ..., b1-1, b1 - b0 <= 64, where the
+ * variable mask vm[i] meets bvm and k < mk[i] */
+static inline uint64_t pair_candidates(
+        const uint64_t * const vm,
+        const len_t * const mk,
+        const len_t b0,
+        const len_t b1,
+        const uint64_t bvm,
+        const len_t k
+        )
+{
+    len_t i = b0;
+    uint64_t bits = 0;
+#if defined(__AVX512F__) && defined(__AVX512VL__)
+    const __m512i vb = _mm512_set1_epi64((long long)bvm);
+    const __m256i vk = _mm256_set1_epi32((int)k);
+    for (; i + 8 <= b1; i += 8) {
+        const __m512i v   = _mm512_loadu_si512((const void *)(vm + i));
+        const __m256i m   = _mm256_loadu_si256((const __m256i *)(mk + i));
+        const __mmask8 a  = _mm512_test_epi64_mask(v, vb);
+        const __mmask8 c  = _mm256_cmpgt_epu32_mask(m, vk);
+        bits |= (uint64_t)(a & c) << (i - b0);
+    }
+#endif
+    for (; i < b1; ++i) {
+        bits |= (uint64_t)((vm[i] & bvm) != 0 && k < mk[i]) << (i - b0);
+    }
+    return bits;
+}
+
+/* bit i - b0 is set for each i = b0, ..., b1-1, b1 - b0 <= 64, where the
+ * divmask ms has no bit outside of the divmask whose complement is nm[i] */
+static inline uint64_t mask_passes(
+        const sdm_t * const nm,
+        const uint64_t b0,
+        const uint64_t b1,
+        const sdm_t ms
+        )
+{
+    uint64_t i = b0, bits = 0;
+#if defined(__AVX512F__)
+    const __m512i vm = _mm512_set1_epi32((int)ms);
+    for (; i + 16 <= b1; i += 16) {
+        const __m512i v = _mm512_loadu_si512((const void *)(nm + i));
+        bits |= (uint64_t)_mm512_testn_epi32_mask(v, vm) << (i - b0);
+    }
+#elif defined(__AVX2__)
+    const __m256i vm = _mm256_set1_epi32((int)ms);
+    const __m256i z  = _mm256_setzero_si256();
+    for (; i + 8 <= b1; i += 8) {
+        const __m256i v = _mm256_and_si256(
+                _mm256_loadu_si256((const __m256i *)(nm + i)), vm);
+        const uint32_t r = (uint32_t)_mm256_movemask_ps(
+                _mm256_castsi256_ps(_mm256_cmpeq_epi32(v, z)));
+        bits |= (uint64_t)r << (i - b0);
+    }
+#endif
+    for (; i < b1; ++i) {
+        bits |= (uint64_t)((ms & nm[i]) == 0) << (i - b0);
+    }
+    return bits;
+}
+
+/* Gebauer-Moeller: removes the pairs p[0], ..., p[np-1] whose lcm the
+ * lead monomial of a new element n = bl + k, k = k0, ..., npivs-1,
+ * divides properly, unless the lcm equals the lcm of the pair of one of
+ * the elements of the pair with n. Where soff is given, only the pairs
+ * before soff[k] are checked against the k-th new element. nm holds the
+ * complements of the divmasks of the lcms. The pairs are handled in tiles
+ * which stay in the cache while all new elements are checked against them,
+ * by increasing k as when the new elements are added one after the other;
+ * the masks of a block of pairs are tested at once and only the pairs
+ * passing them are looked at. The lcm of a pair (g, h) is compared with
+ * the lcm of g and n only if n divides it: then g and n divide it, so
+ * does their lcm, and both lcms are equal iff their total degrees are
+ * equal. Thus the lcms of the new pairs are not looked up in the hash
+ * table. */
+#define GM_TILE 2048
+static void remove_pairs_by_new_elements(
+        spair_t *p,
+        sdm_t *nm,
+        const uint64_t np,
+        const uint64_t * const soff,
+        const len_t k0,
+        const len_t npivs,
+        const len_t bl,
+        const len_t * const mby,
+        const len_t * const nby,
+        const uint64_t * const vm,
+        const bs_t * const bs,
+        const ht_t * const bht,
+        const md_t * const st
+        )
+{
+    uint64_t t0;
+    const uint64_t nt = (np + GM_TILE - 1) / GM_TILE;
+
+#pragma omp parallel for num_threads(st->nthrds) private(t0) \
+        schedule(dynamic, 1)
+    for (t0 = 0; t0 < nt; ++t0) {
+        const uint64_t tb = GM_TILE * t0;
+        const uint64_t te = np - tb < GM_TILE ? np : tb + GM_TILE;
+        len_t k;
+        for (k = k0; k < npivs; ++k) {
+            const uint64_t ke = soff == NULL || soff[k] > te ? te : soff[k];
+            if (ke <= tb) {
+                continue;
+            }
+            const len_t n     = bl + k;
+            const hm_t nlm    = bs->hm[n][OFFSET];
+            const sdm_t nsdm  = bht->hd[nlm].sdm;
+            uint64_t b0;
+            for (b0 = tb; b0 < ke; b0 += 64) {
+                const uint64_t b1 = ke - b0 < 64 ? ke : b0 + 64;
+                uint64_t i, bits = mask_passes(nm, b0, b1, nsdm);
+                while (bits != 0) {
+                    i     = b0 + (uint64_t)__builtin_ctzll(bits);
+                    bits  &= bits - 1;
+                    if (p[i].deg < 0
+                            || !check_monomial_division(p[i].lcm, nlm, bht)) {
+                        continue;
+                    }
+                    /* the degrees of the pairs of g1 and g2 with n, only
+                     * computed where n divides the lcm */
+                    const bi_t g1   = p[i].gen1;
+                    const bi_t g2   = p[i].gen2;
+                    const deg_t ld  = total_degree(bht->ev[p[i].lcm], bht);
+                    deg_t l1, l2;
+                    const deg_t d1  = pair_degree(&l1, g1, n,
+                            g1 < bl ? mby[g1] <= k : nby[g1-bl] <= k,
+                            vm, bs, bht, st);
+                    const deg_t d2  = pair_degree(&l2, g2, n,
+                            g2 < bl ? mby[g2] <= k : nby[g2-bl] <= k,
+                            vm, bs, bht, st);
+                    if (d1 <= p[i].deg && d2 <= p[i].deg
+                            && l1 != ld && l2 != ld) {
+                        p[i].deg  = -1;
+                        /* no later new element looks at the pair */
+                        nm[i]     = ~(sdm_t)0;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /* Boolean ring: writes the field pairs of the basis element g to p and
@@ -253,17 +516,12 @@ static void insert_and_update_spairs(
     hm_t *nch     = (hm_t *)malloc((uint64_t)npivs * sizeof(hm_t));
     deg_t *ndeg   = (deg_t *)malloc((uint64_t)npivs * sizeof(deg_t));
     int *marks    = (int *)malloc((uint64_t)npivs * sizeof(int));
-    /* position of the pairs of the k-th new element */
-    uint64_t *off = (uint64_t *)malloc((uint64_t)(npivs+1) * sizeof(uint64_t));
-    off[0] = 0;
     for (k = 0; k < npivs; ++k) {
         nch[k]    = bs->hm[bl+k][OFFSET];
         ndeg[k]   = bs->hm[bl+k][DEG];
         bs->mltdeg  = bs->mltdeg > ndeg[k] ? bs->mltdeg : ndeg[k];
         marks[k]  = bs->mltdeg > ndeg[k];
-        off[k+1]  = off[k] + bl + k;
     }
-    const uint64_t np = off[npivs];
 
     /* 1 + the index of the new element marking an old one as redundant
      * first, 0 if it is already redundant, npivs + 1 if it stays */
@@ -292,13 +550,111 @@ static void insert_and_update_spairs(
             }
         }
     }
+    /* a new element is redundant once a later new element's lead
+     * monomial divides its own, as when the new elements are entered one
+     * after the other: the input generators or the new elements of a
+     * round whose lead monomials have different degrees. nby is as mby
+     * for the new elements. */
+    len_t *nby  = (len_t *)malloc((uint64_t)npivs * sizeof(len_t));
+#pragma omp parallel for num_threads(nthrds) private(k) \
+    reduction(+:nred) schedule(dynamic, 64)
+    for (k = 0; k < npivs; ++k) {
+        nby[k] = bs->red[bl+k] != 0 ? 0 : npivs + 1;
+        if (nby[k] == 0) {
+            continue;
+        }
+        const sdm_t ns  = ~bht->hd[nch[k]].sdm;
+        const deg_t d   = ndeg[k] - bht->hd[nch[k]].deg;
+        for (len_t l = k + 1; l < npivs; ++l) {
+            if (marks[l] && (bht->hd[nch[l]].sdm & ns) == 0
+                    && check_monomial_division(nch[k], nch[l], bht)
+                    && d >= ndeg[l] - bht->hd[nch[l]].deg) {
+                nby[k] = l + 1;
+                nred++;
+                break;
+            }
+        }
+    }
     st->num_redundant += nred;
+
+    /* the elements a new element may form a useful pair with: the old
+     * elements which are not redundant, by increasing index, followed by
+     * the earlier new elements; the pairs with redundant elements are
+     * useless and are neither formed nor counted, which keeps the work of
+     * a round linear in the size of the minimal basis instead of the
+     * whole basis */
+    len_t nlv = 0;
+    for (i = 0; i < bl; ++i) {
+        nlv += mby[i] != 0;
+    }
+    len_t *cand = (len_t *)malloc((uint64_t)(nlv + npivs) * sizeof(len_t));
+    nlv = 0;
+    for (i = 0; i < bl; ++i) {
+        if (mby[i] != 0) {
+            cand[nlv++] = i;
+        }
+    }
+    for (k = 0; k < npivs; ++k) {
+        cand[nlv+k] = bl + k;
+    }
+    /* position of the pairs of the k-th new element */
+    uint64_t *off = (uint64_t *)malloc((uint64_t)(npivs+1) * sizeof(uint64_t));
+    off[0] = 0;
+    for (k = 0; k < npivs; ++k) {
+        off[k+1]  = off[k] + nlv + k;
+    }
+    const uint64_t np = off[npivs];
 
     /* variable masks of the lead monomials */
     uint64_t *vm  = (uint64_t *)malloc((uint64_t)(bl + npivs) * sizeof(uint64_t));
 #pragma omp parallel for num_threads(nthrds) private(i)
     for (i = 0; i < bl + npivs; ++i) {
         vm[i] = variable_mask(bht->ev[bs->hm[i][OFFSET]], bht);
+    }
+
+    /* the data of the lead monomials of the candidates side by side, the
+     * candidate loop below reads them for each new element */
+    const len_t ncd = nlv + npivs;
+    uint64_t *cvm = (uint64_t *)malloc((uint64_t)ncd * sizeof(uint64_t));
+    sdm_t *csdm   = (sdm_t *)malloc((uint64_t)ncd * sizeof(sdm_t));
+    deg_t *ctd    = (deg_t *)malloc((uint64_t)ncd * sizeof(deg_t));
+    exp_t *cev    = (exp_t *)malloc((uint64_t)ncd * evl * sizeof(exp_t));
+    /* the pair of the k-th new element and the candidate at position i is
+     * useless iff k >= cmby[i] */
+    len_t *cmby   = (len_t *)malloc((uint64_t)ncd * sizeof(len_t));
+    /* the number of the remaining new pairs of the k-th new element */
+    len_t *nkp    = (len_t *)calloc((uint64_t)npivs, sizeof(len_t));
+    /* where all exponents of the variables are below 256 they are also
+     * stored in bytes for gcd_degree_8(), the degree lanes being zero */
+    exp_t emax = 0;
+    for (i = 0; i < ncd; ++i) {
+        const exp_t * const e = bht->ev[bs->hm[cand[i]][OFFSET]];
+        for (len_t v = 1; v < evl; ++v) {
+            if (v != bht->ebl && e[v] > emax) {
+                emax = e[v];
+            }
+        }
+    }
+    const len_t nb8 = 64 * ((evl + 63) / 64);
+    uint8_t *cev8   = NULL;
+    if (emax < 256 && st->nev == 0) {
+        cev8 = (uint8_t *)calloc((uint64_t)ncd * nb8, sizeof(uint8_t));
+    }
+#pragma omp parallel for num_threads(nthrds) private(i)
+    for (i = 0; i < ncd; ++i) {
+        if (cev8 != NULL) {
+            const exp_t * const e = bht->ev[bs->hm[cand[i]][OFFSET]];
+            uint8_t * const c = cev8 + (uint64_t)i * nb8;
+            for (len_t v = 1; v < evl; ++v) {
+                c[v] = v == bht->ebl ? 0 : (uint8_t)e[v];
+            }
+        }
+        cmby[i] = i < nlv ? mby[cand[i]] : nby[cand[i]-bl];
+        const hm_t lm = bs->hm[cand[i]][OFFSET];
+        cvm[i]  = vm[cand[i]];
+        csdm[i] = bht->hd[lm].sdm;
+        ctd[i]  = total_degree(bht->ev[lm], bht);
+        memcpy(cev + (uint64_t)i * evl, bht->ev[lm], (uint64_t)evl * sizeof(exp_t));
     }
 
     /* Generate the new pairs of each new element and apply the
@@ -310,16 +666,14 @@ static void insert_and_update_spairs(
      * pairs of the same degree only remove the ones with the same lcm.
      * Only the pairs of one degree with a new lcm and the remaining pairs
      * in the end have to be sorted. The lcms are compared in a local view
-     * of the hash table. kd and kt store the degree of all pairs with the
-     * k-th new element and the total degree of their lcms before the
-     * criterion is applied, these are needed for the older pairs. */
-    spair_t *pp = (spair_t *)malloc(np * sizeof(spair_t));
-    deg_t *pdeg = (deg_t *)malloc(np * sizeof(deg_t));
-    deg_t *ptd  = (deg_t *)malloc(np * sizeof(deg_t));
-    const len_t nmax  = bl + npivs - 1;
+     * of the hash table. Only the pairs which are not removed by the
+     * redundancy of their older element or by the product criterion are
+     * formed, cps holds the position of their older element in cand. */
+    spair_t *pp = (spair_t *)malloc((np + 1) * sizeof(spair_t));
+    const len_t nmax  = nlv + npivs;
 #pragma omp parallel num_threads(nthrds) private(i, k)
     {
-    exp_t *e      = (exp_t *)malloc((uint64_t)nmax * evl * sizeof(exp_t));
+    exp_t *e      = (exp_t *)calloc((uint64_t)nmax * evl + 8, sizeof(exp_t));
     exp_t **ev    = (exp_t **)malloc((uint64_t)nmax * sizeof(exp_t *));
     hd_t *hd      = (hd_t *)calloc((uint64_t)nmax, sizeof(hd_t));
     len_t *srt    = (len_t *)malloc((uint64_t)nmax * sizeof(len_t));
@@ -335,6 +689,7 @@ static void insert_and_update_spairs(
     exp_t *dx     = (exp_t *)malloc((uint64_t)dxsz * sizeof(exp_t));
     len_t *dp     = (len_t *)malloc((uint64_t)dxsz * sizeof(len_t));
     spair_t *sp   = (spair_t *)malloc((uint64_t)nmax * sizeof(spair_t));
+    len_t *cps    = (len_t *)malloc((uint64_t)nmax * sizeof(len_t));
     len_t *cnt    = NULL;
     deg_t ccap    = 0;
     ht_t lht      = *bht;
@@ -346,47 +701,57 @@ static void insert_and_update_spairs(
 #pragma omp for schedule(dynamic)
     for (k = 0; k < npivs; ++k) {
         spair_t *p    = pp + off[k];
-        deg_t *kd     = pdeg + off[k];
-        deg_t *kt     = ptd + off[k];
         const len_t n = bl + k;
+        const len_t nc = nlv + k;
         const exp_t * const eb = bht->ev[nch[k]];
-        const deg_t bdeg  = total_degree(eb, bht);
         const sdm_t bsdm  = bht->hd[nch[k]].sdm;
         deg_t d, dmax = 0;
         len_t l, m, t;
-        for (i = 0; i < n; ++i) {
+        const uint64_t bvm  = vm[n];
+        const deg_t bdeg    = total_degree(eb, bht);
+        const uint8_t * const eb8 = cev8 != NULL
+            ? cev8 + (uint64_t)nc * nb8 : NULL;
+        len_t nf = 0;
+        len_t c0;
+        for (c0 = 0; c0 < nc; c0 += 64) {
+        /* the pairs with redundant elements and the pairs of coprime lead
+         * terms, i.e. of disjoint variable masks, are not formed */
+        uint64_t bits = pair_candidates(cvm, cmby, c0,
+                nc - c0 < 64 ? nc : c0 + 64, bvm, k);
+        while (bits != 0) {
             /* the exponents of the lcm are only computed for the pairs
              * that are not removed by an lcm of lower degree, the short
              * divisor mask of the lcm is the one of the lead monomials */
-            const exp_t * const ea  = bht->ev[bs->hm[i][OFFSET]];
-            const deg_t gdeg  = gcd_degree(ea, eb, bht);
-            const deg_t ldeg  = total_degree(ea, bht) + bdeg - gdeg;
-            hd[i].sdm = bht->hd[bs->hm[i][OFFSET]].sdm | bsdm;
-            kt[i]     = ldeg;
-            dmax      = dmax > ldeg ? dmax : ldeg;
-            p[i].lcm  = 0;
-            p[i].gen1 = i;
-            p[i].gen2 = n;
-            p[i].type = S_PAIR;
-            if ((i < bl && mby[i] <= k) || (i >= bl && bs->red[i] != 0)) {
-                p[i].deg = -1;
-            } else {
+            i     = c0 + (len_t)__builtin_ctzll(bits);
+            bits  &= bits - 1;
+            const len_t g = cand[i];
+            deg_t ldeg, pdg;
+            if (st->nev == 0) {
+                const deg_t gdeg = eb8 != NULL
+                    ? gcd_degree_8(cev8 + (uint64_t)i * nb8, eb8, nb8)
+                    : gcd_degree(cev + (uint64_t)i * evl, eb, bht);
                 if (gdeg == 0) {
-                    p[i].deg = -2;
-                } else {
-                    /* compute total degree of pair, not trivial if block order is chosen */
-                    if (st->nev == 0) {
-                        p[i].deg = ldeg;
-                    } else {
-                        const deg_t deg1  = ldeg
-                            - bht->hd[bs->hm[i][OFFSET]].deg + bs->hm[i][DEG];
-                        const deg_t deg2  = ldeg
-                            - bht->hd[nch[k]].deg + bs->hm[n][DEG];
-                        p[i].deg = deg1 > deg2 ? deg1 : deg2;
-                    }
+                    continue;
+                }
+                ldeg  = ctd[i] + bdeg - gdeg;
+                pdg   = ldeg;
+            } else {
+                pdg   = pair_degree(&ldeg, g, n, 0, vm, bs, bht, st);
+                if (pdg < 0) {
+                    continue;
                 }
             }
-            kd[i] = p[i].deg;
+            hd[nf].sdm  = csdm[i] | bsdm;
+            hd[nf].deg  = ldeg;
+            dmax        = dmax > ldeg ? dmax : ldeg;
+            cps[nf]     = i;
+            p[nf].deg   = pdg;
+            p[nf].lcm   = 0;
+            p[nf].gen1  = g;
+            p[nf].gen2  = n;
+            p[nf].type  = S_PAIR;
+            nf++;
+        }
         }
         /* bucket the pairs that are not removed by the degree of
          * their lcms, cnt[d] is the end of the bucket of degree d */
@@ -395,18 +760,17 @@ static void insert_and_update_spairs(
             cnt   = realloc(cnt, (uint64_t)ccap * sizeof(len_t));
         }
         memset(cnt, 0, (uint64_t)(dmax + 2) * sizeof(len_t));
-        for (i = 0; i < n; ++i) {
-            if (p[i].deg != -1) {
-                cnt[kt[i]+1]++;
-            }
+        /* pairs with coprime lead terms are removed by the product
+         * criterion, their lcms divide no other lcm of the new pairs of
+         * non-redundant elements, so they are not bucketed */
+        for (i = 0; i < nf; ++i) {
+            cnt[hd[i].deg+1]++;
         }
         for (d = 0; d <= dmax; ++d) {
             cnt[d+1] += cnt[d];
         }
-        for (i = 0; i < n; ++i) {
-            if (p[i].deg != -1) {
-                srt[cnt[kt[i]]++] = i;
-            }
+        for (i = 0; i < nf; ++i) {
+            srt[cnt[hd[i].deg]++] = i;
         }
         spair_cmp_local_t ctx = {p, &lht};
         len_t nd  = 0;
@@ -419,8 +783,8 @@ static void insert_and_update_spairs(
             for (m = b0, l = b0; l < b1; ++l) {
                 const len_t x   = srt[l];
                 const sdm_t nsx = ~hd[x].sdm;
-                const uint64_t nvx  = ~vm[x];
-                const exp_t * const ea  = bht->ev[bs->hm[x][OFFSET]];
+                const uint64_t nvx  = ~cvm[cps[x]];
+                const exp_t * const ea  = cev + (uint64_t)cps[x] * evl;
                 if (p[x].deg >= 0) {
                     for (t = 0; t < nd; ++t) {
                         if (!(dm[t] & nvx) && !(dsdm[t] & nsx)) {
@@ -443,20 +807,54 @@ static void insert_and_update_spairs(
                 lcm_exponents(ev[x], ea, eb, bht);
                 srt[m++] = x;
             }
-            /* only the first pair with a given lcm remains */
+            /* only the first pair with a given lcm remains: the pairs are
+             * sorted by the hash values of their lcms, a pair is removed
+             * if an earlier pair with the same hash value has its lcm */
             if (m - b0 > 1) {
+                /* any function of the exponents groups equal lcms; the
+                 * exponent vectors are read as 64-bit words, the buffer
+                 * holds one more word after the last one */
+                const len_t nby = evl * sizeof(exp_t);
+                const len_t nwd = (nby + 7) / 8;
+                /* the bytes of the last word past the exponent vector
+                 * belong to the next one */
+                const uint64_t lmk = nby % 8 == 0 ? ~(uint64_t)0
+                    : (((uint64_t)1 << (8 * (nby % 8))) - 1);
+                for (l = b0; l < m; ++l) {
+                    const exp_t * const el = ev[srt[l]];
+                    uint64_t h = 0, w;
+                    for (t = 0; t < nwd; ++t) {
+                        memcpy(&w, (const char *)el + 8 * t, 8);
+                        if (t == nwd - 1) {
+                            w &= lmk;
+                        }
+                        h = (h ^ w) * 0x9E3779B97F4A7C15ULL;
+                    }
+                    hd[srt[l]].val = (val_t)(h >> 32);
+                }
                 sort_r(srt+b0, (unsigned long)(m - b0), sizeof(len_t),
-                        spair_cmp_update_local, &ctx);
+                        spair_cmp_update_hash, &ctx);
             }
+            len_t r0 = b0;  /* start of the run of equal hash values */
             for (l = b0; l < m; ++l) {
                 const len_t x = srt[l];
-                if (l > b0 && monomial_cmp(srt[l-1], x, &lht) == 0) {
+                if (m - b0 == 1 || (l > b0 && hd[srt[l-1]].val != hd[x].val)) {
+                    r0 = l;
+                }
+                len_t q;
+                for (q = r0; q < l; ++q) {
+                    if (memcmp(ev[srt[q]], ev[x],
+                                (uint64_t)evl * sizeof(exp_t)) == 0) {
+                        break;
+                    }
+                }
+                if (q < l) {
                     if (p[x].deg >= 0) {
                         p[x].deg = -1;
                     }
                     continue;
                 }
-                const exp_t * const ex  = bht->ev[bs->hm[x][OFFSET]];
+                const exp_t * const ex  = cev + (uint64_t)cps[x] * evl;
                 if (doff[nd] + evl > dxsz) {
                     dxsz  = 2 * dxsz > doff[nd] + evl ? 2 * dxsz : doff[nd] + evl;
                     dx    = realloc(dx, (uint64_t)dxsz * sizeof(exp_t));
@@ -490,9 +888,7 @@ static void insert_and_update_spairs(
             sp[l] = p[srt[l]];
         }
         memcpy(p, sp, (uint64_t)ns * sizeof(spair_t));
-        for (i = ns; i < n; ++i) {
-            p[i].deg = -1;
-        }
+        nkp[k] = ns;
     }
     free(e);
     free(ev);
@@ -504,32 +900,25 @@ static void insert_and_update_spairs(
     free(dx);
     free(dp);
     free(sp);
+    free(cps);
     free(cnt);
     }
 
-    /* Gebauer-Moeller: check old pairs. The lcm of a pair (g, h) is
-     * compared with the lcm of g and the new element n only if n divides
-     * it. Then g and n divide it, so does their lcm, and both lcms are
-     * equal iff their total degrees are equal. Thus we do not need to look
-     * up the lcms of the new pairs in the hash table. */
+    /* Gebauer-Moeller: check old pairs, see
+     * remove_pairs_by_new_elements() */
     spair_t *ps = psl->p;
-    for (k = 0; k < npivs; ++k) {
-        const deg_t *kd = pdeg + off[k];
-        const deg_t *kt = ptd + off[k];
+    /* the complements of the divmasks of the old pairs' lcms side by side:
+     * the scan over the old pairs for each new element reads them first
+     * and not the hash table at each lcm */
+    sdm_t *pnm  = (sdm_t *)malloc((unsigned long)(pl + 1) * sizeof(sdm_t));
 #pragma omp parallel for num_threads(nthrds) private(i) \
         schedule(static, 4096)
-        for (i = 0; i < pl; ++i) {
-            const bi_t g1 = ps[i].gen1;
-            const bi_t g2 = ps[i].gen2;
-            if (ps[i].deg >= 0 && kd[g1] <= ps[i].deg && kd[g2] <= ps[i].deg
-                    && check_monomial_division(ps[i].lcm, nch[k], bht)) {
-                const deg_t ld  = total_degree(bht->ev[ps[i].lcm], bht);
-                if (kt[g1] != ld && kt[g2] != ld) {
-                    ps[i].deg   =   -1;
-                }
-            }
-        }
+    for (i = 0; i < pl; ++i) {
+        pnm[i]  = ~bht->hd[ps[i].lcm].sdm;
     }
+    remove_pairs_by_new_elements(ps, pnm, pl, NULL, 0, npivs, bl, mby,
+            nby, vm, bs, bht, st);
+    free(pnm);
 
     /* in the Boolean ring each new element f also gets the pairs with the
      * field equations x^2 + x of the variables x of its lead monomial,
@@ -548,8 +937,8 @@ static void insert_and_update_spairs(
      * pairs of the first k new elements */
     uint64_t *soff  = (uint64_t *)malloc((uint64_t)(npivs+1) * sizeof(uint64_t));
     uint64_t nrem   = 0;
-    for (j = 0; j < np; ++j) {
-        nrem  += pp[j].deg >= 0;
+    for (k = 0; k < npivs; ++k) {
+        nrem  += nkp[k];
     }
     spair_t *pq     = (spair_t *)malloc((nrem + nfp) * sizeof(spair_t));
     /* the lcms of the remaining pairs are inserted in bht */
@@ -559,7 +948,7 @@ static void insert_and_update_spairs(
     j = 0;
     soff[0] = 0;
     for (k = 0; k < npivs; ++k) {
-        for (i = 0; i < bl+k; ++i) {
+        for (i = 0; i < nkp[k]; ++i) {
             if (pp[off[k]+i].deg >= 0) {
                 pq[j] = pp[off[k]+i];
                 /* insert the lcm of the remaining new pair */
@@ -578,23 +967,15 @@ static void insert_and_update_spairs(
 
     /* Gebauer-Moeller: the old pair check of the later new elements for
      * the pairs of the earlier ones, the lcms are compared as above */
-    for (k = 1; k < npivs; ++k) {
-        const deg_t *kd = pdeg + off[k];
-        const deg_t *kt = ptd + off[k];
+    sdm_t *qnm  = (sdm_t *)malloc((unsigned long)(soff[npivs] + 1) * sizeof(sdm_t));
 #pragma omp parallel for num_threads(nthrds) private(j) \
         schedule(static, 4096)
-        for (j = 0; j < soff[k]; ++j) {
-            const bi_t g1 = pp[j].gen1;
-            const bi_t g2 = pp[j].gen2;
-            if (pp[j].deg >= 0 && kd[g1] <= pp[j].deg && kd[g2] <= pp[j].deg
-                    && check_monomial_division(pp[j].lcm, nch[k], bht)) {
-                const deg_t ld  = total_degree(bht->ev[pp[j].lcm], bht);
-                if (kt[g1] != ld && kt[g2] != ld) {
-                    pp[j].deg   =   -1;
-                }
-            }
-        }
+    for (j = 0; j < soff[npivs]; ++j) {
+        qnm[j]  = ~bht->hd[pp[j].lcm].sdm;
     }
+    remove_pairs_by_new_elements(pp, qnm, soff[npivs], soff, 1, npivs, bl,
+            mby, nby, vm, bs, bht, st);
+    free(qnm);
 
     /* remove useless pairs from pairset, old ones first, then the new
      * ones in the order of the new elements */
@@ -619,8 +1000,15 @@ static void insert_and_update_spairs(
             bs->red[lmps[i]] = 1;
         }
     }
+    for (k = 0; k < npivs; ++k) {
+        if (nby[k] > 0 && nby[k] <= npivs) {
+            bs->red[bl+k] = 1;
+        }
+    }
 
-    st->num_gb_crit +=  pl + np + nfp - psl->ld;
+    /* the pairs with redundant elements count as removed */
+    st->num_gb_crit +=  pl + (uint64_t)npivs * bl
+        + (uint64_t)npivs * (npivs - 1) / 2 + nfp - psl->ld;
 
     bs->ld += npivs;
 
@@ -631,9 +1019,16 @@ static void insert_and_update_spairs(
     free(off);
     free(soff);
     free(mby);
+    free(nby);
     free(pp);
-    free(pdeg);
-    free(ptd);
+    free(cand);
+    free(cvm);
+    free(cmby);
+    free(nkp);
+    free(csdm);
+    free(ctd);
+    free(cev);
+    free(cev8);
 }
 
 static void update_lm(
@@ -706,13 +1101,8 @@ static void update_basis_f4(
     ct0 = cputime();
     rt0 = realtime();
 
-    /* compute number of new pairs we need to handle at most */
-    len_t np  = bs->ld * npivs;
-    for (i = 1; i < npivs; ++i) {
-        np  = np + i;
-    }
-    check_enlarge_pairset(ps, np);
-
+    /* the pairset is enlarged by the number of the remaining new pairs
+     * in insert_and_update_spairs() */
     insert_and_update_spairs(ps, bs, bht, st, npivs);
 
     const bl_t lml          = bs->lml;

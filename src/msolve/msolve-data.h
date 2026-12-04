@@ -177,6 +177,11 @@ typedef struct{
   int32_t lex;     /* 1 for LEX instead of DRL, only with boolean_zeros */
   int32_t elim_drl; /* DRL Groebner basis first for elimination orders,
                      * see md_t in neogb/data.h */
+  /* number of generators at the end of the input file which come after
+   * the last generator left out because all its coefficients vanish
+   * modulo the field characteristic, all generators if none was left
+   * out, see get_coeffs_and_exponents_ff32() in iofiles.c */
+  int32_t ngens_last_kept;
 } data_gens_ff_t;
 
 typedef uint32_t szmat_t;

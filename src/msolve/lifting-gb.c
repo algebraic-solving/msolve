@@ -933,7 +933,18 @@ static inline int modpgbs_set(gb_modpoly_t modgbs,
       continue;
     }
     int32_t bc = modgbs->modpolys[i]->len - 1;
-    if(modgbs->wide){
+    if(modgbs->wide && !GB_PRIME_IS_WIDE(fc)){
+      /* a prime below 2^31 of the passes, see GB_PASS_PRIMES, after the
+         images were widened for primes of 52 bits: the basis has 32 bit
+         coefficients */
+      const uint32_t * const cfs = bs->cf_32[bs->hm[idx][COEFFS]];
+      uint64_t *dst = modgbs->modpolys[i]->cf_u64[modgbs->nprimes];
+      for (len_t j = 1; j < len; ++j) {
+        dst[bc] = cfs[j];
+        bc--;
+      }
+    }
+    else if(modgbs->wide){
       const uint64_t * const cfs = bs->cf_64[bs->hm[idx][COEFFS]];
       uint64_t *dst = modgbs->modpolys[i]->cf_u64[modgbs->nprimes];
       for (len_t j = 1; j < len; ++j) {
@@ -1026,7 +1037,20 @@ static int32_t gb_modular_trace_learning(gb_modpoly_t modgbs,
     bs_t *bs = NULL;
     int32_t err     = 0;
     st->f4_qq_round = 1;
-    bs = core_gba(bs_qq, st, &err, fc);
+    if ((neogb_sig_f4 == SIG_F4_DEFAULT
+         || (msolve_guided_learning && neogb_sig_f4 == -1))
+        && st->trace_level == NO_TRACER
+        && st->laopt < 40 && st->reduce_gb == 1 && st->nev == 0
+        && st->mo == 0 && !bs_qq->ht->boolean
+        && fc > ((uint64_t)1 << 16) && fc < ((uint64_t)1 << 31)) {
+        /* by default the trace is learned by F4 guided by a
+           signature-based run, see guided_trace_learning(): F4 then
+           reduces few rows to zero, and its trace is applied as any trace
+           of F4 */
+        bs = guided_trace_learning(bs_qq, st, (int32_t)fc, info_level, &err);
+    } else {
+        bs = core_gba(bs_qq, st, &err, fc);
+    }
     /* over the integers a lead coefficient other than +-1 ends the
      * modular computation, see st->zz_unit */
     if (st->zz_nonunit != 0) {
@@ -1144,6 +1168,66 @@ static bs_t *gb_modular_trace_apply(gb_modpoly_t modgbs,
       }
       return NULL;
   }
+  ht_t *bht = bs->ht;
+  for(len_t i = 0; i < modgbs->ld; i++){
+        if(modgbs->modpolys[i]->len < bs->hm[bs->lmps[i]][LENGTH]-1){
+            *bad = 2;
+            free_basis_and_only_local_hash_table_data(&bs);
+            return NULL;
+        }
+        if(modgbs->modpolys[i]->len > bs->hm[bs->lmps[i]][LENGTH]-1){
+            *bad = 1;
+            free_basis_and_only_local_hash_table_data(&bs);
+            return NULL;
+        }
+  }
+  int32_t lml = bs->lml;
+  if (st->nev > 0) {
+      int32_t j = 0;
+      for (len_t i = 0; i < bs->lml; ++i) {
+          if (bht->ev[bs->hm[bs->lmps[i]][OFFSET]][0] == 0) {
+              bs->lm[j]   = bs->lm[i];
+              bs->lmps[j] = bs->lmps[i];
+              ++j;
+          }
+      }
+      lml = j;
+  }
+  if (lml != num_gb) {
+      *bad = 2;
+      free_basis_and_only_local_hash_table_data(&bs);
+      return NULL;
+  }
+
+  if(st->nev){
+    get_lm_from_bs_trace_elim(bs, bht, leadmons_cur, num_gb);
+  }
+  else{
+    get_lm_from_bs_trace(bs, bht, leadmons_cur);
+  }
+
+  if(!equal_staircase(leadmons_cur, (int32_t *)leadmons_ori,
+                      num_gb, num_gb, bht->nv - st->nev)){
+    *bad = 1;
+    free_basis_and_only_local_hash_table_data(&bs);
+    return NULL;
+  }
+  return bs;
+}
+
+/* the checks of gb_modular_trace_apply() on a basis bs modulo a prime
+   computed by a pass at several primes, see core_f4_multi(): returns bs,
+   or NULL with *bad set to 1 or 2 (bs is then free-ed) when the prime is
+   bad */
+static bs_t *gb_check_trace_basis(gb_modpoly_t modgbs,
+                                  const int32_t num_gb,
+                                  const int32_t *leadmons_ori,
+                                  int32_t *leadmons_cur,
+                                  bs_t *bs,
+                                  md_t *st,
+                                  int *bad)
+{
+  *bad = 0;
   ht_t *bht = bs->ht;
   for(len_t i = 0; i < modgbs->ld; i++){
         if(modgbs->modpolys[i]->len < bs->hm[bs->lmps[i]][LENGTH]-1){
@@ -2650,6 +2734,25 @@ static void *gb_apply_worker(void *p){
 #define GB_PRIME_BITS_DEFAULT 31
 #endif
 
+/* The trace is applied at GB_PASS_PRIMES primes below 2^31 in one pass,
+   see core_f4_multi(), where a trial shows that this costs less per bit
+   of the modulus than the applications at single primes. With several
+   threads, each applying the trace at GB_PASS_PRIMES primes, the trial
+   is only made where an application at a single prime takes at most
+   GB_PASS_MAX_TIME seconds: passes by several threads at once compete
+   for the caches. With one thread the trial alone decides. */
+#define GB_PASS_PRIMES MULTI_PRIMES
+#define GB_PASS_MAX_TIME 0.25
+/* the trial follows this batch of single applications: the first one
+   also compiles the rounds of the trace, see core_f4_multi() */
+#define GB_PASS_TRIAL_BATCH 2
+/* the passes are taken where they cost less than GB_PASS_GAIN times
+   the single applications per bit of the modulus, the copy of the
+   images of each prime into the lifting data included; the margin is
+   for the rest of the lifting, which grows a little with the number of
+   primes (passes need about 1.7 times as many primes as 52 bit ones) */
+#define GB_PASS_GAIN 0.85
+
 /* a random prime of pbits bits */
 static uint64_t gb_random_prime(const int pbits){
   if(pbits == 52){
@@ -2915,17 +3018,37 @@ restart:
     }
     const int nb = nthreads / lthrds;
     dlift->batch = nb;
-    uint64_t *bprimes = (uint64_t *)malloc(nb * sizeof(uint64_t));
-    bs_t **bbs = (bs_t **)calloc(nb, sizeof(bs_t *));
-    int *bbad = (int *)calloc(nb, sizeof(int));
-    double *bstf4 = (double *)calloc(nb, sizeof(double));
+    /* Passes at GB_PASS_PRIMES primes of 31 bits per thread, see
+       GB_PASS_PRIMES, are taken after a trial pass following the batch
+       GB_PASS_TRIAL_BATCH of single primes; a batch then holds
+       GB_PASS_PRIMES primes per thread, the batch of the trial nb +
+       GB_PASS_PRIMES. Only traces learned by F4 are applied this way. */
+    const int bmax = nb * (GB_PASS_PRIMES + 1);
+    int passes = 0;
+    int pass_trial = msolve_multi_primes && fc == 0 && lthrds == 1
+      && st->nev == 0 && st->zz_unit == 0
+      && st->tr != NULL && st->tr->sgr == NULL;
+    /* the last prime of pbits bits taken, and the last one of 31 bits of
+       the passes where pbits is 52 */
+    uint64_t gcur = prime;
+    /* the single batches done, and the time of the copies of the images
+       of the primes into the lifting data, see modpgbs_set() */
+    int nsingle = 0;
+    double tcopy = 0;
+    int ncopy = 0;
+    uint64_t p31 = pbits == 52 ? gb_random_prime(31) : 0;
+    int bcnt = nb;
+    uint64_t *bprimes = (uint64_t *)malloc(bmax * sizeof(uint64_t));
+    bs_t **bbs = (bs_t **)calloc(bmax, sizeof(bs_t *));
+    int *bbad = (int *)calloc(bmax, sizeof(int));
+    double *bstf4 = (double *)calloc(bmax, sizeof(double));
     int bpos = nb;
     /* number of polynomials lifted when the free memory was last returned
        to the system (see below) */
     int32_t trimmed = 0;
     while(apply){
 
-      if(bpos == nb){
+      if(bpos == bcnt){
 #ifdef __GLIBC__
         if(dlift->S != trimmed){
           /* the modular images of the polynomials lifted since then have
@@ -2936,77 +3059,243 @@ restart:
           trimmed = dlift->S;
         }
 #endif
-        /* generate lucky prime numbers */
-        for(int i = 0; i < nb; i++){
-          prime = gb_next_prime(prime, pbits);
-          while(gb_is_unlucky_prime(prime, bs) || prime==primeinit){
-            prime = gb_next_prime(prime, pbits);
+        if(passes){
+          /* each thread applies the trace at GB_PASS_PRIMES primes of 31
+             bits in one pass */
+          const int np = nb * GB_PASS_PRIMES;
+          uint64_t *cur = pbits == 31 ? &gcur : &p31;
+          for(int i = 0; i < np; i++){
+            *cur = gb_next_prime(*cur, 31);
+            while(gb_is_unlucky_prime(*cur, bs) || *cur == primeinit){
+              *cur = gb_next_prime(*cur, 31);
+            }
+            bprimes[i] = *cur;
+            bbs[i]  = NULL;
+            bbad[i] = 0;
           }
-          bprimes[i] = prime;
-        }
-        /* over the integers, the smallest number of rounds done before a
-         * lead coefficient other than +-1 by the primes of the batch is
-         * kept, see run_f4 */
-        if(st->zz_unit != 0){
-          st->zz_rd = INT32_MAX;
-        }
-        /* F4 is run on lthrds threads for each prime */
-        st->info_level  = 0;
-        st->f4_qq_round = 2;
-        st->nthrds = lthrds;
-        if(lthrds == 1){
+          st->info_level  = 0;
+          st->f4_qq_round = 2;
+          st->nthrds = 1;
+          int pok[nb];
+          uint32_t pund[nb];
 #pragma omp parallel for num_threads(nb) schedule(static, 1)
-          for(int i = 0; i < nb; i++){
+          for(int t = 0; t < nb; t++){
             const double rt = realtime();
-            bbs[i] = gb_modular_trace_apply((*modgbsp), msd->num_gb[i],
-                                            msd->leadmons_ori[i],
-                                            msd->leadmons_current[i],
-                                            bs, st, bprimes[i], bbad + i);
-            bstf4[i] = realtime() - rt;
+            pok[t] = core_f4_multi(bs, st, bprimes + t * GB_PASS_PRIMES,
+                                   GB_PASS_PRIMES, bbs + t * GB_PASS_PRIMES,
+                                   pund + t);
+            const double tp = realtime() - rt;
+            for(int l = 0; pok[t] && l < GB_PASS_PRIMES; l++){
+              const int k = t * GB_PASS_PRIMES + l;
+              bstf4[k] = tp / GB_PASS_PRIMES;
+              if(bbs[k] == NULL){
+                /* a bad prime, or one the pass could not tell, applied
+                   alone below */
+                bbad[k] = !(pund[t] >> l & 1);
+              }
+              else{
+                bbs[k] = gb_check_trace_basis((*modgbsp), msd->num_gb[t],
+                                              msd->leadmons_ori[t],
+                                              msd->leadmons_current[t],
+                                              bbs[k], st, bbad + k);
+              }
+            }
           }
+          int nund = 0;
+          for(int t = 0; t < nb; t++){
+            if(!pok[t]){
+              /* the pass did not apply: these primes one after the other,
+                 and no passes any more */
+              passes = 0;
+              dlift->batch = nb;
+            }
+            for(int l = 0; l < GB_PASS_PRIMES; l++){
+              const int k = t * GB_PASS_PRIMES + l;
+              if(pok[t] && !(pund[t] >> l & 1)){
+                continue;
+              }
+              nund += pok[t];
+              const double rt = realtime();
+              bbs[k] = gb_modular_trace_apply((*modgbsp), msd->num_gb[0],
+                                              msd->leadmons_ori[0],
+                                              msd->leadmons_current[0],
+                                              bs, st, bprimes[k], bbad + k);
+              bstf4[k] = realtime() - rt;
+            }
+          }
+          /* no passes any more if most of their primes are left to single
+             applications */
+          if(nund > np / 2){
+            passes = 0;
+            dlift->batch = nb;
+          }
+          st->nthrds = nthreads;
+          bcnt = np;
+          bpos = 0;
         }
         else{
-          /* the primes are not applied in a parallel region: the parallel
-             regions of F4 would be nested in it, and libgomp starts new
-             threads for each nested region instead of reusing them. Each
-             prime is applied by a thread of its own, whose parallel regions
-             are not nested. This thread only waits: running F4 here on
-             lthrds threads would shrink its pool of nthreads threads, and
-             libgomp ends the threads in excess, losing their FLINT
-             caches. */
-          pthread_t *th = (pthread_t *)malloc(nb * sizeof(pthread_t));
-          int *started = (int *)calloc(nb, sizeof(int));
-          gb_apply_arg_t *args = (gb_apply_arg_t *)malloc(nb * sizeof(gb_apply_arg_t));
+          bcnt = nb;
+          nsingle++;
+          /* generate lucky prime numbers */
           for(int i = 0; i < nb; i++){
-            args[i].modgbs = (*modgbsp);
-            args[i].num_gb = msd->num_gb[i];
-            args[i].leadmons_ori = msd->leadmons_ori[i];
-            args[i].leadmons_cur = msd->leadmons_current[i];
-            args[i].bs = bs;
-            args[i].st = st;
-            args[i].prime = bprimes[i];
-            args[i].bad = bbad + i;
-            args[i].res = bbs + i;
-            args[i].time = bstf4 + i;
-          }
-          for(int i = 0; i < nb; i++){
-            started[i] = pthread_create(th + i, NULL, gb_apply_worker,
-                                        args + i) == 0;
-          }
-          for(int i = 0; i < nb; i++){
-            if(started[i]){
-              pthread_join(th[i], NULL);
+            gcur = gb_next_prime(gcur, pbits);
+            while(gb_is_unlucky_prime(gcur, bs) || gcur==primeinit){
+              gcur = gb_next_prime(gcur, pbits);
             }
-            else{
-              gb_apply_worker(args + i);
+            bprimes[i] = gcur;
+          }
+          /* over the integers, the smallest number of rounds done before a
+           * lead coefficient other than +-1 by the primes of the batch is
+           * kept, see run_f4 */
+          if(st->zz_unit != 0){
+            st->zz_rd = INT32_MAX;
+          }
+          /* F4 is run on lthrds threads for each prime */
+          st->info_level  = 0;
+          st->f4_qq_round = 2;
+          st->nthrds = lthrds;
+          if(lthrds == 1){
+#pragma omp parallel for num_threads(nb) schedule(static, 1)
+            for(int i = 0; i < nb; i++){
+              const double rt = realtime();
+              bbs[i] = gb_modular_trace_apply((*modgbsp), msd->num_gb[i],
+                                              msd->leadmons_ori[i],
+                                              msd->leadmons_current[i],
+                                              bs, st, bprimes[i], bbad + i);
+              bstf4[i] = realtime() - rt;
             }
           }
-          free(th);
-          free(started);
-          free(args);
+          else{
+            /* the primes are not applied in a parallel region: the parallel
+               regions of F4 would be nested in it, and libgomp starts new
+               threads for each nested region instead of reusing them. Each
+               prime is applied by a thread of its own, whose parallel regions
+               are not nested. This thread only waits: running F4 here on
+               lthrds threads would shrink its pool of nthreads threads, and
+               libgomp ends the threads in excess, losing their FLINT
+               caches. */
+            pthread_t *th = (pthread_t *)malloc(nb * sizeof(pthread_t));
+            int *started = (int *)calloc(nb, sizeof(int));
+            gb_apply_arg_t *args = (gb_apply_arg_t *)malloc(nb * sizeof(gb_apply_arg_t));
+            for(int i = 0; i < nb; i++){
+              args[i].modgbs = (*modgbsp);
+              args[i].num_gb = msd->num_gb[i];
+              args[i].leadmons_ori = msd->leadmons_ori[i];
+              args[i].leadmons_cur = msd->leadmons_current[i];
+              args[i].bs = bs;
+              args[i].st = st;
+              args[i].prime = bprimes[i];
+              args[i].bad = bbad + i;
+              args[i].res = bbs + i;
+              args[i].time = bstf4 + i;
+            }
+            for(int i = 0; i < nb; i++){
+              started[i] = pthread_create(th + i, NULL, gb_apply_worker,
+                                          args + i) == 0;
+            }
+            for(int i = 0; i < nb; i++){
+              if(started[i]){
+                pthread_join(th[i], NULL);
+              }
+              else{
+                gb_apply_worker(args + i);
+              }
+            }
+            free(th);
+            free(started);
+            free(args);
+          }
+          st->nthrds = nthreads;
+          /* The trial pass, once the trace has been applied (its compiled
+             rounds are needed by core_f4_multi()); its bases are taken as
+             those of the batch. With one prime per batch the pass may insert
+             the columns of the rounds into the hash table of bs (the
+             applications at single primes do not share it, see
+             st->share_ht); passes at the same time by several threads need
+             the columns stored with the rounds. */
+          if(pass_trial && nsingle >= GB_PASS_TRIAL_BATCH
+             && (nb == 1 || core_f4_multi_read_only(st))){
+            pass_trial = 0;
+            double ts = 0;
+            int ns = 0;
+            for(int i = 0; i < nb; i++){
+              if(!bbad[i]){
+                ts += bstf4[i];
+                ns++;
+              }
+            }
+            ts = ns > 0 ? ts / ns : -1;
+            /* the tests set NEOGB_MULTI_FORCE to take the passes wherever
+               they are possible */
+            const int force = getenv("NEOGB_MULTI_FORCE") != NULL;
+            if(ts > 0 && (nthreads == 1 || ts <= GB_PASS_MAX_TIME || force)){
+              uint64_t *cur = pbits == 31 ? &gcur : &p31;
+              uint64_t *tpr = bprimes + nb;
+              for(int l = 0; l < GB_PASS_PRIMES; l++){
+                *cur = gb_next_prime(*cur, 31);
+                while(gb_is_unlucky_prime(*cur, bs) || *cur == primeinit){
+                  *cur = gb_next_prime(*cur, 31);
+                }
+                tpr[l] = *cur;
+                bbs[nb + l]  = NULL;
+                bbad[nb + l] = 0;
+              }
+              st->info_level  = 0;
+              st->f4_qq_round = 2;
+              st->nthrds = 1;
+              const double rt = realtime();
+              uint32_t und;
+              const int r = core_f4_multi(bs, st, tpr, GB_PASS_PRIMES, bbs + nb,
+                                          &und);
+              const double tp = realtime() - rt;
+              st->nthrds = nthreads;
+              if(r){
+                for(int l = 0; l < GB_PASS_PRIMES; l++){
+                  const int k = nb + l;
+                  bstf4[k] = tp / GB_PASS_PRIMES;
+                  if(bbs[k] == NULL && (und >> l & 1)){
+                    /* the pass could not tell this prime, it is applied
+                       alone */
+                    const double rs = realtime();
+                    bbs[k] = gb_modular_trace_apply((*modgbsp), msd->num_gb[0],
+                                                    msd->leadmons_ori[0],
+                                                    msd->leadmons_current[0],
+                                                    bs, st, tpr[l], bbad + k);
+                    bstf4[k] = realtime() - rs;
+                  }
+                  else if(bbs[k] == NULL){
+                    bbad[k] = 1;
+                  }
+                  else{
+                    bbs[k] = gb_check_trace_basis((*modgbsp), msd->num_gb[0],
+                                                  msd->leadmons_ori[0],
+                                                  msd->leadmons_current[0],
+                                                  bbs[k], st, bbad + k);
+                  }
+                }
+                bcnt = nb + GB_PASS_PRIMES;
+                /* the cost per bit of the modulus, the copy of the images of
+                   a prime into the lifting data included */
+                const double tc = ncopy > 0 ? tcopy / ncopy : 0;
+                /* no passes either if most of the primes of the pass are
+                   left to single applications */
+                passes = (force || (tp / GB_PASS_PRIMES + tc) / 31.0
+                          < GB_PASS_GAIN * (ts + tc) / pbits)
+                  && __builtin_popcount(und) <= GB_PASS_PRIMES / 2;
+                if(passes){
+                  dlift->batch = nb * GB_PASS_PRIMES;
+                }
+                if(info_level > 1){
+                  fprintf(VERBSTREAM, "(pass at %d primes of 31 bits: %.4f s, "
+                          "one prime of %d bits: %.4f s, copy of a prime: "
+                          "%.4f s%s)", GB_PASS_PRIMES, tp, pbits, ts, tc,
+                          passes ? ", passes" : "");
+                }
+              }
+            }
+          }
+          bpos = 0;
         }
-        st->nthrds = nthreads;
-        bpos = 0;
       }
       const int bi = bpos++;
       prime = bprimes[bi];
@@ -3026,13 +3315,16 @@ restart:
 
       if(bbs[bi] != NULL){
         /* copy of data for multi-mod computation */
+        const double rtc = realtime();
         modpgbs_set((*modgbsp), bbs[bi], bbs[bi]->ht, prime, dlift->S, st->nev,
                     nthreads);
+        tcopy += realtime() - rtc;
+        ncopy++;
         free_basis_and_only_local_hash_table_data(&(bbs[bi]));
       }
 
       if(st->zz_nonunit != 0){
-        gb_free_batch(bbs, bprimes, bbad, bstf4, nb);
+        gb_free_batch(bbs, bprimes, bbad, bstf4, bmax);
         data_lift_clear(dlift);
         gb_modpoly_without_hash_table_clear((*modgbsp));
         free_rrec_data(recdata1);
@@ -3115,7 +3407,7 @@ restart:
         if(pbits == 52){
           wide_restarts++;
         }
-        gb_free_batch(bbs, bprimes, bbad, bstf4, nb);
+        gb_free_batch(bbs, bprimes, bbad, bstf4, bmax);
         /* return core_groebner_qq(modgbsp, bs, msd, st, errp, fc, print_gb); */
         goto restart;
 
@@ -3168,7 +3460,7 @@ restart:
       /* this is where learn could be reset to 1 */
       /* but then duplicated datas and others should be free-ed */
     }
-    gb_free_batch(bbs, bprimes, bbad, bstf4, nb);
+    gb_free_batch(bbs, bprimes, bbad, bstf4, bmax);
     if (info_level){
       fprintf(VERBSTREAM, " \n-------------------------------------------------\
 -----------------------------------------------------\n");
@@ -3407,6 +3699,14 @@ gb_modpoly_t *groebner_qq(
 void print_msolve_gbtrace_qq(data_gens_ff_t *gens,
                             msflags_t flags)
 {
+  /* the options --gb-prime-bits and --local-threads are only known to
+     this lifting, which is used if one of them is given */
+  if (msolve_gb_lifting != 2 && gens->gb_prime_bits == 0
+      && gens->gb_local_threads == 0) {
+    /* the lifting of lifting-gb-sig.c, see option --gb-lifting */
+    gl_print_msolve_gbtrace_qq(gens, flags);
+    return;
+  }
   gb_modpoly_t *modgbsp;
 
   modgbsp = groebner_qq(gens, flags);
@@ -3512,6 +3812,15 @@ int64_t export_groebner_qq(
         const int32_t info_level
         )
 {
+    if (msolve_gb_lifting != 2) {
+        /* the lifting of lifting-gb-sig.c, see option --gb-lifting */
+        return gl_export_groebner_qq(mallocp, bld, blen, bexp, bcf, lens,
+                exps, cfs, field_char, mon_order, elim_block_len, nr_vars,
+                nr_gens, ht_size, nr_threads, max_nr_pairs, reset_ht,
+                la_option, print_gb, reduce_gb, pbm_file, truncate_lifting,
+                info_level);
+    }
+
     /* timings */
     double ct0, ct1, rt0, rt1;
     ct0 = cputime();

@@ -33,6 +33,12 @@ For a local build optimized for the build machine, run
 `./configure CFLAGS="-O2 -march=native"`. Omit `-march=native` when building
 binaries for other machines; use the intended compiler target instead.
 
+On x86 CPUs `msolve` is compiled with `-Wa,-mbranches-within-32B-boundaries`
+if the assembler supports this option, i.e. with GNU binutils 2.34 or newer.
+It aligns jumps to 32 byte boundaries, which avoids a slowdown of up to
+about 10% on CPUs affected by the Intel JCC erratum (Skylake to Cascade
+Lake). With older binutils `msolve` is built without it.
+
 # Input File Format
 
 More informations are given in the tutorial (see [https://msolve.lip6.fr](https://msolve.lip6.fr))
@@ -148,6 +154,115 @@ memory needed grow with 2^n and with the square of the number of common
 zeros. With the option `--lex` the basis is computed w.r.t. the 
 lexicographical order instead of the graded reverse lexicographical one, 
 only together with `--boolean-zeros`. 
+
+## Signature-based F4
+
+For Groebner bases w.r.t. the graded reverse lexicographical order (`-g 1`
+and `-g 2`) `msolve` can run a signature-based variant of F4 (a batched F5:
+each round builds one F4 matrix from all pending signatures of least
+degree, rows reducing to zero give syzygy signatures and are never
+computed again). It is selected by the flag
+```
+./msolve -g 2 --signature-f4 SIG -f in.ms -o out.ms
+```
+with `SIG` one of
+
+- `-1` the signature-based F4 is used for computations over prime fields
+  (over GF(16) and GF(256) only on request, see below), but not for
+  learning traces over the rationals;
+- `0` never, plain F4 is used;
+- `1` also for learning the traces of computations over the rationals;
+- `2` as `1`, but without handing over to F4 (for testing);
+- `3` as `-1` over prime fields; over the rationals the trace is learned by
+  F4, which only selects the S-pairs not reducing to zero in a
+  signature-based run (guided learning, see below).
+
+The default is `-1`; for Groebner bases over the rationals it is `3` with the
+default lifting `--gb-lifting 2`, and `1` with `--gb-lifting 0` or `1`. The
+signature-based F4 is only used for the graded reverse lexicographical
+order, i.e. not with elimination orders (`-e`), not in the boolean ring, and
+only for prime fields below 2^31. Where it does not pay off it *hands over*:
+the run is stopped and the plain F4 starts again from the input generators.
+The reason is printed with `-v 1` as `signature-based F4 hands over to F4
+(...)`: e.g. the S-pairs of an update become too many compared to the work
+done, too few zero reductions or too many divisible new elements in the
+first rounds past the lead degree, a dense matrix, a degree beyond what the
+packed monomials hold, or a round whose reductions grow too fast. With
+`--signature-f4 2` it never hands over. The result is the same reduced
+Groebner basis as with F4, only the computation differs.
+
+With `-v 2` the rounds are printed in the table of the F4 rounds, with one
+legend for both parts: `sel` is then the number of signatures in the matrix
+and `pairs` the number of pending signatures. After a hand-over the rows of
+F4 continue in the same table. Details of each round are printed from `-v 3`
+on.
+
+### Prime fields, GF(16) and GF(256)
+
+Over prime fields below 2^31 the signature-based F4 is on by default. Over
+the binary extension fields GF(16) and GF(256) F4 is about as fast on
+average and much faster on some inputs, so the signature-based F4 is only
+run there with `--signature-f4 1` or `2`. Over GF(2) and in the boolean ring
+it is not available.
+
+### Groebner bases over the rationals
+
+Over the rationals `msolve` computes the Groebner basis modulo primes: the
+computation at a first prime learns a *trace*, which is applied at more
+primes (unlucky primes are detected and skipped). The coefficients are
+reconstructed from the images by the Chinese remainder theorem and rational
+reconstruction, and each reconstructed polynomial is checked against its
+images at further primes (a probabilistic check, not a certificate that the
+result is a Groebner basis). By default the trace is learned by F4 guided by
+a signature-based run: F4 only reduces the S-pairs whose lcms are lead terms of
+that run, so that it reduces few rows to zero, and its trace is cheaper to
+apply than the record of the signature-based run. With `--gb-lifting 0` or `1`
+and the default `--signature-f4 1` the trace is the record of the
+signature-based run, which is replayed at the other primes: rows reducing to
+zero are not computed again.
+The replay uses 31 bit primes or, where the first applications show that this
+pays off, 61 bit primes (fewer primes are needed). Where many primes are
+needed, the signature-based trace is replaced by a trace learned by F4 guided
+by it, as that one is cheaper to apply. If the signature-based run hands over
+to F4, the trace is learned by F4 as usual. `--signature-f4 3` always learns
+the trace by guided F4, as the default lifting does (this costs more where
+the signature-based run is expensive), `--signature-f4 0` by plain F4.
+
+The lifting of the coefficients is selected by
+```
+./msolve -g 2 --gb-lifting GBL -f in.ms -o out.ms
+```
+where `GBL=0` reconstructs each coefficient by CRT and rational
+reconstruction, and `GBL=1` computes the mixed radix digits of the
+coefficients times their common denominator, so that a coefficient costs as
+many primes as it has bits, and uses rational reconstruction only for new
+denominators. `GBL=2` (default) selects the lifting of the multi-threaded
+version of `msolve`, which is also used for the strong Groebner bases over
+the integers: by default the traces are learned by F4 guided by a
+signature-based run, as with `--signature-f4 3` (by plain F4 with
+`--signature-f4 0` or `-1`, by the signature-based F4 with `1` or `2`), the
+coefficients are reconstructed by CRT and rational reconstruction, or by LLL
+for the coefficients missed by the witness denominators, with primes of 31 or
+52 bits (`--gb-prime-bits`), and the primes of a batch can be applied on
+threads of their own (`--local-threads`). Where a trial shows that this costs
+less per bit of the modulus, a trace learned by F4 is applied at eight primes
+of 31 bits at once (with several threads, each thread applies it at eight
+primes, but only where an application at one prime is short). The options
+`--gb-prime-bits` and `--local-threads` are only known to this lifting, which
+is used whenever one of them is given. All values of `GBL` give the same
+Groebner basis.
+
+## Linear algebra
+
+The flag `-l LIN` (`--linear-algebra`) selects the linear algebra of the
+Groebner basis computations over prime fields: `1` exact sparse / dense, `2`
+exact sparse (default), `42` and `44` probabilistic (sparse / dense resp.
+sparse linearization), `45` as `44`, but the basis is then proven exactly and
+computed again with `2` if the proof fails, so the result is exact (faster
+where many rows reduce to zero, else up to several times slower; as `2` over
+the rationals), `46` as `44`, where with one thread the combinations are
+formed in blocks of rows that grow while they give no new pivots
+(probabilistic).
 
 # Solving over the real numbers
 

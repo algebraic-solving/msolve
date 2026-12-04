@@ -84,7 +84,17 @@ typedef uint32_t rba_t;  /* reducer binary array */
 typedef uint32_t ind_t;  /* index in hash table structure */
 typedef uint32_t sdm_t;  /* short divmask for faster divisibility checks */
 typedef uint32_t len_t;  /* length type for different structures */
-typedef uint16_t exp_t;  /* exponent type */
+/* exponent type: 16 bits, or 32 bits if EXP32 is defined; EXP_LANES
+ * exponents fill 128 bits */
+#ifdef EXP32
+typedef uint32_t exp_t;
+#define EXP_LANES 4
+#define EXP_MAX   INT32_MAX   /* degrees are also stored as deg_t */
+#else
+typedef uint16_t exp_t;
+#define EXP_LANES 8
+#define EXP_MAX   UINT16_MAX
+#endif
 typedef int32_t deg_t;   /* (total) degree of polynomial */
 typedef len_t bi_t;      /* basis index of element */
 typedef len_t bl_t;      /* basis load */
@@ -124,7 +134,10 @@ struct ht_t
 {
     exp_t **ev;   /* exponent vector */
     hd_t *hd;     /* hash data */
-    hi_t *hmap;   /* hash map */
+    hi_t *hmap;   /* hash map: an index of an entry is less than hsz, its
+                   * slot holds the bits of its hash value above those of
+                   * hsz-1 and the index, so that most other entries can
+                   * be told apart without reading their hash data */
     len_t elo;    /* load of exponent vector before current step */
     hl_t eld;     /* load of exponent vector */
     hl_t esz;     /* size of exponent vector */
@@ -156,6 +169,12 @@ struct ht_t
     ht_t *spare;  /* list of freed copies of this hash table which are
                    * reused by copy_hash_table, linked via next */
     ht_t *next;   /* next copy in the list orig->spare */
+    hi_t *cl;     /* if not NULL, the terms of the matrix rows generated
+                   * in this table are its columns, cl holds the cld
+                   * entries of the current matrix in the order they are
+                   * met, their idx is nonzero, see add_matrix_columns() */
+    hl_t cld;     /* load of cl */
+    hl_t clsz;    /* size of cl */
 };
 
 /* S-pair types */
@@ -207,6 +226,10 @@ struct bs_t
                        elements in basis */
     ht_t *ht;       /* hash table for basis elements */
     int8_t *red;    /* tracks redundancy of basis elements */
+    int8_t ght;     /* 1 if ht is the hash table of the basis this one is
+                       copied from, see copy_basis_mod_p() */
+    int8_t hcp;     /* 1 if ht is a copy of that hash table: the entries
+                       it had keep their positions */
     hm_t **hm;      /* hashed monomials representing exponents */
     sm_t *sm;       /* signatures for F5-style computations */
     si_t *si;       /* signatures index for F5-style computations */
@@ -226,6 +249,8 @@ struct mat_t
                         /* entries, coefficients are handled via linking */
                         /* to coefficient arrays */
     rba_t **rba;        /* bit array for each row to be reduced storing */
+    rba_t *rbb;         /* the memory of the bit arrays in rba when learning,
+                         * see allocate_reducer_bit_arrays() */
                         /* if a reducer row is used during reduction. */
                         /* Thus we can reconstruct the trace for the */
                         /* rows not reduced to zero easily by bitwise */
@@ -235,6 +260,12 @@ struct mat_t
                         /* to coefficient arrays. */
     hm_t *rrb;          /* if not NULL, all reducer rows are stored in */
                         /* this one block */
+    const hm_t *rcf;    /* if not NULL, the reducer rows are those of a
+                         * matrix stored in the trace, they are not
+                         * changed: rcf[i] is the coefficient index of the
+                         * basis element of rr[i], see tc_t */
+    int8_t rin;         /* 1 if the reducer rows lie in the trace, the
+                         * matrix does not own them */
     cf8_t **cf_8;       /* coefficients for finite fields (8 bit) */
     cf16_t **cf_16;     /* coefficients for finite fields (16 bit) */
     cf32_t **cf_32;     /* coefficients for finite fields (32 bit) */
@@ -328,13 +359,24 @@ struct td_t
 typedef struct tc_t tc_t;
 struct tc_t
 {
-    uint8_t *rows;      /* compressed rows, first the nru reducer rows,
-                         * then the nrl to be reduced rows: the header
-                         * entries (LENGTH first) as varints, then the
-                         * differences of consecutive column indices as
-                         * zigzag encoded varints */
+    uint8_t *rows;      /* rows, first the nru reducer rows, then the nrl
+                         * to be reduced rows. If raw is 0 they are
+                         * compressed: the header entries (LENGTH first)
+                         * as varints, then the differences of consecutive
+                         * column indices as zigzag encoded varints. If
+                         * raw is 1 they are stored as they are. */
     unsigned long *ro;  /* start of each row in rows */
+    int raw;            /* 1 if the rows are not compressed */
+    hm_t *rcf;          /* if not NULL, the reducer rows are stored with
+                         * the positions nrl + i of their coefficients in
+                         * the matrix, as the linear algebra sets them,
+                         * and rcf[i] holds the coefficient index of the
+                         * basis element of the i-th one, so that the
+                         * linear algebra reads them in place */
     exp_t *ev;    /* exponent vectors of the columns ncl,...,nc-1 */
+    hi_t *hc;     /* if not NULL, the positions of the columns ncl,...,nc-1
+                   * in the hash table of the input basis, which the
+                   * applications of the trace share */
     len_t nru;    /* number of reducer rows */
     len_t nrl;    /* number of to be reduced rows */
     len_t ncl;    /* number of known pivot columns */
@@ -349,6 +391,9 @@ struct trace_t
     td_t *td;     /* array of trace data for each round of F4 */
     ts_t *ts;     /* array of trace data for each saturation step */
     len_t ltd;    /* load of trace data td */
+    int8_t fin;   /* 1 if td[ltd] holds the final reduction of the basis,
+                   * its rows to be reduced are the minimal basis
+                   * elements, see reduce_final_basis() */
     len_t lts;    /* load of trace data ts */
     len_t std;    /* size allocated for trace data td */
     len_t sts;    /* size allocated for trace data ts */
@@ -368,6 +413,8 @@ struct trace_t
      * afterwards. The trace may be applied for several primes in
      * parallel, so the entries are published atomically. */
     tc_t **tc;    /* matrices of the rounds in column representation */
+    unsigned long tcraw; /* bytes of the rows of the matrices of tc stored
+                          * uncompressed */
     hm_t **bsp;   /* reference supports of basis elements used for tc in
                    * the format length, coefficient index, hashes */
     len_t bsz;    /* number of basis elements, i.e. size of bsp */
@@ -383,6 +430,15 @@ struct trace_t
     uint64_t nmadd;
     uint64_t nterms;
     uint64_t nmadd_new;
+    int8_t ech;   /* 1 if the input generators are put in reduced row
+                   * echelon form first */
+    hm_t *glm;    /* their lead terms then, in the basis hash table */
+    len_t gnlm;   /* their number */
+    len_t *gperm; /* if not NULL, the input generators were sorted by
+                   * decreasing lead terms when the trace was learned:
+                   * the i-th one was the gperm[i]-th one before, see
+                   * sort_input_generators() */
+    void *sgr;    /* the record of a signature-based run, see sigf4.c */
 };
 
 
@@ -434,6 +490,7 @@ struct md_t
     double update_rtime;
     double convert_rtime;
     double f4_rtime;
+    double sig_f4_rtime;
     double reduce_gb_rtime;
     double tracer_rtime;
     double rht_rtime;
@@ -484,6 +541,19 @@ struct md_t
     int32_t boolean; /* computation in the Boolean ring over GF(2) */
     int32_t mo; /* monomial ordering: 0=DRL, 1=LEX*/
     int32_t laopt;
+    int32_t sig_f4;   /* 1 if the signature-based F4 is tried first */
+    int32_t sig_legend; /* 1 if the legend of the rounds is printed already */
+    /* if not NULL, F4 is guided by a known reduced Groebner basis: its
+     * ngref lead terms are in gref, gcov marks the ones divisible by the
+     * lead term of an element of the basis of F4 among the first gchk
+     * ones, the S-pairs with the lcms in glcm (nglcm hashes, sorted) are
+     * selected first, see select_spairs_by_minimal_degree() */
+    hm_t *glcm;
+    len_t nglcm;
+    hm_t *gref;
+    len_t ngref;
+    int8_t *gcov;
+    len_t gchk;
     int32_t init_hts;
     int32_t nthrds;
     int32_t reset_ht;
@@ -500,6 +570,14 @@ struct md_t
     int32_t ff_bits;
     int32_t nf;
     int32_t f4_qq_round;
+    int32_t share_ht; /* 1 if the applications of a trace work on the hash
+                       * table of the input basis, one after the other */
+    volatile double *deadline; /* if not NULL and deadline[0] > 0, an
+                                * application of a trace stops with an
+                                * error before a round after the time
+                                * deadline[0], see realtime(), unless
+                                * its remaining time is estimated below
+                                * deadline[1], see apply_given_up() */
     int32_t zz; /* 1 for strong Groebner bases over the integers */
     int32_t zz_unit; /* 1 if the computation modulo a prime has to be the image
                         of an integer computation, i.e. all new pivots must
@@ -541,6 +619,11 @@ struct md_t
 /* extern bs_t *initialize_basis(
  *         const int32_t ngens
  *         ); */
+/* 1 if the signature-based F4 is tried first, see sigf4.c */
+/* the default of neogb_sig_f4, see data.c */
+#define SIG_F4_DEFAULT -2
+extern int32_t neogb_sig_f4;
+
 extern void normalize_initial_basis(
         bs_t *bs,
         const uint64_t fc

@@ -38,16 +38,29 @@ static inline void set_exponent_vector(
     const len_t nev = st->nev;
     const len_t off = ebl - nev + 1;
 
+    const int32_t * const e = iev + (int64_t)nv * idx;
+    int64_t d0 = 0, d1 = 0;
+    for (i = 0; i < nev; ++i) {
+        d0  +=  e[i];
+    }
+    for (i = nev; i < nv; ++i) {
+        d1  +=  e[i];
+    }
+    /* each exponent is bounded by its block degree */
+    if (d0 > EXP_MAX || d1 > EXP_MAX) {
+        exponent_overflow();
+    }
+
     ev[0]   = 0;
     ev[ebl] = 0;
 
     for (i = 0; i < nev; ++i) {
-        ev[i+1] = (exp_t)(iev+((int64_t)nv * idx))[i];
+        ev[i+1] = (exp_t)e[i];
         /* degree */
         ev[0]   +=  ev[i+1];
     }
     for (i = nev; i < nv; ++i) {
-        ev[i+off] = (exp_t)(iev+((int64_t)nv * idx))[i];
+        ev[i+off] = (exp_t)e[i];
         /* degree */
         ev[ebl]    +=  ev[i+off];
     }
@@ -849,7 +862,8 @@ int validate_input_data_64(
         *max_nr_pairsp  =   0;
     }
     if (*la_optionp != 1 && *la_optionp != 2 &&
-            *la_optionp != 42 && *la_optionp != 44) {
+            *la_optionp != 42 && *la_optionp != 44 && *la_optionp != 45
+            && *la_optionp != 46) {
         fprintf(ERRSTREAM, "Fixes linear algebra option to exact sparse.\n");
         *la_optionp =   2;
     }
@@ -1147,6 +1161,8 @@ void linear_algebra(
                     probabilistic_sparse_dense_linear_algebra_2_ff_8(mat, tbr, bs, st);
                     return;
                 case 44:
+                case 45:
+                case 46:
                     probabilistic_sparse_linear_algebra_ff_8(mat, tbr, bs, st);
                     return;
                 default:
@@ -1168,6 +1184,8 @@ void linear_algebra(
                     probabilistic_sparse_dense_linear_algebra_2_ff_16(mat, tbr, bs, st);
                     return;
                 case 44:
+                case 45:
+                case 46:
                     probabilistic_sparse_linear_algebra_ff_16(mat, tbr, bs, st);
                     return;
                 default:
@@ -1189,6 +1207,8 @@ void linear_algebra(
                     probabilistic_sparse_dense_linear_algebra_2_ff_64(mat, tbr, bs, st);
                     return;
                 case 44:
+                case 45:
+                case 46:
                     probabilistic_sparse_linear_algebra_ff_64(mat, tbr, bs, st);
                     return;
                 default:
@@ -1211,6 +1231,8 @@ void linear_algebra(
                     probabilistic_sparse_dense_linear_algebra_2_ff_32(mat, tbr, bs, st);
                     return;
                 case 44:
+                case 45:
+                case 46:
                     probabilistic_sparse_linear_algebra_ff_32(mat, tbr, bs, st);
                     return;
                 default:

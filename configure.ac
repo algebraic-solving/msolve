@@ -68,6 +68,16 @@ AC_TYPE_UINT8_T
 
 
 AX_COUNT_CPUS
+# On x86 CPUs affected by the Intel JCC erratum (Skylake to Cascade Lake)
+# jumps crossing or ending on a 32 byte boundary are slow; the assembler
+# can align them, which also makes the timings less dependent on the
+# placement of the code. Needs GNU binutils 2.34 or newer.
+AX_CHECK_COMPILE_FLAG([-Wa,-mbranches-within-32B-boundaries],
+    [BRANCH_ALIGN_FLAGS="-Wa,-mbranches-within-32B-boundaries"],
+    [BRANCH_ALIGN_FLAGS=""],
+    [-Werror])
+AC_SUBST([BRANCH_ALIGN_FLAGS])
+
 # Record the SIMD kernels enabled for this compilation in the configure summary.
 msolve_simd_kernels=
 AC_DEFUN([MSOLVE_CHECK_TARGET_FEATURE], [
@@ -325,6 +335,9 @@ AC_CONFIG_LINKS([
  input_files/f4sat-zero-input.ms:input_files/f4sat-zero-input.ms
  output_files/f4sat-zero-input.res:output_files/f4sat-zero-input.res
  test/diff/diff_f4sat-zero-input.sh:test/diff/diff_f4sat-zero-input.sh
+ input_files/f4sat-constant-input.ms:input_files/f4sat-constant-input.ms
+ output_files/f4sat-constant-input.res:output_files/f4sat-constant-input.res
+ test/diff/diff_f4sat-constant-input.sh:test/diff/diff_f4sat-constant-input.sh
  input_files/fekete-valdes-n5-qq.ms:input_files/fekete-valdes-n5-qq.ms
  output_files/fekete-valdes-n5-qq.P1.d0.p128.res:output_files/fekete-valdes-n5-qq.P1.d0.p128.res
  output_files/fekete-valdes-n5-qq.P1.d0.p1024.res:output_files/fekete-valdes-n5-qq.P1.d0.p1024.res
@@ -578,6 +591,26 @@ AC_CONFIG_LINKS([
  output_files/univariate-wilkinson-both-signs.p128.res:output_files/univariate-wilkinson-both-signs.p128.res
  output_files/univariate-wilkinson-both-signs.p1024.res:output_files/univariate-wilkinson-both-signs.p1024.res
  test/diff/diff_univariate-wilkinson-both-signs.sh:test/diff/diff_univariate-wilkinson-both-signs.sh
+ test/diff/diff_cyclic5-qq-wide.sh:test/diff/diff_cyclic5-qq-wide.sh
+ test/diff/diff_gb-lifting-qq.sh:test/diff/diff_gb-lifting-qq.sh
+ test/diff/diff_guided-learning-qq.sh:test/diff/diff_guided-learning-qq.sh
+ test/diff/diff_kat7-qq-wide.sh:test/diff/diff_kat7-qq-wide.sh
+ test/diff/diff_multi-primes-qq.sh:test/diff/diff_multi-primes-qq.sh
+ test/diff/diff_multi-primes-support-qq.sh:test/diff/diff_multi-primes-support-qq.sh
+ input_files/multi-primes-support-qq.ms:input_files/multi-primes-support-qq.ms
+ output_files/multi-primes-support-qq.res:output_files/multi-primes-support-qq.res
+ input_files/multi-primes-support2-qq.ms:input_files/multi-primes-support2-qq.ms
+ output_files/multi-primes-support2-qq.res:output_files/multi-primes-support2-qq.res
+ test/diff/diff_threads-qq.sh:test/diff/diff_threads-qq.sh
+ test/diff/diff_trace-cache-compressed-qq.sh:test/diff/diff_trace-cache-compressed-qq.sh
+ test/diff/diff_zero-coefficients-p7.sh:test/diff/diff_zero-coefficients-p7.sh
+ test/diff/diff_zero-generator-last-p31.sh:test/diff/diff_zero-generator-last-p31.sh
+ test/diff/diff_zero-coefficients-syntax-p7.sh:test/diff/diff_zero-coefficients-syntax-p7.sh
+ test/diff/diff_source-gb-sig.sh:test/diff/diff_source-gb-sig.sh
+ input_files/zero-coefficients-p7.ms:input_files/zero-coefficients-p7.ms
+ input_files/zero-generator-last-p31.ms:input_files/zero-generator-last-p31.ms
+ output_files/zero-coefficients-p7.g2.res:output_files/zero-coefficients-p7.g2.res
+ output_files/kat7-qq.g2.res:output_files/kat7-qq.g2.res
 ])
 AC_OUTPUT
 AC_MSG_NOTICE([SIMD kernels:${msolve_simd_kernels:- none}])

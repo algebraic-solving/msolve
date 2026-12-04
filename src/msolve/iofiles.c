@@ -112,6 +112,36 @@ static inline int64_t coefficient_gf2x(const char *term, int64_t field_char)
     return e == digits ? 1 : (e[-1] - '0') & 1;
 }
 
+/* returns the integer coefficient at the beginning of term modulo the
+ * prime field_char, in [0, field_char): the digits are reduced while they
+ * are read, so integers of any size are taken correctly, and a missing
+ * coefficient stands for 1 resp. -1 */
+static inline int64_t coefficient_mod_p(const char *term, int64_t field_char)
+{
+    const char *s  = term;
+    int neg        = 0;
+    while (*s == ' ' || *s == '+' || *s == '-') {
+        if (*s == '-') {
+            neg ^= 1;
+        }
+        ++s;
+    }
+    const unsigned __int128 p = (unsigned __int128)field_char;
+    unsigned __int128 r       = 0;
+    const char *digits        = s;
+    while (*s >= '0' && *s <= '9') {
+        r = (r * 10 + (unsigned)(*s - '0')) % p;
+        ++s;
+    }
+    if (s == digits) {
+        r = 1 % p;
+    }
+    if (neg && r != 0) {
+        r = p - r;
+    }
+    return (int64_t)r;
+}
+
 static inline int store_exponent(const char *term, data_gens_ff_t *gens, int64_t pos)
 {
     len_t i, j, k;
@@ -346,6 +376,106 @@ static inline int32_t display_monomial_full(FILE *file, const int nv,
   return b;
 }
 
+/* output through a buffer: the polynomials of a basis are written term by
+ * term, formatting each coefficient and exponent by fprintf took a large
+ * part of the time of small computations */
+typedef struct {
+    FILE *f;
+    char *b;
+    size_t n;
+    size_t sz;
+} obuf_t;
+
+static inline void ob_flush(
+        obuf_t *o
+        )
+{
+    if (o->n > 0) {
+        fwrite(o->b, 1, o->n, o->f);
+        o->n = 0;
+    }
+}
+
+static inline void ob_put(
+        obuf_t *o,
+        const char *s,
+        const size_t len
+        )
+{
+    if (o->n + len > o->sz) {
+        ob_flush(o);
+        if (len > o->sz) {
+            fwrite(s, 1, len, o->f);
+            return;
+        }
+    }
+    memcpy(o->b + o->n, s, len);
+    o->n += len;
+}
+
+static inline void ob_char(
+        obuf_t *o,
+        const char c
+        )
+{
+    if (o->n == o->sz) {
+        ob_flush(o);
+    }
+    o->b[o->n++] = c;
+}
+
+/* the decimal digits of v */
+static inline void ob_u64(
+        obuf_t *o,
+        uint64_t v
+        )
+{
+    char t[20];
+    int i = 20;
+    do {
+        t[--i] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v != 0);
+    ob_put(o, t + i, (size_t)(20 - i));
+}
+
+/* the decimal digits of v, with a minus sign where v is negative */
+static inline void ob_mpz(
+        obuf_t *o,
+        const mpz_t v
+        )
+{
+    /* mpz_get_str() writes at most the digits, the sign and the
+     * terminating null character */
+    const size_t len = mpz_sizeinbase(v, 10) + 2;
+    if (o->n + len > o->sz) {
+        ob_flush(o);
+        if (len > o->sz) {
+            mpz_out_str(o->f, 10, v);
+            return;
+        }
+    }
+    mpz_get_str(o->b + o->n, 10, v);
+    o->n += strlen(o->b + o->n);
+}
+
+/* the hexadecimal digits of v after 0x */
+static inline void ob_hex(
+        obuf_t *o,
+        uint64_t v
+        )
+{
+    char t[18];
+    int i = 18;
+    do {
+        t[--i] = "0123456789abcdef"[v & 15];
+        v >>= 4;
+    } while (v != 0);
+    t[--i] = 'x';
+    t[--i] = '0';
+    ob_put(o, t + i, (size_t)(18 - i));
+}
+
 static void print_msolve_polynomials_ff(
         FILE *file,
         const bi_t from,
@@ -496,76 +626,82 @@ static void print_msolve_polynomials_ff(
             }
         }
     } else {
-        fprintf(file, "[");
+        /* the strings "*name^" of the variables */
+        size_t *vl  = (size_t *)malloc((unsigned long)nv * sizeof(size_t));
+        char **vp   = (char **)malloc((unsigned long)nv * sizeof(char *));
+        for (k = 0; k < nv; ++k) {
+            vl[k] = strlen(vnames[k]) + 2;
+            vp[k] = (char *)malloc(vl[k] + 1);
+            vp[k][0] = '*';
+            memcpy(vp[k] + 1, vnames[k], vl[k] - 2);
+            vp[k][vl[k] - 1] = '^';
+            vp[k][vl[k]] = '\0';
+        }
+        fflush(file);
+        obuf_t ob = {file, (char *)malloc(1 << 16), 0, 1 << 16};
+        ob_char(&ob, '[');
         for (i = from; i < to; ++i) {
             idx = bs->lmps[i];
             if (bs->hm[idx] == NULL) {
-                fprintf(file, "0");
+                ob_char(&ob, '0');
             } else {
                 hm  = bs->hm[idx]+OFFSET;
                 len = bs->hm[idx][LENGTH];
-                switch (st->ff_bits) {
-                case 0 :
-                  if (st->zz != 0) {
-                    gmp_fprintf(file, "%Zd", bs->cf_qq[bs->hm[idx][COEFFS]][0]);
-                  } else {
-                    fprintf(file, "%u", bs->cf_32[bs->hm[idx][COEFFS]][0]);
-                  }
-                  break;
-                case 8:
-                  fprintf(file, hex ? "0x%x" : "%u", bs->cf_8[bs->hm[idx][COEFFS]][0]);
-                  break;
-                case 16:
-                  fprintf(file, "%u", bs->cf_16[bs->hm[idx][COEFFS]][0]);
-                  break;
-                case 32:
-                  fprintf(file, "%u", bs->cf_32[bs->hm[idx][COEFFS]][0]);
-                  break;
-                case 64:
-                  fprintf(file, "%" PRIu64, bs->cf_64[bs->hm[idx][COEFFS]][0]);
-                  break;
-                }
-                for (k = 0; k < nv; ++k) {
-                    if (ht->ev[hm[0]][evi[k]] > 0) {
-                        fprintf(file, "*%s^%u",vnames[k], ht->ev[hm[0]][evi[k]]);
+                const len_t ci = bs->hm[idx][COEFFS];
+                for (j = 0; j < len; ++j) {
+                    if (j > 0 && !(st->ff_bits == 0 && st->zz != 0
+                                   && mpz_sgn(bs->cf_qq[ci][j]) < 0)) {
+                        ob_char(&ob, '+');
+                    }
+                    switch (st->ff_bits) {
+                    case 0:
+                        if (st->zz != 0) {
+                            /* integer coefficients */
+                            ob_flush(&ob);
+                            gmp_fprintf(file, "%Zd", bs->cf_qq[ci][j]);
+                        } else {
+                            ob_u64(&ob, bs->cf_32[ci][j]);
+                        }
+                        break;
+                    case 8:
+                        if (hex) {
+                            ob_hex(&ob, bs->cf_8[ci][j]);
+                        } else {
+                            ob_u64(&ob, bs->cf_8[ci][j]);
+                        }
+                        break;
+                    case 16:
+                        ob_u64(&ob, bs->cf_16[ci][j]);
+                        break;
+                    case 32:
+                        ob_u64(&ob, bs->cf_32[ci][j]);
+                        break;
+                    case 64:
+                        ob_u64(&ob, bs->cf_64[ci][j]);
+                        break;
+                    }
+                    const exp_t * const e = ht->ev[hm[j]];
+                    for (k = 0; k < nv; ++k) {
+                        if (e[evi[k]] > 0) {
+                            ob_put(&ob, vp[k], vl[k]);
+                            ob_u64(&ob, e[evi[k]]);
+                        }
                     }
                 }
-                for (j = 1; j < len; ++j) {
-		  switch (st->ff_bits) {
-		  case 0:
-		    if (st->zz != 0) {
-		      const mpz_t *c = &(bs->cf_qq[bs->hm[idx][COEFFS]][j]);
-		      gmp_fprintf(file, mpz_sgn(*c) < 0 ? "%Zd" : "+%Zd", *c);
-		    } else {
-		      fprintf(file, "+%u", bs->cf_32[bs->hm[idx][COEFFS]][j]);
-		    }
-		    break;
-		  case 8:
-		    fprintf(file, hex ? "+0x%x" : "+%u", bs->cf_8[bs->hm[idx][COEFFS]][j]);
-		    break;
-		  case 16:
-		    fprintf(file, "+%u", bs->cf_16[bs->hm[idx][COEFFS]][j]);
-		    break;
-		  case 32:
-		    fprintf(file, "+%u", bs->cf_32[bs->hm[idx][COEFFS]][j]);
-		    break;
-		  case 64:
-		    fprintf(file, "+%" PRIu64, bs->cf_64[bs->hm[idx][COEFFS]][j]);
-		    break;
-		  }
-		  for (k = 0; k < nv; ++k) {
-		    if (ht->ev[hm[j]][evi[k]] > 0) {
-		      fprintf(file, "*%s^%u",vnames[k], ht->ev[hm[j]][evi[k]]);
-		    }
-		  }
-                }
-	    }
-	    if (i < to-1) {
-	      fprintf(file, ",\n");
-	    } else {
-	      fprintf(file, "]:\n");
-	    }
+            }
+            if (i < to-1) {
+                ob_put(&ob, ",\n", 2);
+            } else {
+                ob_put(&ob, "]:\n", 3);
+            }
         }
+        ob_flush(&ob);
+        free(ob.b);
+        for (k = 0; k < nv; ++k) {
+            free(vp[k]);
+        }
+        free(vp);
+        free(vl);
     }
     free(evi);
 }
@@ -960,120 +1096,66 @@ static inline void get_term(const char *line, char **prev_pos,
 
 
 /*assumes that coeffs in file fit in word size */
+/* the terms whose coefficients are zero modulo the characteristic are
+ * left out, *kept is set to the number of terms stored */
 static int get_coefficient_ff_and_term_from_line(char *line, int32_t nterms,
                                           int64_t field_char,
-                                          data_gens_ff_t *gens, int64_t pos){
+                                          data_gens_ff_t *gens, int64_t pos,
+                                          int32_t *kept){
   char *prev_pos = NULL;
   size_t term_size = 50000;
   char *term  = (char *)malloc(term_size * sizeof(char));
   int64_t cf_tmp  = 0; /** temp for coefficient value, possibly coeff is negative. */
+  int32_t w = 0; /* number of terms stored */
 
   prev_pos = line;
-  get_term(line, &prev_pos, &term, &term_size);
-  if(term != NULL){
-    int64_t iv_tmp;
+  for(int64_t j = 0; j < nterms; j++){
+    get_term(line, &prev_pos, &term, &term_size);
+    if (term == NULL) {
+      if (j == 0) {
+        free(term);
+        return 1;
+      }
+      continue;
+    }
     if (is_gf2_ext(field_char)) {
       /* zero coefficients are possible, e.g. for even integers, neogb
        * removes these terms */
-      iv_tmp = coefficient_gf2x(term, field_char);
-      if (iv_tmp < 0) {
+      cf_tmp = coefficient_gf2x(term, field_char);
+      if (cf_tmp < 0) {
         fprintf(stderr, "Error when parsing term %s (coefficient is not an element of GF(%" PRId64 ")).\n", term, field_char);
         free(term);
         return 1;
       }
     } else {
-    errno = 0;
-    iv_tmp  = (int64_t)strtoll(term, NULL, 10);
-    if (errno == ERANGE) {
-      fprintf(stderr, "Error when parsing term %s (coefficient out of range)\n", term);
-      free(term);
-      return 1;
-    }
-    if (iv_tmp == 0) {
-      switch (term[0]) {
-          case '0':
-            iv_tmp = 0;
-            break;
-          case '-':
-            iv_tmp = -1;
-            break;
-          default:
-            iv_tmp = 1;
-            break;
+      cf_tmp  = coefficient_mod_p(term, field_char);
+      if (cf_tmp == 0) {
+        /* the term is left out, but it is checked as the others are:
+         * its exponents are read into the row of the next term, which
+         * is cleared again */
+        if (store_exponent(term, gens, (pos + w) * (int64_t)gens->nvars)) {
+          free(term);
+          return 1;
+        }
+        memset(gens->exps + (pos + w) * (int64_t)gens->nvars, 0,
+               (size_t)gens->nvars * sizeof(int32_t));
+        continue;
       }
-    }
-    iv_tmp %= field_char;
-    if (iv_tmp == 0) {
-      fprintf(stderr, "Error when parsing term %s (coefficient cannot be 0 modulo %" PRId64 ").\n", term, field_char);
-      free(term);
-      return 1;
-    }
-    if (iv_tmp < 0) {
-      iv_tmp  +=  field_char; //MS change int -> long int
-    }
     }
     if (gens->cfs_64 != NULL) {
-      gens->cfs_64[pos] = iv_tmp;
+      gens->cfs_64[pos+w] = cf_tmp;
     } else {
-      gens->cfs[pos]  = (int32_t)iv_tmp;
+      gens->cfs[pos+w] = (int32_t)cf_tmp;
     }
-    if (store_exponent(term, gens, pos * (int64_t)gens->nvars)) {
+    if (store_exponent(term, gens, (pos + w) * (int64_t)gens->nvars)) {
       free(term);
       return 1;
     }
-    for(int64_t j = 1; j < nterms; j++){
-      get_term(line, &prev_pos, &term, &term_size);
-      if (term != NULL) {
-        if (is_gf2_ext(field_char)) {
-          cf_tmp = coefficient_gf2x(term, field_char);
-          if (cf_tmp < 0) {
-            fprintf(stderr, "Error when parsing term %s (coefficient is not an element of GF(%" PRId64 ")).\n", term, field_char);
-            free(term);
-            return 1;
-          }
-        } else {
-        errno = 0;
-        cf_tmp  = (int64_t)strtoll(term, NULL, 10);
-        if (errno == ERANGE) {
-          fprintf(stderr, "Error when parsing term %s (coefficient out of range)\n", term);
-          free(term);
-          return 1;
-        }
-
-        if (cf_tmp == 0) {
-          if (term[0] == '-') {
-            cf_tmp = -1;
-          } else {
-            cf_tmp = 1;
-          }
-        }
-        cf_tmp %= field_char;
-        if (cf_tmp == 0) {
-          fprintf(stderr, "Error when parsing term %s (coefficient cannot be 0 modulo %" PRId64 ").\n", term, field_char);
-          free(term);
-          return 1;
-        }
-        if (cf_tmp < 0) {
-          cf_tmp  += field_char;
-        }
-        }
-        if (gens->cfs_64 != NULL) {
-          gens->cfs_64[pos+j] = cf_tmp;
-        } else {
-          gens->cfs[pos+j] = (int32_t)cf_tmp;
-        }
-        if (store_exponent(term, gens, (pos + j) * (int64_t)gens->nvars)) {
-          free(term);
-          return 1;
-        }
-      }
-      //      store_exponent(term, basis, ht);
-    }
-    free(term);
-    return 0;
+    w++;
   }
   free(term);
-  return 1;
+  *kept = w;
+  return 0;
 }
 
 static void beginning_strterm_to_mpz(char *str, mpz_t *num, mpz_t *den){
@@ -1204,16 +1286,39 @@ static void get_coeffs_and_exponents_ff32(FILE *fh, nelts_t all_nterms,
             i--;
             continue;
         }
+        int32_t kept = 0;
         if(get_coefficient_ff_and_term_from_line(line, gens->lens[i], gens->field_char,
-                    gens, pos)){
+                    gens, pos, &kept)){
             fprintf(ERRSTREAM, "Error when reading file (exit but things need to be free-ed)\n");
             free(line);
             fclose(fh);
             exit(1);
         }
-        pos += gens->lens[i];
+        gens->lens[i] = kept;
+        pos += kept;
     }
     free(line);
+    /* generators all of whose coefficients are zero modulo the
+     * characteristic are left out; the generators after the last one
+     * left out are counted, as options -S, -C and -n give the last
+     * generators a role of their own */
+    int32_t ng = 0;
+    gens->ngens_last_kept = *nr_gens;
+    for (int32_t i = 0; i < *nr_gens; i++) {
+        if (gens->lens[i] > 0) {
+            gens->lens[ng++] = gens->lens[i];
+        } else {
+            gens->ngens_last_kept = *nr_gens - 1 - i;
+        }
+    }
+    if (ng == 0) {
+        fprintf(ERRSTREAM, "All input generators vanish modulo %" PRId64 ".\n",
+                gens->field_char);
+        exit(1);
+    }
+    *nr_gens     = ng;
+    gens->ngens  = ng;
+    gens->nterms = pos;
 }
 
 
@@ -1273,6 +1378,7 @@ static inline void initialize_data_gens(int32_t nvars, int32_t ngens, int64_t fi
   gens->linear_form_base_coef = 0;
   gens->rand_linear = 0;
   gens->zz = 0;
+  gens->ngens_last_kept = ngens;
   gens->lens = (int32_t *)malloc(sizeof(int32_t) * ngens);
 }
 

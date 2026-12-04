@@ -56,6 +56,7 @@ void free_rrec_data(rrec_data_t recdata);
 #include "duplicate.c"
 #include "linear.c"
 #include "lifting.c"
+#include "lifting-gb-sig.c"
 #include "lifting-gb.c"
 #include "separating.c"
 #include "splitting.c"
@@ -381,6 +382,7 @@ data_gens_ff_t *allocate_data_gens() {
 
   gens->elim = 0;
   gens->elim_drl = 2;
+  gens->ngens_last_kept = 0;
   return gens;
 }
 
@@ -2265,6 +2267,16 @@ static int32_t *initial_modular_step(
     check_and_set_linear_poly(nlins_ptr, linvars, lineqs_ptr, bs->ht,
                               leadmons[0], bs);
     if (has_dimension_zero(bs->lml, bs->ht->nv, leadmons[0])) {
+        if (print_gb && !PRINT_LEX_GB(print_gb)) {
+            /* only the Groebner basis is asked for: the monomial basis
+             * of the quotient, whose enumeration may cost more than the
+             * basis itself, is not needed */
+            *dim       = 0;
+            *dquot_ori = -1;
+            free_basis_without_hash_table(&(bs));
+            free(bs);
+            return NULL;
+        }
         long dquot = 0;
         int32_t *lmb = monomial_basis(bs->lml, bs->ht->nv, leadmons[0], &dquot);
 
@@ -3097,9 +3109,23 @@ int msolve_trace_qq(mpz_param_t *mpz_paramp,
    * read some input data for applying heuristics */
   calculate_divmask(bs_qq->ht);
 
-  /* sort initial elements, smallest lead term first */
-  sort_r(bs_qq->hm, (unsigned long)bs_qq->ld, sizeof(hm_t *), initial_input_cmp,
-         bs_qq->ht);
+  /* the signature-based F4 takes the generators in their given order,
+   * the order of the indices of the signatures follows the input as
+   * read; the plain F4 sorts the initial elements, smallest lead term
+   * first (gebauer-1988 §4.6) */
+  {
+      const int sig_run = (gens->field_char == 0)
+          ? (use_signatures > 0)
+          : (use_signatures != 0
+              && gens->field_char > 2
+              && gens->field_char < ((uint64_t)1 << 31)
+              && !is_gf2_ext(gens->field_char) && st->mo == 0
+              && st->nev == 0);
+      if (!sig_run) {
+          sort_r(bs_qq->hm, (unsigned long)bs_qq->ld, sizeof(hm_t *), initial_input_cmp,
+                 bs_qq->ht);
+      }
+  }
   if (gens->field_char == 0) {
     remove_content_of_initial_basis(bs_qq);
     /* generate lucky prime numbers */
@@ -3906,6 +3932,10 @@ int msolve_trace_qq(mpz_param_t *mpz_paramp,
           if (split) {
             split_data_clear(&sp);
           }
+          /* the caller starts again with another initial prime, which
+           * initializes the parametrization again */
+          mpz_param_clear(*mpz_paramp);
+          mpz_param_init(*mpz_paramp);
           return -4;
         }
       }

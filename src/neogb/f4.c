@@ -115,16 +115,18 @@ static void clear_matrix(
         mat_t *mat
         )
 {
-    len_t i;
-    for (i = 0; i < mat->rbal; ++i) {
-        free(mat->rba[i]);
-    }
+    /* the bit arrays lie in mat->rbb, see allocate_reducer_bit_arrays() */
+    free(mat->rbb);
+    mat->rbb  = NULL;
+    mat->rbal = 0;
     free(mat->rba);
     mat->rba  = NULL;
     free(mat->rr);
     mat->rr = NULL;
     free(mat->rrb);
     mat->rrb = NULL;
+    mat->rcf = NULL;
+    mat->rin = 0;
     free(mat->tr);
     mat->tr  = NULL;
     free(mat->cf_8);
@@ -353,13 +355,351 @@ start:
     print_round_information_footer(VERBSTREAM, md);
 }
 
+/* Puts the input generators bs->hm[0], ..., bs->hm[ngens-1] in reduced row
+ * echelon form: one matrix holds the generators alone, without reducers,
+ * and its new pivots replace them. The new generators span the same vector
+ * space, so the ideal is unchanged; generators depending on the others
+ * vanish. The signature-based F4 reduces a row only by rows of smaller
+ * signature, so without this step the tails of the generators may keep
+ * lead terms of other generators, which blows up the first matrices. */
+static int32_t echelonize_input_generators(
+        mat_t *mat,
+        bs_t *bs,
+        md_t *md
+        )
+{
+    len_t i, j, k;
+
+    ht_t *bht      = bs->ht;
+    ht_t *sht      = md->ht;
+    const len_t ng = (len_t)md->ngens;
+
+    if (ng < 2 || bht->boolean || md->ff_bits == 0) {
+        return 0;
+    }
+
+    exp_t etmp[bht->evl];
+    memset(etmp, 0, (unsigned long)(bht->evl) * sizeof(exp_t));
+
+    mat->tr = (hm_t **)malloc((unsigned long)ng * sizeof(hm_t *));
+    mat->rr = NULL;
+    mat->sz = mat->nr = mat->nrl = ng;
+    mat->nru = mat->nc = 0;
+    for (i = 0; i < ng; ++i) {
+        mat->tr[i]         = multiplied_poly_to_matrix_row(
+                sht, bht, 0, etmp, bs->hm[i]);
+        mat->tr[i][MULT]   = 0;
+        mat->tr[i][BINDEX] = i;
+    }
+    /* the generators' monomials are in the basis hash table already,
+     * so the new rows are mapped back without inserting into it */
+    hi_t *s2b = (hi_t *)malloc((unsigned long)sht->eld * sizeof(hi_t));
+    for (i = 0; i < ng; ++i) {
+        const hm_t * const r = mat->tr[i];
+        const hm_t * const b = bs->hm[i];
+        for (j = OFFSET; j < r[LENGTH]+OFFSET; ++j) {
+            s2b[r[j]] = b[j];
+        }
+    }
+    /* no known pivots: all columns are right columns */
+    for (i = 1; i < sht->eld; ++i) {
+        sht->hd[i].idx = 1;
+    }
+    if (md->info_level > 1) {
+        fprintf(VERBSTREAM, "input in echelon form ");
+    }
+    convert_hashes_to_columns(mat, md, sht);
+    mat->nc = mat->ncl + mat->ncr;
+
+    /* the echelon form is not part of the trace, each prime computes it,
+     * the lead terms are compared below. Its rows are taken in the order
+     * of the generators whose rows won their pivots, which depends on the
+     * order of the reductions in parallel, so it is computed with one
+     * thread: the order must be the same at all primes. */
+    const tl_t tl   = md->trace_level;
+    const int32_t nt = md->nthrds;
+    md->trace_level = NO_TRACER;
+    md->nthrds      = 1;
+    linear_algebra(mat, bs, bs, md);
+    md->trace_level = tl;
+    md->nthrds      = nt;
+    if (md->info_level > 1) {
+        fprintf(VERBSTREAM, "\n");
+    }
+
+    const len_t np  = mat->np;
+    const hi_t *hcm = md->hcm;
+    hm_t **rows     = mat->tr;
+
+    /* the old generators are not needed anymore */
+    for (i = 0; i < ng; ++i) {
+        const len_t ci = bs->hm[i][COEFFS];
+        switch (md->ff_bits) {
+            case 8:
+                free(bs->cf_8[ci]);
+                bs->cf_8[ci] = NULL;
+                break;
+            case 16:
+                free(bs->cf_16[ci]);
+                bs->cf_16[ci] = NULL;
+                break;
+            case 32:
+                free(bs->cf_32[ci]);
+                bs->cf_32[ci] = NULL;
+                break;
+            case 64:
+                free(bs->cf_64[ci]);
+                bs->cf_64[ci] = NULL;
+                break;
+            default:
+                break;
+        }
+        free(bs->hm[i]);
+        bs->hm[i] = NULL;
+    }
+    /* the rows stand at the position of the generator whose row won its
+     * pivot; the basis takes them in the generators' order, which fixes
+     * the order of the indices of the signatures (gebauer-1988 §4.6:
+     * with the inputs ordered by decreasing head term, an element is
+     * redundant exactly when a later one's head term divides its own) */
+    hm_t **gold = (hm_t **)calloc((unsigned long)ng, sizeof(hm_t *));
+    len_t ngs = 0; /* rows that kept the index of their generator */
+    for (k = 0; k < np; ++k) {
+        const len_t b = (len_t)rows[k][BINDEX];
+        if (b < ng && gold[b] == NULL) {
+            gold[b] = rows[k];
+            ngs++;
+        }
+    }
+    if (ngs != np) {
+        /* the linear algebra combined rows, so the indices of the
+         * generators are lost (probabilistic variants); take the rows in
+         * the echelon's pivot order, largest lead term first */
+        memset(gold, 0, (unsigned long)ng * sizeof(hm_t *));
+        for (k = 0; k < np; ++k) {
+            gold[k] = rows[np-1-k];
+        }
+    }
+    /* compact the surviving rows in generator order */
+    {
+        len_t kk = 0;
+        for (k = 0; k < ng; ++k) {
+            if (gold[k] != NULL) {
+                gold[kk++] = gold[k];
+            }
+        }
+    }
+    for (k = 0; k < np; ++k) {
+        hm_t *r         = gold[k];
+        const len_t len = r[LENGTH]+OFFSET;
+        for (j = OFFSET; j < len; ++j) {
+            r[j] = s2b[hcm[r[j]]];
+        }
+        deg_t deg = bht->hd[r[OFFSET]].deg;
+        if (md->nev > 0) {
+            for (j = OFFSET+1; j < len; ++j) {
+                if (deg < bht->hd[r[j]].deg) {
+                    deg = bht->hd[r[j]].deg;
+                }
+            }
+        }
+        switch (md->ff_bits) {
+            case 8:
+                bs->cf_8[k]  = mat->cf_8[r[COEFFS]];
+                break;
+            case 16:
+                bs->cf_16[k] = mat->cf_16[r[COEFFS]];
+                break;
+            case 32:
+                bs->cf_32[k] = mat->cf_32[r[COEFFS]];
+                break;
+            case 64:
+                bs->cf_64[k] = mat->cf_64[r[COEFFS]];
+                break;
+            default:
+                break;
+        }
+        r[COEFFS] = k;
+        r[DEG]    = deg;
+        bs->hm[k] = r;
+        if (deg == 0) {
+            bs->constant = 1;
+        }
+    }
+    free(gold);
+    free(s2b);
+    clean_hash_table(sht);
+    clear_matrix(mat);
+
+    /* when learning a trace the lead terms are recorded, when applying it
+     * they must agree, otherwise the prime is bad */
+    int32_t bad = 0;
+    if (md->trace_level == LEARN_TRACER) {
+        md->tr->ech  = 1;
+        md->tr->gnlm = np;
+        md->tr->glm  = (hm_t *)malloc((unsigned long)(np + 1) * sizeof(hm_t));
+        for (k = 0; k < np; ++k) {
+            md->tr->glm[k] = bs->hm[k][OFFSET];
+        }
+    } else if (md->trace_level == APPLY_TRACER) {
+        bad = np != md->tr->gnlm;
+        for (k = 0; k < np && bad == 0; ++k) {
+            bad = bs->hm[k][OFFSET] != md->tr->glm[k];
+        }
+    }
+    md->ngens = np;
+    return bad;
+}
+
+/* copies resp. restores the input generators bs->hm[0], ..., bs->hm[n-1]
+ * with their coefficients */
+static void copy_generators(
+        hm_t ***hp,
+        void ***cp,
+        const bs_t * const bs,
+        const len_t n,
+        const md_t * const md
+        )
+{
+    len_t i;
+    hm_t **h = (hm_t **)malloc((unsigned long)(n + 1) * sizeof(hm_t *));
+    void **c = (void **)malloc((unsigned long)(n + 1) * sizeof(void *));
+    for (i = 0; i < n; ++i) {
+        const hm_t *b    = bs->hm[i];
+        const len_t len  = b[LENGTH];
+        const len_t ci   = b[COEFFS];
+        h[i] = (hm_t *)malloc((unsigned long)(len + OFFSET) * sizeof(hm_t));
+        memcpy(h[i], b, (unsigned long)(len + OFFSET) * sizeof(hm_t));
+        const void *src  = md->ff_bits == 8 ? (const void *)bs->cf_8[ci]
+            : md->ff_bits == 16 ? (const void *)bs->cf_16[ci]
+            : (const void *)bs->cf_32[ci];
+        const size_t sz  = md->ff_bits == 8 ? 1 : (md->ff_bits == 16 ? 2 : 4);
+        c[i] = malloc((unsigned long)len * sz);
+        memcpy(c[i], src, (unsigned long)len * sz);
+    }
+    *hp = h;
+    *cp = c;
+}
+
+static void restore_generators(
+        hm_t **h,
+        void **c,
+        bs_t *bs,
+        const len_t n,
+        md_t *md
+        )
+{
+    len_t i;
+    /* the current generators go */
+    for (i = 0; i < (len_t)md->ngens; ++i) {
+        const len_t ci = bs->hm[i][COEFFS];
+        switch (md->ff_bits) {
+            case 8:
+                free(bs->cf_8[ci]);
+                bs->cf_8[ci] = NULL;
+                break;
+            case 16:
+                free(bs->cf_16[ci]);
+                bs->cf_16[ci] = NULL;
+                break;
+            default:
+                free(bs->cf_32[ci]);
+                bs->cf_32[ci] = NULL;
+                break;
+        }
+        free(bs->hm[i]);
+        bs->hm[i] = NULL;
+    }
+    for (i = 0; i < n; ++i) {
+        h[i][COEFFS] = i;
+        bs->hm[i]    = h[i];
+        switch (md->ff_bits) {
+            case 8:
+                bs->cf_8[i] = (cf8_t *)c[i];
+                break;
+            case 16:
+                bs->cf_16[i] = (cf16_t *)c[i];
+                break;
+            default:
+                bs->cf_32[i] = (cf32_t *)c[i];
+                break;
+        }
+    }
+    free(h);
+    free(c);
+    md->ngens = n;
+}
+
+/* decreasing lead monomials, ties by increasing position */
+static int gens_lead_cmp(
+        const void *a,
+        const void *b,
+        void *htp
+        )
+{
+    /* pointers to the positions of the generators in bs->hm */
+    hm_t * const * const x = *(hm_t * const * const *)a;
+    hm_t * const * const y = *(hm_t * const * const *)b;
+    const int c = monomial_cmp((*y)[OFFSET], (*x)[OFFSET], (const ht_t *)htp);
+    if (c != 0) {
+        return c;
+    }
+    return (x > y) - (x < y);
+}
+
+/* puts the input generators in the order perm: the i-th one is the
+ * perm[i]-th one before */
+static void permute_input_generators(
+        bs_t *bs,
+        const len_t * const perm,
+        const len_t n
+        )
+{
+    len_t i;
+
+    hm_t **h = (hm_t **)malloc((unsigned long)n * sizeof(hm_t *));
+    for (i = 0; i < n; ++i) {
+        h[i] = bs->hm[perm[i]];
+    }
+    memcpy(bs->hm, h, (unsigned long)n * sizeof(hm_t *));
+    free(h);
+}
+
+/* Sorts the input generators by decreasing lead monomials, ties keep
+ * their order, and returns the permutation, see
+ * permute_input_generators(). The update enters them in this order, then
+ * the Gebauer-Moeller criteria remove more pairs, as for the new elements
+ * of a round, which are entered with the largest lead monomial first. */
+static len_t *sort_input_generators(
+        bs_t *bs,
+        const md_t * const md
+        )
+{
+    len_t i;
+    const len_t n = (len_t)md->ngens;
+
+    hm_t ***p = (hm_t ***)malloc((unsigned long)n * sizeof(hm_t **));
+    for (i = 0; i < n; ++i) {
+        p[i] = bs->hm + i;
+    }
+    sort_r(p, (unsigned long)n, sizeof(hm_t **), gens_lead_cmp, bs->ht);
+    len_t *perm = (len_t *)malloc((unsigned long)n * sizeof(len_t));
+    for (i = 0; i < n; ++i) {
+        perm[i] = (len_t)(p[i] - bs->hm);
+    }
+    free(p);
+    permute_input_generators(bs, perm, n);
+    return perm;
+}
+
 static int32_t initialize_f4(
         bs_t **lbsp,
         md_t **lmdp,
         mat_t **matp,
         md_t *gmd,
         bs_t *gbs,
-        uint64_t fc
+        uint64_t fc,
+        int32_t *errp
         )
 {
     bs_t *bs     = *lbsp;
@@ -416,13 +756,90 @@ static int32_t initialize_f4(
         md->min_deg_in_first_deg_fall = INT32_MAX;
     }
 
+    /* the signature-based F4 computes the basis or hands over to F4,
+     * which then starts from the input generators in echelon form */
+    md->sig_f4 = neogb_sig_f4;
+    *lbsp  = bs;
+    *matp  = mat;
+    *lmdp  = md;
+    if (md->trace_level == APPLY_TRACER) {
+        /* as when the trace was learned */
+        if (md->tr->ech) {
+            bs->ld = 0;
+            if (echelonize_input_generators(mat, bs, md)) {
+                *errp = 1;
+                return 1;
+            }
+            bs->ld = md->ngens;
+        }
+        if (md->tr->gperm != NULL) {
+            permute_input_generators(bs, md->tr->gperm, (len_t)md->ngens);
+        }
+        if (md->tr->sgr != NULL) {
+            if (!sig_f4_replay(bs, md, (sg_rec_t *)md->tr->sgr)) {
+                if (md->info_level > 0) {
+                    fprintf(ERRSTREAM, "Signature-based trace does not apply, bad prime.");
+                }
+                *errp = 1;
+            }
+            return 1;
+        }
+    } else if (sig_f4_applicable(bs, md)) {
+        bs->ld = 0;
+        /* F4 starts from the input generators as read where the signature
+         * based F4 hands over */
+        const len_t ng0 = (len_t)md->ngens;
+        hm_t **gh0 = NULL;
+        void **gc0 = NULL;
+        copy_generators(&gh0, &gc0, bs, ng0, md);
+        echelonize_input_generators(mat, bs, md);
+        sg_rec_t *rec = NULL;
+        if (md->trace_level == LEARN_TRACER) {
+            rec = (sg_rec_t *)calloc(1, sizeof(sg_rec_t));
+        }
+        if (sig_f4(bs, md, rec)) {
+            if (rec != NULL) {
+                md->tr->sgr = rec;
+            }
+            for (len_t i = 0; i < ng0; ++i) {
+                free(gh0[i]);
+                free(gc0[i]);
+            }
+            free(gh0);
+            free(gc0);
+            return 1;
+        }
+        sg_rec_free(rec);
+        restore_generators(gh0, gc0, bs, ng0, md);
+        if (md->trace_level == LEARN_TRACER) {
+            md->tr->ech = 0;
+            free(md->tr->glm);
+            md->tr->glm  = NULL;
+            md->tr->gnlm = 0;
+        }
+        bs->ld = 0;
+    }
 
     /* move input generators to basis and generate first spairs.
        always check redundancy since input generators may be redundant
        even so they are homogeneous. */
     if (md->trace_level != APPLY_TRACER) {
+        len_t *perm = sort_input_generators(bs, md);
+        if (md->trace_level == LEARN_TRACER) {
+            md->tr->gperm = perm;
+        } else {
+            free(perm);
+        }
         md->np = md->ngens;
         done   = update(bs, md);
+    }
+    /* when applying a trace, the rounds insert the terms of their
+     * matrices in the basis hash table, which the applications share, so
+     * that the next applications find them there, and the new basis
+     * elements need not be inserted, see round_hash_table(). Otherwise a
+     * hash table per round, which holds only its columns, is faster. */
+    if (md->trace_level == APPLY_TRACER && bs->ght && !bs->ht->boolean) {
+        start_matrix_columns(bs->ht);
     }
 
     *lbsp  = bs;
@@ -549,14 +966,14 @@ static int32_t compute_new_elements(
     len_t i;
 
     ht_t *ht  = bs->ht;
-    ht_t *sht = md->ht;
+    ht_t *sht = round_hash_table(bs, md);
 
     if (md->tc_state != 1) {
         convert_hashes_to_columns(mat, md, sht);
         sort_matrix_rows_decreasing(mat->rr, mat->nru);
         if (md->tc_state == 2) {
             store_matrix_in_trace_cache(md->tr, md->trace_rd,
-                    mat, sht, md->hcm);
+                    mat, sht, md->hcm, bs, md);
         }
     }
     /* the rows of the matrix with the lead monomials of the new elements,
@@ -612,7 +1029,11 @@ static int32_t compute_new_elements(
                 -1, mat, bs, ht, sht, md);
     }
     md->tc_state = 0;
-    clean_hash_table(sht);
+    if (sht == ht) {
+        reset_matrix_columns(sht);
+    } else {
+        clean_hash_table(sht);
+    }
     /* all rows in mat are now polynomials in the basis,
      * so we do not need the rows anymore */
     clear_matrix(mat);
@@ -737,6 +1158,52 @@ static void process_redundant_elements(
     }
 }
 
+/* records the matrix of the final reduction in the trace as the round
+ * td[ltd], see trace_t: the reducer rows found by the symbolic
+ * preprocessing and the rows to be reduced, the minimal basis elements
+ * multiplied by 1 */
+static void record_final_reduction(
+        const mat_t * const mat,
+        const bs_t * const bs,
+        md_t *md
+        )
+{
+    len_t i;
+
+    trace_t *tr = md->tr;
+    ht_t *bht   = bs->ht;
+    if (tr->ltd == tr->std) {
+        tr->std *= 2;
+        tr->td   = realloc(tr->td, (unsigned long)tr->std * sizeof(td_t));
+        memset(tr->td + tr->std/2, 0, (unsigned long)tr->std/2 * sizeof(td_t));
+    }
+    exp_t *z = (exp_t *)calloc((unsigned long)bht->evl, sizeof(exp_t));
+    if (bht->eld == bht->esz-1) {
+        enlarge_hash_table(bht);
+    }
+    const hm_t one = insert_in_hash_table(z, bht);
+    free(z);
+
+    td_t *td = tr->td + tr->ltd;
+    td->rld  = 2 * mat->nru;
+    td->rri  = (len_t *)malloc((unsigned long)(td->rld + 1) * sizeof(len_t));
+    for (i = 0; i < mat->nru; ++i) {
+        td->rri[2*i]   = mat->rr[i][BINDEX];
+        td->rri[2*i+1] = mat->rr[i][MULT];
+    }
+    td->tld  = 2 * mat->nrl;
+    td->tri  = (len_t *)malloc((unsigned long)(td->tld + 1) * sizeof(len_t));
+    for (i = 0; i < mat->nrl; ++i) {
+        td->tri[2*i]   = bs->lmps[i];
+        td->tri[2*i+1] = one;
+    }
+    td->rba  = (rba_t **)calloc((unsigned long)mat->nrl + 1, sizeof(rba_t *));
+    td->nlms = NULL;
+    td->nlm  = 0;
+    td->deg  = 0;
+    tr->fin  = 1;
+}
+
 static void reduce_final_basis(
         bs_t *bs,
         mat_t *mat,
@@ -754,31 +1221,47 @@ static void reduce_final_basis(
         len_t i;
 
         ht_t *bht   = bs->ht;
-        ht_t *sht   = md->ht;
+        /* when applying a trace the columns are those of bht, see
+         * round_hash_table() */
+        ht_t *sht   = round_hash_table(bs, md);
 
-        /* add all non-redundant basis elements as matrix rows, their
-         * terms are inserted into sht in parallel (multiplied by 1) */
-        const len_t lml = bs->lml;
-        mat->tr = (hm_t **)malloc((unsigned long)lml * sizeof(hm_t *));
-        hm_t **polys  = (hm_t **)malloc((unsigned long)lml * sizeof(hm_t *));
-        val_t *hs     = (val_t *)calloc((unsigned long)lml, sizeof(val_t));
-        exp_t *ems    = (exp_t *)calloc(
-                (unsigned long)lml * bht->evl, sizeof(exp_t));
-        for (i = 0; i < lml; ++i) {
-            polys[i] = bs->hm[bs->lmps[i]];
-        }
-        multiplied_polys_to_matrix_rows(mat->tr, lml, hs, ems, polys,
-                sht, bht, md->nthrds);
-        for (i = 0; i < lml; ++i) {
-            sht->hd[mat->tr[i][OFFSET]].idx  = 1;
-        }
-        free(polys);
-        free(hs);
-        free(ems);
-        mat->nr = mat->nrl = mat->sz = bs->lml;
-        mat->nc = 0;
+        /* when applying a trace whose final reduction is recorded, see
+         * below, its matrix is generated from the trace as in any other
+         * round, without symbolic preprocessing, or taken from the
+         * matrices stored in the trace */
+        const int traced = md->trace_level == APPLY_TRACER
+            && md->tr->fin && md->trace_rd == md->tr->ltd;
+        md->tc_state = 0;
+        if (traced) {
+            generate_matrix_from_trace(mat, bs, md);
+        } else {
+            /* add all non-redundant basis elements as matrix rows, their
+             * terms are inserted into sht in parallel (multiplied by 1) */
+            const len_t lml = bs->lml;
+            mat->tr = (hm_t **)malloc((unsigned long)lml * sizeof(hm_t *));
+            hm_t **polys  = (hm_t **)malloc((unsigned long)lml * sizeof(hm_t *));
+            val_t *hs     = (val_t *)calloc((unsigned long)lml, sizeof(val_t));
+            exp_t *ems    = (exp_t *)calloc(
+                    (unsigned long)lml * bht->evl, sizeof(exp_t));
+            for (i = 0; i < lml; ++i) {
+                polys[i] = bs->hm[bs->lmps[i]];
+            }
+            multiplied_polys_to_matrix_rows(mat->tr, lml, hs, ems, polys,
+                    sht, bht, md->nthrds);
+            for (i = 0; i < lml; ++i) {
+                sht->hd[mat->tr[i][OFFSET]].idx  = 1;
+            }
+            free(polys);
+            free(hs);
+            free(ems);
+            mat->nr = mat->nrl = mat->sz = bs->lml;
+            mat->nc = 0;
 
-        symbolic_preprocessing(mat, bs, md);
+            symbolic_preprocessing(mat, bs, md);
+            if (md->trace_level == LEARN_TRACER) {
+                record_final_reduction(mat, bs, md);
+            }
+        }
         /* over finite fields the reducers are the known pivots on the
          * left side of the matrix as in any other round, the basis
          * elements are the rows to be reduced. They are reduced by the
@@ -797,11 +1280,17 @@ static void reduce_final_basis(
             fprintf(VERBSTREAM, "reduce final basis ");
             fflush(VERBSTREAM);
         }
-        convert_hashes_to_columns(mat, md, sht);
-        mat->nc = mat->ncl + mat->ncr;
+        if (md->tc_state != 1) {
+            convert_hashes_to_columns(mat, md, sht);
+            mat->nc = mat->ncl + mat->ncr;
 
-        sort_matrix_rows_decreasing(mat->rr, mat->nru);
-        sort_matrix_rows_increasing(mat->tr, mat->nrl);
+            sort_matrix_rows_decreasing(mat->rr, mat->nru);
+            sort_matrix_rows_increasing(mat->tr, mat->nrl);
+            if (md->tc_state == 2) {
+                store_matrix_in_trace_cache(md->tr, md->trace_rd,
+                        mat, sht, md->hcm, bs, md);
+            }
+        }
 
         exact_linear_algebra(mat, bs, bs, md);
 
@@ -812,6 +1301,10 @@ static void reduce_final_basis(
 
         convert_sparse_matrix_rows_to_basis_elements(
             0, mat, bs, bht, sht, md);
+        md->tc_state = 0;
+        if (sht == bht) {
+            reset_matrix_columns(sht);
+        }
 
         bs->ld = bs->lml = mat->np;
         clear_matrix(mat);
@@ -869,6 +1362,123 @@ static void finalize_f4(
     free_local_data(matp, lmdp);
 }
 
+/* Proves that the reduced basis bs computed with probabilistic linear
+ * algebra is a Groebner basis of the ideal of the input generators gens:
+ * all rows of the computation, also the random combinations, are linear
+ * combinations of elements of the ideal, so bs lies in the ideal. It
+ * generates the ideal if each generator reduces to zero modulo bs, and it
+ * is a Groebner basis if all S-pairs of its elements which are not removed
+ * by the criteria of Buchberger and of Gebauer and Moeller reduce to zero
+ * (gebauer-1988). Both is checked with exact linear algebra. Returns 1 if
+ * bs is proven to be the reduced Groebner basis, 0 otherwise. */
+static int verify_basis(
+        bs_t *bs,
+        mat_t *mat,
+        md_t *md,
+        bs_t *gens
+        )
+{
+    len_t i;
+    int ok = 1;
+    ht_t *bht = bs->ht;
+    ht_t *sht = md->ht;
+    const int32_t il = md->info_level;
+    const double rt = realtime();
+    md->info_level = 0;
+
+    /* the generators reduce to zero modulo bs */
+    clean_hash_table(sht);
+    exp_t *mul = (exp_t *)calloc((unsigned long)bht->evl, sizeof(exp_t));
+    md->nf = 1;
+    select_tbr(gens, mul, 0, mat, md, sht, bht, NULL);
+    free(mul);
+    symbolic_preprocessing(mat, bs, md);
+    convert_hashes_to_columns(mat, md, sht);
+    sort_matrix_rows_decreasing(mat->rr, mat->nru);
+    exact_linear_algebra(mat, gens, bs, md);
+    for (i = 0; i < mat->np; ++i) {
+        if (mat->tr[i] != NULL) {
+            ok = 0;
+        }
+    }
+    free_new_matrix_rows(mat, md);
+    md->nf = 0;
+    clean_hash_table(sht);
+    clear_matrix(mat);
+
+    /* the S-pairs of the elements of bs reduce to zero: the elements are
+     * added to an empty basis as new elements of a round, which applies
+     * the criteria, and the pairs are reduced degree by degree; any new
+     * pivot disproves the basis */
+    if (ok) {
+        const len_t n = bs->ld;
+        memset(bs->red, 0, (unsigned long)n * sizeof(int8_t));
+        bs->ld      = 0;
+        bs->lo      = 0;
+        bs->lml     = 0;
+        bs->mltdeg  = 0;
+        md->ps->ld  = 0;
+        md->np      = n;
+        update(bs, md);
+        while (ok && md->ps->ld > 0) {
+            if (select_spairs_by_minimal_degree(mat, bs, md)) {
+                break;
+            }
+            symbolic_preprocessing(mat, bs, md);
+            if (mat->nc > 0) {
+                convert_hashes_to_columns(mat, md, sht);
+                sort_matrix_rows_decreasing(mat->rr, mat->nru);
+                exact_linear_algebra(mat, bs, bs, md);
+                ok = mat->np == 0;
+                free_new_matrix_rows(mat, md);
+            }
+            clean_hash_table(sht);
+            clear_matrix(mat);
+        }
+    }
+    md->info_level = il;
+    if (md->info_level > 1) {
+        fprintf(VERBSTREAM, "verification of the basis %s %.2f sec\n",
+                ok ? "passed" : "failed", realtime() - rt);
+    }
+    return ok;
+}
+
+/* the input generators of gbs as a basis of their own with the same hash
+ * table, for verify_basis() and for computing the basis again */
+static bs_t *copy_input_generators(
+        const bs_t * const gbs,
+        md_t *md
+        )
+{
+    len_t i;
+    const len_t ng = (len_t)md->ngens;
+    hm_t **h;
+    void **c;
+    copy_generators(&h, &c, gbs, ng, md);
+    bs_t *gens = initialize_basis(md, gbs->ht);
+    check_enlarge_basis(gens, ng, md);
+    for (i = 0; i < ng; ++i) {
+        h[i][COEFFS]  = i;
+        gens->hm[i]   = h[i];
+        switch (md->ff_bits) {
+            case 8:
+                gens->cf_8[i] = (cf8_t *)c[i];
+                break;
+            case 16:
+                gens->cf_16[i] = (cf16_t *)c[i];
+                break;
+            default:
+                gens->cf_32[i] = (cf32_t *)c[i];
+                break;
+        }
+    }
+    gens->ld = ng;
+    free(h);
+    free(c);
+    return gens;
+}
+
 static bs_t *run_f4(
         bs_t *gbs,
         md_t *gmd,
@@ -889,20 +1499,58 @@ static bs_t *run_f4(
     /* timings for one round */
     double rrt, crt;
 
-    done = initialize_f4(&bs, &md, &mat, gmd, gbs, fc);
+    /* reset error */
+    *errp = 0;
+
+    /* with linear algebra option 45 the basis computed with probabilistic
+     * linear algebra over a prime field is proven, the input generators
+     * are kept for this; where the proof is not available, the basis is
+     * computed with exact linear algebra */
+    bs_t *gens = NULL;
+    if (gmd->laopt == 45) {
+        if (gmd->fc == fc && gmd->trace_level == NO_TRACER && gmd->nev == 0
+                && gmd->mo == 0 && gmd->reduce_gb == 1
+                && (gmd->ff_bits == 16 || gmd->ff_bits == 32)
+                && !gbs->ht->boolean) {
+            gens = copy_input_generators(gbs, gmd);
+        } else {
+            gmd->laopt = 2;
+        }
+    }
+
+    done = initialize_f4(&bs, &md, &mat, gmd, gbs, fc, errp);
 
 
     /* let's start the f4 rounds, we are done when no more spairs
        are left in the pairset or if we found a constant in the basis. */
-    print_round_information_header(VERBSTREAM, md);
+    if (md->sig_legend == 0) {
+        print_round_information_header(VERBSTREAM, md);
+    }
 
-    /* reset error */
-    *errp = 0;
-    /* number of rounds done, see md->zz_max_rd */
+    /* number of rounds done, see md->zz_max_rd; the error of
+     * initialize_f4(), e.g. of a signature-based trace which does not
+     * apply at a bad prime, must stay */
     int32_t rd = 0;
     while (!done) {
         rrt = realtime();
         crt = cputime();
+        if (md->trace_level == APPLY_TRACER && md->deadline != NULL
+                && md->deadline[0] > 0) {
+            /* the share of the rows of the rounds done so far */
+            uint64_t wd = 0, wa = 0;
+            len_t r;
+            for (r = 0; r < md->tr->ltd; ++r) {
+                const uint64_t w = md->tr->td[r].rld / 2 + md->tr->td[r].tld / 2;
+                wa += w;
+                wd += r < md->trace_rd ? w : 0;
+            }
+            if (apply_given_up(md, rrt, rt,
+                        wa > 0 ? (double)wd / (double)wa : 0)) {
+                /* the application is given up, see md_t->deadline */
+                *errp = 4;
+                break;
+            }
+        }
         md->max_bht_size = md->max_bht_size > bs->ht->esz ?
             md->max_bht_size : bs->ht->esz;
 
@@ -943,6 +1591,9 @@ static bs_t *run_f4(
         }
     }
     if (*errp > 0) {
+        if (bs->ht->cl != NULL) {
+            stop_matrix_columns(bs->ht);
+        }
         /* when learning the trace the basis shares the hash table of the
          * global basis, see copy_basis_mod_p */
         if (bs->ht == gbs->ht) {
@@ -965,6 +1616,23 @@ static bs_t *run_f4(
 
         /* reduce final basis? */
         reduce_final_basis(bs, mat, md);
+        if (bs->ht->cl != NULL) {
+            stop_matrix_columns(bs->ht);
+        }
+
+        if (gens != NULL) {
+            if (!bs->constant && !verify_basis(bs, mat, md, gens)) {
+                /* compute the basis again with exact linear algebra */
+                if (md->info_level > 0) {
+                    fprintf(VERBSTREAM, "computing the basis again with exact linear algebra\n");
+                }
+                free_basis_without_hash_table(&bs);
+                finalize_f4(gmd, gbs, &bs, &md, &mat, 0);
+                gmd->laopt = 2;
+                return core_f4(gens, gmd, errp, fc);
+            }
+            free_basis_without_hash_table(&gens);
+        }
 
         md->f4_rtime = realtime() - rt;
         md->f4_ctime = cputime() - ct;
@@ -1349,6 +2017,8 @@ static bs_t *core_f4_elim_via_drl(
     dmd->f4_qq_round = gmd->f4_qq_round;
     dmd->info_level  = gmd->info_level;
     dmd->nthrds      = gmd->nthrds;
+    dmd->share_ht    = gmd->share_ht;
+    dmd->deadline    = gmd->deadline;
 
     if (gmd->info_level > 0) {
         fprintf(VERBSTREAM, "\nGroebner basis w.r.t. DRL first, ");
@@ -1384,6 +2054,8 @@ static bs_t *core_f4_elim_via_drl(
         emd->f4_qq_round = gmd->f4_qq_round;
         emd->info_level  = gmd->info_level;
         emd->nthrds      = gmd->nthrds;
+        emd->share_ht    = gmd->share_ht;
+        emd->deadline    = gmd->deadline;
     } else {
         emd = initialize_drl_meta_data(gmd);
         emd->nev       = gmd->nev;

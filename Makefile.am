@@ -1,7 +1,7 @@
 AUTOMAKE_OPTIONS = color-tests
 SUBDIRS = src/usolve src/fglm src/neogb src/msolve
 
-AM_CFLAGS	= $(OPENMP_CFLAGS)
+AM_CFLAGS	= $(BRANCH_ALIGN_FLAGS) $(OPENMP_CFLAGS)
 LDADD 		= src/neogb/libneogb.la src/fglm/libfglm.la src/usolve/libusolve.la
 
 bin_PROGRAMS	= msolve
@@ -10,6 +10,7 @@ msolve_SOURCES 	= src/msolve/main.c
 check_PROGRAMS  = \
 			  neogb_io \
 			  neogb_f4_52_bit \
+			  neogb_shoup_64 \
 			  neogb_gf2_ext \
 			  neogb_gf2 \
 			  neogb_zz \
@@ -40,6 +41,17 @@ checkdiff       = \
 			  test/diff/diff_cyclic5-31.sh \
 			  test/diff/diff_cyclic5-qq.sh \
 			  test/diff/diff_cyclic5-qq-options.sh \
+			  test/diff/diff_cyclic5-qq-wide.sh \
+			  test/diff/diff_kat7-qq-wide.sh \
+			  test/diff/diff_gb-lifting-qq.sh \
+			  test/diff/diff_trace-cache-compressed-qq.sh \
+			  test/diff/diff_multi-primes-qq.sh \
+			  test/diff/diff_multi-primes-support-qq.sh \
+			  test/diff/diff_threads-qq.sh \
+			  test/diff/diff_guided-learning-qq.sh \
+			  test/diff/diff_zero-coefficients-p7.sh \
+			  test/diff/diff_zero-generator-last-p31.sh \
+			  test/diff/diff_zero-coefficients-syntax-p7.sh \
 			  test/diff/diff_cyclic7-qq-truncate.sh \
 			  test/diff/diff_katsura4-zz.sh \
 			  test/diff/diff_quadrics3-zz.sh \
@@ -59,6 +71,7 @@ checkdiff       = \
 			  test/diff/diff_f4sat-field-char.sh \
 			  test/diff/diff_f4sat-is-saturated-check.sh \
 			  test/diff/diff_f4sat-zero-input.sh \
+			  test/diff/diff_f4sat-constant-input.sh \
 			  test/diff/diff_fekete-valdes-n5-qq.sh \
 			  test/diff/diff_groebner-g2.sh \
 			  test/diff/diff_hankel-degenerate-16.sh \
@@ -136,6 +149,7 @@ checkdiff       = \
 # dist_check_DATA         = test/input_files
 neogb_io_SOURCES 	= test/neogb/io/validate_input_data.c
 neogb_f4_52_bit_SOURCES = test/neogb/f4/f4_52_bit.c
+neogb_shoup_64_SOURCES = test/neogb/f4/shoup_64.c
 neogb_gf2_ext_SOURCES 	= test/neogb/la/gf2_ext.c
 neogb_gf2_SOURCES 	= test/neogb/la/gf2.c
 neogb_zz_SOURCES 	= test/neogb/la/zz.c

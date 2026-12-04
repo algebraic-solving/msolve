@@ -58,6 +58,8 @@ typedef struct {
     uint64_t r128;  /* 2^128 mod p */
     uint64_t r104;  /* 2^104 mod p */
     double pinv;    /* 1/p */
+    int wide;       /* p >= 2^52: vector kernels (2^52 lanes) unusable,
+                     * dispatch to the scalar R = 2^64 path */
 } ff64_t;
 
 static inline ff64_t ff64_init(
@@ -78,6 +80,7 @@ static inline ff64_t ff64_init(
     const uint64_t r52  = ((uint64_t)1 << 52) % p;
     f.r104  = mul_mod_64(r52, r52, p);
     f.pinv  = 1.0 / (double)p;
+    f.wide  = p >= ((uint64_t)1 << 52);
     return f;
 }
 
@@ -896,11 +899,13 @@ static inline void ff64_submul_dense(
 {
     len_t j = 0;
 #ifdef FF64_VL
-    const ff64_vc_t c   = ff64_vc_init(f);
-    const ff64_m mv     = ff64_m_set1(m, f);
-    for (; j + FF64_VL <= n; j += FF64_VL) {
-        ff64_v_store(d+j, ff64_v_submul(ff64_v_load(d+j),
-                    ff64_v_load(a+j), mv, &c));
+    if (!f->wide) {
+        const ff64_vc_t c   = ff64_vc_init(f);
+        const ff64_m mv     = ff64_m_set1(m, f);
+        for (; j + FF64_VL <= n; j += FF64_VL) {
+            ff64_v_store(d+j, ff64_v_submul(ff64_v_load(d+j),
+                        ff64_v_load(a+j), mv, &c));
+        }
     }
 #endif
     if (j < n) {
@@ -923,11 +928,13 @@ static inline void ff64_submul_sparse(
 {
     len_t j = 0;
 #ifdef FF64_VL
-    const ff64_vc_t c   = ff64_vc_init(f);
-    const ff64_m mv     = ff64_m_set1(m, f);
-    for (; j + FF64_VL <= n; j += FF64_VL) {
-        ff64_v_scatter(dr, ds+j, ff64_v_submul(ff64_v_gather(dr, ds+j),
-                    ff64_v_load(a+j), mv, &c));
+    if (!f->wide) {
+        const ff64_vc_t c   = ff64_vc_init(f);
+        const ff64_m mv     = ff64_m_set1(m, f);
+        for (; j + FF64_VL <= n; j += FF64_VL) {
+            ff64_v_scatter(dr, ds+j, ff64_v_submul(ff64_v_gather(dr, ds+j),
+                        ff64_v_load(a+j), mv, &c));
+        }
     }
 #endif
     if (j < n) {
@@ -988,10 +995,8 @@ static len_t reduce_dense_row_by_known_pivots_ff_64(
     const len_t ncl   = mat->ncl;
     cf64_t * const * const mcf  = mat->cf_64;
 
-    for (i = dpiv; i < ncols; ++i) {
-        if (dr[i] == 0) {
-            continue;
-        }
+    for (i = next_nonzero_column(dr, dpiv, ncols); i < ncols;
+            i = next_nonzero_column(dr, i+1, ncols)) {
         if (pivs[i] == NULL) {
             k++;
             continue;
@@ -1027,12 +1032,11 @@ static hm_t *dense_row_to_sparse_row_ff_64(
     hm_t *row   = (hm_t *)malloc((uint64_t)(k+OFFSET) * sizeof(hm_t));
     cf64_t *cf  = (cf64_t *)malloc((uint64_t)(k) * sizeof(cf64_t));
     hm_t *rs    = row + OFFSET;
-    for (i = mat->ncl; i < ncols; ++i) {
-        if (dr[i] != 0) {
-            rs[j] = (hm_t)i;
-            cf[j] = (cf64_t)dr[i];
-            j++;
-        }
+    for (i = next_nonzero_column(dr, mat->ncl, ncols); i < ncols;
+            i = next_nonzero_column(dr, i+1, ncols)) {
+        rs[j] = (hm_t)i;
+        cf[j] = (cf64_t)dr[i];
+        j++;
     }
     row[BINDEX]   = bi;
     row[MULT]     = mh;
@@ -1113,10 +1117,8 @@ static cf64_t *reduce_dense_row_by_dense_new_pivots_ff_64(
     len_t np  = -1;
     const ff64_t f  = ff64_init(fc);
 
-    for (i = *pc; i < ncr; ++i) {
-        if (dr[i] == 0) {
-            continue;
-        }
+    for (i = next_nonzero_column(dr, *pc, ncr); i < ncr;
+            i = next_nonzero_column(dr, i+1, ncr)) {
         if (pivs[i] == NULL) {
             if (np == (len_t)-1) {
                 np  = i;
@@ -1162,8 +1164,9 @@ static cf64_t *reduce_dense_row_by_all_pivots_ff_64(
     const ff64_t f    = ff64_init(fc);
 
     /* step 1: reduce by sparse known pivots */
-    for (i = *pc; i < ncl; ++i) {
-        if (dr[i] == 0 || pivs[i] == NULL) {
+    for (i = next_nonzero_column(dr, *pc, ncl); i < ncl;
+            i = next_nonzero_column(dr, i+1, ncl)) {
+        if (pivs[i] == NULL) {
             continue;
         }
         ff64_submul_sparse(dr, pivs[i]+OFFSET, bs->cf_64[pivs[i][COEFFS]],
@@ -1208,7 +1211,13 @@ static void reduce_dense_rows_by_known_pivots_ff_64(
     const len_t ncols   = mat->nc;
     const ff64_t f      = ff64_init(fc);
     cf64_t * const * const mcf = mat->cf_64;
+    /* the vector kernels of the narrow primes cannot be used for wide
+     * ones: doubles hold the entries only up to |x| < 2^53 resp. the
+     * IFMA lanes up to 2^52, both need p < 2^52.  For p >= 2^52 the
+     * scalar Montgomery branch with R = 2^64 runs, which is exact for
+     * all p < 2^62 */
 #if defined FF64_DOUBLE_ROWS
+    if (!f.wide) {
     const ff64_vc_t c   = ff64_vc_init(&f);
     const ff64_dc_t dc  = ff64_dc_init(&f);
     const ff64_d zero   = ff64_d_set1(0.0);
@@ -1267,7 +1276,9 @@ static void reduce_dense_rows_by_known_pivots_ff_64(
             ff64_v_store(d+r, ff64_d_to_int(ff64_d_load(d+r), &c));
         }
     }
-#else
+    } else
+#endif
+    {
 #ifdef FF64_VL
     const ff64_vc_t c   = ff64_vc_init(&f);
 #endif
@@ -1298,6 +1309,7 @@ static void reduce_dense_rows_by_known_pivots_ff_64(
         const len_t len         = piv[LENGTH];
         const hm_t * const ds   = piv + OFFSET;
 #ifdef FF64_VL
+        if (!f.wide) {
         ff64_m mv[LA_NR/FF64_VL];
         for (r = 0; r < LA_NR/FF64_VL; ++r) {
             mv[r] = ff64_m_from(ff64_v_load(d+FF64_VL*r), &c);
@@ -1310,7 +1322,9 @@ static void reduce_dense_rows_by_known_pivots_ff_64(
                             ff64_v_load(t+FF64_VL*r), cfv, mv[r], &c));
             }
         }
-#else
+        } else
+#endif
+        {
         uint64_t mm[LA_NR];
         for (r = 0; r < LA_NR; ++r) {
             mm[r] = ff64_mont((uint64_t)d[r], &f);
@@ -1321,12 +1335,12 @@ static void reduce_dense_rows_by_known_pivots_ff_64(
                 t[r] = ff64_submul(t[r], cfs[j], mm[r], &f);
             }
         }
-#endif
+        }
         for (r = 0; r < LA_NR; ++r) {
             d[r] = 0;
         }
     }
-#endif
+    }
     if (drs == NULL) {
         return;
     }
@@ -1407,7 +1421,10 @@ static void reduce_dense_rows_by_dense_block_ff_64(
         const cf64_t * const piv = dm[cl] - cl;
         j = cl;
 #ifdef FF64_VL
-        if (nr == LA_NRB) {
+        /* the vector multipliers hold values < 2^52, see ff64_init(),
+         * for wider primes the scalar loop below is exact for all
+         * p < 2^62 */
+        if (!f.wide && nr == LA_NRB) {
             ff64_m mv[LA_NRB];
             for (r = 0; r < LA_NRB; ++r) {
                 mv[r] = ff64_m_set1(mul[r], &f);

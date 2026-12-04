@@ -58,7 +58,7 @@ ht_t *initialize_basis_hash_table(
 
     const len_t nv  = st->nvars;
 
-    ht_t *ht  = (ht_t *)malloc(sizeof(ht_t));
+    ht_t *ht  = (ht_t *)calloc(1, sizeof(ht_t));
     ht->nv    = nv;
     ht->mo    = st->mo;
     ht->boolean = st->boolean;
@@ -70,8 +70,10 @@ ht_t *initialize_basis_hash_table(
     if (ht->bpv == 0) {
         ht->bpv++;
     }
-    ht->ndv = (unsigned long)nv < (CHAR_BIT * sizeof(sdm_t)) ?
-        nv : (len_t)((CHAR_BIT * sizeof(sdm_t)));
+    /* every variable takes part in the divmask: past the number of bits
+     * of the divmask, variable i sets bit i modulo this number, so a bit
+     * stands for several variables */
+    ht->ndv = nv;
     ht->dv  = (len_t *)calloc((unsigned long)ht->ndv, sizeof(len_t));
 
     ht->hsz   = (hl_t)pow(2, st->init_hts);
@@ -164,6 +166,10 @@ static void free_local_hash_table_data(
     }
     free(ht->bvm);
     ht->bvm = NULL;
+    free(ht->cl);
+    ht->cl   = NULL;
+    ht->cld  = 0;
+    ht->clsz = 0;
 }
 
 /* frees the copies of ht kept for reuse */
@@ -223,6 +229,10 @@ ht_t *copy_hash_table(
             ht->dv      = bht->dv;
             ht->bvl     = 0;
             ht->bvsz    = 0;
+            free(ht->cl);
+            ht->cl      = NULL;
+            ht->cld     = 0;
+            ht->clsz    = 0;
             return ht;
         }
         /* bht has been enlarged since */
@@ -230,7 +240,7 @@ ht_t *copy_hash_table(
         free(ht);
     }
 
-    ht  = (ht_t *)malloc(sizeof(ht_t));
+    ht  = (ht_t *)calloc(1, sizeof(ht_t));
 
     ht->nv    = bht->nv;
     ht->mo    = bht->mo;
@@ -293,7 +303,7 @@ ht_t *initialize_secondary_hash_table(
 {
     hl_t j;
 
-    ht_t *ht  = (ht_t *)malloc(sizeof(ht_t));
+    ht_t *ht  = (ht_t *)calloc(1, sizeof(ht_t));
     ht->nv    = bht->nv;
     ht->mo    = bht->mo;
     ht->boolean = bht->boolean;
@@ -455,7 +465,7 @@ static void enlarge_hash_table(
                 if (ht->hmap[k]) {
                     continue;
                 }
-                ht->hmap[k] = i;
+                ht->hmap[k] = (h & ~mod) | i;
                 break;
             }
         }
@@ -485,6 +495,14 @@ static inline sdm_t generate_short_divmask(
   const len_t * const dv  = ht->dv;
   const len_t bpv         = ht->bpv;
 
+  if (ndv > CHAR_BIT * sizeof(sdm_t)) {
+    for (i = 0; i < ndv; ++i) {
+      if ((sdm_t)a[dv[i]] >= ht->dm[i]) {
+        res |= (uint32_t)(1u) << (i % (CHAR_BIT * sizeof(sdm_t)));
+      }
+    }
+    return res;
+  }
   for (i = 0; i < ndv; ++i) {
     for (j = 0; j < bpv; ++j) {
       if ((sdm_t)a[dv[i]] >= ht->dm[ctr]) {
@@ -535,8 +553,13 @@ void calculate_divmask(
     }
   }
 
-  /* calculate average values for generating divmasks */
+  /* calculate average values for generating divmasks, with one bit
+   * per variable the bit tells if the variable appears */
   for (i = 0; i < ht->ndv; ++i) {
+    if (ht->bpv == 1) {
+      ht->dm[ctr++] = 1;
+      continue;
+    }
     steps = (max_exp[i] - min_exp[i]) / ht->bpv;
     if (steps == 0)
       steps++;
@@ -680,13 +703,14 @@ start:
 restart:
     for (; i < hsz; ++i) {
         k = (hi_t)((k+i) & mod);
-        const hi_t hm = ht->hmap[k];
-        if (!hm) {
+        const hi_t hs = ht->hmap[k];
+        if (!hs) {
             break;
         }
-        if (ht->hd[hm].val != h) {
+        if ((hs ^ h) & ~mod) {
             continue;
         }
+        const hi_t hm = hs & mod;
         const exp_t * const ehm = ht->ev[hm];
         for (j = 0; j < evl-1; j += 2) {
             if (a[j] != ehm[j] || a[j+1] != ehm[j+1]) {
@@ -702,7 +726,8 @@ restart:
     }
 
     /* add element to hash table */
-    ht->hmap[k]  = pos = (hi_t)ht->eld;
+    pos = (hi_t)ht->eld;
+    ht->hmap[k]  = (h & ~mod) | pos;
     e   = ht->ev[pos];
     d   = ht->hd + pos;
     memcpy(e, a, (unsigned long)evl * sizeof(exp_t));
@@ -746,13 +771,14 @@ static inline hi_t insert_multiplied_signature_in_hash_table(
 restart:
     for (; i < hsz; ++i) {
         k = (hi_t)((k+i) & mod);
-        const hi_t hm = ht->hmap[k];
-        if (!hm) {
+        const hi_t hs = ht->hmap[k];
+        if (!hs) {
             break;
         }
-        if (ht->hd[hm].val != h) {
+        if ((hs ^ h) & ~mod) {
             continue;
         }
+        const hi_t hm = hs & mod;
         const exp_t * const ehm = ht->ev[hm];
         for (j = 0; j < evl-1; j += 2) {
             if (a[j] != ehm[j] || a[j+1] != ehm[j+1]) {
@@ -768,7 +794,8 @@ restart:
     }
 
     /* add element to hash table */
-    ht->hmap[k]  = pos = (hi_t)ht->eld;
+    pos = (hi_t)ht->eld;
+    ht->hmap[k]  = (h & ~mod) | pos;
     e   = ht->ev[pos];
     d   = ht->hd + pos;
     memcpy(e, a, (unsigned long)evl * sizeof(exp_t));
@@ -810,14 +837,15 @@ static inline int32_t is_contained_in_hash_table(
 restart:
     for (; i < ht->hsz; ++i) {
         k = (hi_t)((k+i) & mod);
-        const hi_t hm = ht->hmap[k];
-        if (!hm) {
+        const hi_t hs = ht->hmap[k];
+        if (!hs) {
             *kp = k;
             return 0;
         }
-        if (ht->hd[hm].val != h) {
+        if ((hs ^ h) & ~mod) {
             continue;
         }
+        const hi_t hm = hs & mod;
         const exp_t * const ehm = ht->ev[hm];
         for (j = 0; j < ht->evl-1; j += 2) {
             if (a[j] != ehm[j] || a[j+1] != ehm[j+1]) {
@@ -847,7 +875,8 @@ static inline len_t add_to_hash_table(
 {
     /* add element to hash table */
     hi_t pos;
-    ht->hmap[k] = pos = (hi_t)ht->eld;
+    pos = (hi_t)ht->eld;
+    ht->hmap[k] = (h & ~(hi_t)(ht->hsz - 1)) | pos;
     exp_t *e    = ht->ev[pos];
     hd_t *d     = ht->hd + pos;
     memcpy(e, a, (unsigned long)ht->evl * sizeof(exp_t));
@@ -922,13 +951,14 @@ static inline hi_t insert_in_hash_table(
 restart:
     for (; i < hsz; ++i) {
         k = (hi_t)((k+i) & mod);
-        const hi_t hm = ht->hmap[k];
-        if (!hm) {
+        const hi_t hs = ht->hmap[k];
+        if (!hs) {
             break;
         }
-        if (ht->hd[hm].val != h) {
+        if ((hs ^ h) & ~mod) {
             continue;
         }
+        const hi_t hm = hs & mod;
         const exp_t * const ehm = ht->ev[hm];
         for (j = 0; j < evl-1; j += 2) {
             if (a[j] != ehm[j] || a[j+1] != ehm[j+1]) {
@@ -944,7 +974,8 @@ restart:
     }
 
     /* add element to hash table */
-    ht->hmap[k]  = pos = (hi_t)ht->eld;
+    pos = (hi_t)ht->eld;
+    ht->hmap[k]  = (h & ~mod) | pos;
     e   = ht->ev[pos];
     d   = ht->hd + pos;
     memcpy(e, a, (unsigned long)evl * sizeof(exp_t));
@@ -1083,13 +1114,14 @@ letsgo:
 restart:
         for (; i < hsz; ++i) {
             k = (hi_t)(k+i) & mod;
-            const hi_t hm = bht->hmap[k];
-            if (!hm) {
+            const hi_t hs = bht->hmap[k];
+            if (!hs) {
                 break;
             }
-            if (bht->hd[hm].val != h) {
+            if ((hs ^ h) & ~mod) {
                 continue;
             }
+            const hi_t hm = hs & mod;
             const exp_t * const ehm = bht->ev[hm];
             for (j = 0; j < evl-1; j += 2) {
                 if (n[j] != ehm[j] || n[j+1] != ehm[j+1]) {
@@ -1107,7 +1139,8 @@ restart:
         }
 
         /* add element to hash table */
-        bht->hmap[k] = pos = (hi_t)bht->eld;
+        pos = (hi_t)bht->eld;
+        bht->hmap[k] = (h & ~mod) | pos;
         d = bht->hd + bht->eld;
         d->sdm  = uht->hd[lcms[l]].sdm;
         d->deg  = uht->hd[lcms[l]].deg;
@@ -1184,7 +1217,7 @@ static void insert_in_hash_table_parallel(
         for (j = 0; ; ++j) {
             k = (hi_t)((k+j) & mod);
             if (ht->hmap[k] == 0
-                    && __sync_bool_compare_and_swap(ht->hmap+k, 0, p)) {
+                    && __sync_bool_compare_and_swap(ht->hmap+k, 0, (h & ~mod) | p)) {
                 break;
             }
         }
@@ -1280,9 +1313,9 @@ static inline void insert_poly_in_hash_table(
  * is only written when it has to be inserted. */
 
 /* checks whether c is the product of a and b, i.e. whether
- * c[j] == a[j] + b[j] (modulo 2^16) for all j < evl. exponent vectors
- * with at least 8 entries are compared in chunks of 8 entries (exp_t
- * has 16 bits), the last chunk overlapping the previous one, so that no
+ * c[j] == a[j] + b[j] (modulo the width of exp_t) for all j < evl.
+ * exponent vectors with at least EXP_LANES entries are compared in chunks
+ * of 128 bits, the last chunk overlapping the previous one, so that no
  * entry beyond evl is read. */
 #if defined __SSE2__
 static inline int is_product_of_8(
@@ -1291,10 +1324,17 @@ static inline int is_product_of_8(
     const exp_t * const c
     )
 {
+#ifdef EXP32
+    const __m128i s = _mm_add_epi32(_mm_loadu_si128((const __m128i *)a),
+            _mm_loadu_si128((const __m128i *)b));
+    return _mm_movemask_epi8(_mm_cmpeq_epi32(s,
+                _mm_loadu_si128((const __m128i *)c))) == 0xFFFF;
+#else
     const __m128i s = _mm_add_epi16(_mm_loadu_si128((const __m128i *)a),
             _mm_loadu_si128((const __m128i *)b));
     return _mm_movemask_epi8(_mm_cmpeq_epi16(s,
                 _mm_loadu_si128((const __m128i *)c))) == 0xFFFF;
+#endif
 }
 #elif defined __aarch64__
 static inline int is_product_of_8(
@@ -1303,8 +1343,13 @@ static inline int is_product_of_8(
     const exp_t * const c
     )
 {
+#ifdef EXP32
+    return vminvq_u32(vceqq_u32(vaddq_u32(vld1q_u32(a), vld1q_u32(b)),
+                vld1q_u32(c))) != 0;
+#else
     return vminvq_u16(vceqq_u16(vaddq_u16(vld1q_u16(a), vld1q_u16(b)),
                 vld1q_u16(c))) != 0;
+#endif
 }
 #endif
 
@@ -1318,9 +1363,9 @@ static inline int is_product_of(
     len_t j;
 
 #if defined __SSE2__ || defined __aarch64__
-    if (evl >= 8) {
-        const len_t t = evl - 8;
-        for (j = 0; j < t; j += 8) {
+    if (evl >= EXP_LANES) {
+        const len_t t = evl - EXP_LANES;
+        for (j = 0; j < t; j += EXP_LANES) {
             if (!is_product_of_8(a + j, b + j, c + j)) {
                 return 0;
             }
@@ -1328,6 +1373,27 @@ static inline int is_product_of(
         return is_product_of_8(a + t, b + t, c + t);
     }
 #endif
+    /* shorter exponent vectors are compared in words of 64 bits, the
+     * last word overlapping the previous one: the entries of products
+     * do not exceed EXP_MAX, see check_product_degree(), so the sums of
+     * the words do not carry from one entry into the next one */
+    const len_t wl = (len_t)(sizeof(uint64_t) / sizeof(exp_t));
+    if (evl >= wl) {
+        uint64_t x, y, z;
+        const len_t t = evl - wl;
+        for (j = 0; j < t; j += wl) {
+            memcpy(&x, a + j, sizeof(uint64_t));
+            memcpy(&y, b + j, sizeof(uint64_t));
+            memcpy(&z, c + j, sizeof(uint64_t));
+            if (x + y != z) {
+                return 0;
+            }
+        }
+        memcpy(&x, a + t, sizeof(uint64_t));
+        memcpy(&y, b + t, sizeof(uint64_t));
+        memcpy(&z, c + t, sizeof(uint64_t));
+        return x + y == z;
+    }
     for (j = 0; j < evl; ++j) {
         if ((exp_t)(a[j] + b[j]) != c[j]) {
             return 0;
@@ -1338,6 +1404,48 @@ static inline int is_product_of(
 
 /* returns the index of the product of a and b in ht if it is already
  * stored there, 0 otherwise; does not change ht */
+/* a degree, and thus an exponent, of a monomial cannot exceed EXP_MAX */
+static void exponent_overflow(
+    void
+    )
+{
+    fprintf(ERRSTREAM, "A degree exceeds %lu, the largest one the exponent\n",
+            (unsigned long)EXP_MAX);
+    fprintf(ERRSTREAM, "type of this build can hold, exit...\n");
+    exit(1);
+}
+
+/* each exponent is bounded by its block degree, so it suffices to check
+ * the degrees of the product of a and b */
+static inline void check_product_degree(
+    const exp_t * const ea,
+    const exp_t * const eb,
+    const ht_t * const ht
+    )
+{
+    if ((uint64_t)ea[0] + eb[0] > EXP_MAX
+            || (uint64_t)ea[ht->ebl] + eb[ht->ebl] > EXP_MAX) {
+        exponent_overflow();
+    }
+}
+
+/* checks the product of a monomial of degree dm, exponents ea, with the
+ * term t of degree dt, exponents eb: the total degrees, which are at hand
+ * in the loops over the terms, bound the block degrees, these are only
+ * checked where the total degree exceeds EXP_MAX */
+static inline void check_product_total(
+    const deg_t dm,
+    const deg_t dt,
+    const exp_t * const ea,
+    const exp_t * const eb,
+    const ht_t * const ht
+    )
+{
+    if ((uint64_t)dm + (uint64_t)dt > EXP_MAX) {
+        check_product_degree(ea, eb, ht);
+    }
+}
+
 static inline hi_t find_multiplied_in_hash_table(
     const val_t h,
     const exp_t * const ea,
@@ -1356,13 +1464,14 @@ static inline hi_t find_multiplied_in_hash_table(
     k = h;
     for (i = 0; i < hsz; ++i) {
         k = (hi_t)((k+i) & mod);
-        const hi_t hm = ht->hmap[k];
-        if (!hm) {
+        const hi_t hs = ht->hmap[k];
+        if (!hs) {
             return 0;
         }
-        if (ht->hd[hm].val != h) {
+        if ((hs ^ h) & ~mod) {
             continue;
         }
+        const hi_t hm = hs & mod;
         if (!is_product_of(ea, eb, ht->ev[0] + (uint64_t)hm * evl, evl)) {
             continue;
         }
@@ -1372,8 +1481,10 @@ static inline hi_t find_multiplied_in_hash_table(
 }
 
 /* returns the index of the product of a and b in ht, inserting it if
- * needed; the caller has to ensure that ht has enough space */
-static inline hi_t insert_multiplied_in_hash_table(
+ * needed; the caller has to ensure that ht has enough space. It is in the
+ * innermost loop of the generation of the matrix rows, so it is always
+ * inlined. */
+static inline __attribute__((always_inline)) hi_t insert_multiplied_in_hash_table(
     const val_t h,
     const exp_t * const ea,
     const exp_t * const eb,
@@ -1392,13 +1503,14 @@ static inline hi_t insert_multiplied_in_hash_table(
     k = h;
     for (i = 0; i < hsz; ++i) {
         k = (hi_t)((k+i) & mod);
-        const hi_t hm = ht->hmap[k];
-        if (!hm) {
+        const hi_t hs = ht->hmap[k];
+        if (!hs) {
             break;
         }
-        if (ht->hd[hm].val != h) {
+        if ((hs ^ h) & ~mod) {
             continue;
         }
+        const hi_t hm = hs & mod;
         if (!is_product_of(ea, eb, ht->ev[0] + (uint64_t)hm * evl, evl)) {
             continue;
         }
@@ -1407,7 +1519,7 @@ static inline hi_t insert_multiplied_in_hash_table(
 
     /* add element to hash table */
     const hi_t pos  = (hi_t)ht->eld;
-    ht->hmap[k]     = pos;
+    ht->hmap[k]     = (h & ~mod) | pos;
     exp_t *n        = ht->ev[pos];
     for (j = 0; j < evl; ++j) {
         n[j]  = (exp_t)(ea[j] + eb[j]);
@@ -1424,8 +1536,8 @@ static inline hi_t insert_multiplied_in_hash_table(
 
 /* distance in terms for prefetching when looking up the multiplied
  * terms of a polynomial in a hash table: the basis data of term l + 3d,
- * the hash map slot of term l + 2d and the hash data and the exponent
- * vector of the first probed entry of term l + d are prefetched while
+ * the hash map slot of term l + 2d and the exponent vector of the first
+ * probed entry of term l + d are prefetched while
  * handling term l, so that the loads of each stage hit the cache */
 #define MUL_PF_DIST 4
 
@@ -1447,8 +1559,7 @@ static inline void prefetch_multiplied_terms(
                 + ((h1 + hd1[b[l + 2*MUL_PF_DIST]].val) & mod));
     }
     if (l + MUL_PF_DIST < len) {
-        const hi_t hm = ht->hmap[(h1 + hd1[b[l + MUL_PF_DIST]].val) & mod];
-        __builtin_prefetch(ht->hd + hm);
+        const hi_t hm = ht->hmap[(h1 + hd1[b[l + MUL_PF_DIST]].val) & mod] & mod;
         __builtin_prefetch(ht->ev[0] + (uint64_t)hm * ht->evl);
     }
 }
@@ -1479,6 +1590,7 @@ static inline void insert_multiplied_poly_in_hash_table(
     for (; l < len; ++l) {
         const exp_t * const eb = ev1[b[l]];
 
+        check_product_degree(ea, eb, ht1);
         n = ev2[ht2->eld];
         for (j = 0; j < evl; ++j) {
             n[j]  = (exp_t)(ea[j] + eb[j]);
@@ -1491,12 +1603,55 @@ static inline void insert_multiplied_poly_in_hash_table(
     /* the exponent vectors are stored in one block */
     const exp_t * const eb  = ev1[0];
     const len_t evl1        = ht1->evl;
+    const deg_t dm          = ea[0] + (ht1->ebl > 0 ? ea[ht1->ebl] : 0);
     for (; l < len; ++l) {
         prefetch_multiplied_terms(h1, b, l, len, hd1, ht2);
+        check_product_total(dm, hd1[b[l]].deg, ea,
+                eb + (uint64_t)b[l] * evl1, ht1);
         row[l] = insert_multiplied_in_hash_table(h1 + hd1[b[l]].val, ea,
                 eb + (uint64_t)b[l] * evl1, ht2);
     }
 #endif
+}
+
+/* as insert_multiplied_poly_in_hash_table(), the terms are added to the
+ * columns of the current matrix in ht2->cl */
+static void insert_multiplied_poly_in_hash_table_columns(
+    hm_t *row,
+    const val_t h1,
+    const exp_t * const ea,
+    const hm_t * const b,
+    const ht_t * const ht1,
+    ht_t *ht2
+    )
+{
+    len_t l;
+
+    const len_t len         = b[LENGTH]+OFFSET;
+    const hd_t * const hd1  = ht1->hd;
+    /* the exponent vectors are stored in one block */
+    const exp_t * const eb  = ht1->ev[0];
+    const len_t evl1        = ht1->evl;
+    const deg_t dm          = ea[0] + (ht1->ebl > 0 ? ea[ht1->ebl] : 0);
+
+    while (ht2->clsz - ht2->cld < b[LENGTH]) {
+        ht2->clsz *= 2;
+        ht2->cl = realloc(ht2->cl, (unsigned long)ht2->clsz * sizeof(hi_t));
+    }
+    hl_t cld = ht2->cld;
+    for (l = OFFSET; l < len; ++l) {
+        prefetch_multiplied_terms(h1, b, l, len, hd1, ht2);
+        check_product_total(dm, hd1[b[l]].deg, ea,
+                eb + (uint64_t)b[l] * evl1, ht1);
+        const hi_t m = insert_multiplied_in_hash_table(h1 + hd1[b[l]].val,
+                ea, eb + (uint64_t)b[l] * evl1, ht2);
+        row[l] = m;
+        if (ht2->hd[m].idx == 0) {
+            ht2->hd[m].idx  = 1;
+            ht2->cl[cld++]  = m;
+        }
+    }
+    ht2->cld = cld;
 }
 
 static inline void reinsert_in_hash_table(
@@ -1531,13 +1686,14 @@ letsgo:
 restart:
         for (; i < hsz; ++i) {
             k = (hi_t)(k+i) & mod;
-            const hi_t hm  = ht->hmap[k];
-            if (!hm) {
+            const hi_t hs  = ht->hmap[k];
+            if (!hs) {
                 break;
             }
-            if (ht->hd[hm].val != h) {
+            if ((hs ^ h) & ~mod) {
                 continue;
             }
+            const hi_t hm = hs & mod;
             const exp_t * const ehm = ht->ev[hm];
             for (j = 0; j < evl-1; j += 2) {
                 if (n[j] != ehm[j] || n[j+1] != ehm[j+1]) {
@@ -1555,7 +1711,8 @@ restart:
         }
 
         /* add element to hash table */
-        ht->hmap[k] = pos = (hi_t)ht->eld;
+        pos = (hi_t)ht->eld;
+        ht->hmap[k] = (h & ~mod) | pos;
         e = ht->ev[ht->eld];
         d = ht->hd + ht->eld;
         memcpy(e, n, (unsigned long)evl * sizeof(exp_t));
@@ -1750,7 +1907,7 @@ static inline void boolean_product(
 
 /* data of the terms of a Boolean row, see boolean_multiplied_row() */
 typedef struct {
-    exp_t *vm;      /* 0xFFFF for the variables, 0 for the degree entries */
+    exp_t *vm;      /* all ones for the variables, 0 for the degree entries */
     val_t *h;       /* hash values of the terms */
     len_t *rep;     /* first appearance of equal terms */
     uint64_t *tab;  /* hash table for finding equal terms, an entry is
@@ -1768,7 +1925,7 @@ typedef struct {
  * monomial b consists of the variables of em and those of b that are not
  * in em, the key of b. Thus two products are equal iff the keys are. The
  * following functions check whether the monomials a and b have the same
- * key, vm being 0xFFFF for the variables and 0 for the degree entries;
+ * key, vm being all ones for the variables and 0 for the degree entries;
  * the chunks are handled as in is_product_of(). */
 #if defined __SSE2__
 static inline int boolean_same_key_8(
@@ -1783,7 +1940,8 @@ static inline int boolean_same_key_8(
                 _mm_andnot_si128(m, _mm_loadu_si128((const __m128i *)a)),
                 _mm_andnot_si128(m, _mm_loadu_si128((const __m128i *)b))),
             _mm_loadu_si128((const __m128i *)vm));
-    return _mm_movemask_epi8(_mm_cmpeq_epi16(d, _mm_setzero_si128())) == 0xFFFF;
+    /* the bits of all lanes are 0 iff all bytes are */
+    return _mm_movemask_epi8(_mm_cmpeq_epi8(d, _mm_setzero_si128())) == 0xFFFF;
 }
 #elif defined __aarch64__
 static inline int boolean_same_key_8(
@@ -1793,9 +1951,15 @@ static inline int boolean_same_key_8(
     const exp_t * const vm
     )
 {
+#ifdef EXP32
+    const uint32x4_t m = vld1q_u32(em);
+    return vmaxvq_u32(vandq_u32(veorq_u32(vbicq_u32(vld1q_u32(a), m),
+                    vbicq_u32(vld1q_u32(b), m)), vld1q_u32(vm))) == 0;
+#else
     const uint16x8_t m = vld1q_u16(em);
     return vmaxvq_u16(vandq_u16(veorq_u16(vbicq_u16(vld1q_u16(a), m),
                     vbicq_u16(vld1q_u16(b), m)), vld1q_u16(vm))) == 0;
+#endif
 }
 #endif
 
@@ -1810,9 +1974,9 @@ static inline int boolean_same_key(
     len_t j;
 
 #if defined __SSE2__ || defined __aarch64__
-    if (evl >= 8) {
-        const len_t t = evl - 8;
-        for (j = 0; j < t; j += 8) {
+    if (evl >= EXP_LANES) {
+        const len_t t = evl - EXP_LANES;
+        for (j = 0; j < t; j += EXP_LANES) {
             if (!boolean_same_key_8(a + j, b + j, em + j, vm + j)) {
                 return 0;
             }
@@ -2065,8 +2229,7 @@ static len_t boolean_multiplied_row(
             __builtin_prefetch(sht->hmap + (br->h[rep[k+2*MUL_PF_DIST]] & mod));
         }
         if (k + MUL_PF_DIST < n) {
-            const hi_t hm = sht->hmap[br->h[rep[k+MUL_PF_DIST]] & mod];
-            __builtin_prefetch(sht->hd + hm);
+            const hi_t hm = sht->hmap[br->h[rep[k+MUL_PF_DIST]] & mod] & mod;
             __builtin_prefetch(sht->ev[0] + (uint64_t)hm * evl);
         }
         i = rep[k];
@@ -2122,7 +2285,7 @@ static void boolean_multiplied_polys_to_matrix_rows(
 
     exp_t vm[evl];
     for (l = 0; l < evl; ++l) {
-        vm[l] = (l != 0 && l != ebl) ? (exp_t)0xFFFF : 0;
+        vm[l] = (l != 0 && l != ebl) ? (exp_t)~(exp_t)0 : 0;
     }
 
     len_t mlen  = 0;
@@ -2215,6 +2378,92 @@ static void boolean_multiplied_polys_to_matrix_rows(
     free(nmiss);
 }
 
+/* the hash table the rows of the matrix of a round of F4 are inserted in:
+ * the basis hash table if it collects the columns, else md->ht */
+static inline ht_t *round_hash_table(
+    const bs_t * const bs,
+    const md_t * const md
+    )
+{
+    return bs->ht->cl != NULL ? bs->ht : md->ht;
+}
+
+/* the matrices of the rounds of F4 get their columns from ht: the terms of
+ * their rows are inserted in ht and kept there for later rounds, the
+ * columns of the current matrix are collected in ht->cl */
+static void start_matrix_columns(
+    ht_t *ht
+    )
+{
+    ht->clsz  = 1024;
+    ht->cl    = (hi_t *)malloc((unsigned long)ht->clsz * sizeof(hi_t));
+    ht->cld   = 0;
+}
+
+static void reset_matrix_columns(
+    ht_t *ht
+    );
+
+static void stop_matrix_columns(
+    ht_t *ht
+    )
+{
+    /* a round may stop early, e.g. for a bad prime */
+    reset_matrix_columns(ht);
+    free(ht->cl);
+    ht->cl    = NULL;
+    ht->cld   = 0;
+    ht->clsz  = 0;
+}
+
+/* resets the idx of the columns of the current matrix, ht has no columns
+ * afterwards */
+static void reset_matrix_columns(
+    ht_t *ht
+    )
+{
+    hl_t i;
+    for (i = 0; i < ht->cld; ++i) {
+        ht->hd[ht->cl[i]].idx = 0;
+    }
+    ht->cld = 0;
+}
+
+/* adds the terms of rows[0], ..., rows[nr-1] that are no columns of the
+ * current matrix yet to ht->cl and sets their idx to 1 */
+static void add_matrix_columns(
+    ht_t *ht,
+    hm_t * const * const rows,
+    const len_t nr
+    )
+{
+    len_t i, l;
+
+    if (ht->cl == NULL) {
+        return;
+    }
+    hd_t *hd  = ht->hd;
+    hl_t cld  = ht->cld;
+    for (i = 0; i < nr; ++i) {
+        const hm_t * const row  = rows[i];
+        const len_t len         = row[LENGTH] + OFFSET;
+        if (ht->clsz - cld < row[LENGTH]) {
+            while (ht->clsz - cld < row[LENGTH]) {
+                ht->clsz *= 2;
+            }
+            ht->cl  = realloc(ht->cl, (unsigned long)ht->clsz * sizeof(hi_t));
+        }
+        for (l = OFFSET; l < len; ++l) {
+            const hi_t m = row[l];
+            if (hd[m].idx == 0) {
+                hd[m].idx     = 1;
+                ht->cl[cld++] = m;
+            }
+        }
+    }
+    ht->cld = cld;
+}
+
 static inline hm_t *multiplied_poly_to_matrix_row(
     ht_t *sht,
     const ht_t *bht,
@@ -2239,7 +2488,11 @@ static inline hm_t *multiplied_poly_to_matrix_row(
   while (sht->eld+poly[LENGTH] >= sht->esz) {
     enlarge_hash_table(sht);
   }
-  insert_multiplied_poly_in_hash_table(row, hm, em, poly, bht, sht);
+  if (sht->cl != NULL) {
+      insert_multiplied_poly_in_hash_table_columns(row, hm, em, poly, bht, sht);
+  } else {
+      insert_multiplied_poly_in_hash_table(row, hm, em, poly, bht, sht);
+  }
 
   return row;
 }
@@ -2388,7 +2641,7 @@ static void insert_missing_multiplied_terms(
                 for (j = 0; ; ++j) {
                     k = (hi_t)((k+j) & mod);
                     if (sht->hmap[k] == 0
-                            && __sync_bool_compare_and_swap(sht->hmap+k, 0, p)) {
+                            && __sync_bool_compare_and_swap(sht->hmap+k, 0, (h & ~mod) | p)) {
                         break;
                     }
                 }
@@ -2426,9 +2679,10 @@ static void multiplied_polys_to_matrix_rows(
     }
 
     const len_t evl = bht->evl;
-    const hd_t * const hdb    = bht->hd;
+    /* sht may be bht, then enlarging sht moves the data of bht */
+    const hd_t *hdb   = bht->hd;
     /* the exponent vectors are stored in one block */
-    const exp_t * const evb   = bht->ev[0];
+    const exp_t *evb  = bht->ev[0];
 
     for (i = 0; i < nr; ++i) {
         const hm_t *poly  = polys[i];
@@ -2443,8 +2697,13 @@ static void multiplied_polys_to_matrix_rows(
             while (sht->eld + polys[i][LENGTH] >= sht->esz) {
                 enlarge_hash_table(sht);
             }
-            insert_multiplied_poly_in_hash_table(
-                    rows[i], hs[i], ems + (uint64_t)i * evl, polys[i], bht, sht);
+            if (sht->cl != NULL) {
+                insert_multiplied_poly_in_hash_table_columns(rows[i], hs[i],
+                        ems + (uint64_t)i * evl, polys[i], bht, sht);
+            } else {
+                insert_multiplied_poly_in_hash_table(rows[i], hs[i],
+                        ems + (uint64_t)i * evl, polys[i], bht, sht);
+            }
         }
         return;
     }
@@ -2467,9 +2726,12 @@ static void multiplied_polys_to_matrix_rows(
             const exp_t * const em    = ems + (uint64_t)i * evl;
             const val_t h             = hs[i];
             const len_t len           = poly[LENGTH] + OFFSET;
+            const deg_t dm            = em[0] + (bht->ebl > 0 ? em[bht->ebl] : 0);
             len_t ctr                 = 0;
             for (l = OFFSET; l < len; ++l) {
                 prefetch_multiplied_terms(h, poly, l, len, hdb, sht);
+                check_product_total(dm, hdb[poly[l]].deg, em,
+                        evb + (uint64_t)poly[l] * evl, bht);
                 row[l]  = find_multiplied_in_hash_table(h + hdb[poly[l]].val,
                         em, evb + (uint64_t)poly[l] * evl, sht);
                 ctr += (row[l] == 0);
@@ -2484,6 +2746,8 @@ static void multiplied_polys_to_matrix_rows(
         while (sht->eld + nm >= sht->esz) {
             enlarge_hash_table(sht);
         }
+        hdb = bht->hd;
+        evb = bht->ev[0];
         if (nm > 4096) {
             insert_missing_multiplied_terms(rows+lo, hi-lo, hs+lo,
                     ems + (uint64_t)lo * evl, polys+lo, nmiss+lo, nm,
@@ -2513,4 +2777,5 @@ static void multiplied_polys_to_matrix_rows(
         csz = 2 * csz;
     }
     free(nmiss);
+    add_matrix_columns(sht, rows, nr);
 }

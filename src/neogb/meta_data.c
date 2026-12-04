@@ -121,7 +121,8 @@ void print_initial_statistics(
             fprintf(file, "boolean ring (x^2 = x)         yes\n");
         }
         fprintf(file, "homogeneous input?     %11d\n", st->homogeneous);
-        fprintf(file, "signature-based computation %6d\n", st->use_signatures);
+        fprintf(file, "signature-based F4          %6d\n", (int)(neogb_sig_f4 == SIG_F4_DEFAULT
+                ? (st->fc == 0 ? 1 : -1) : neogb_sig_f4));
         if (st->mo == 0 && st->nev == 0) {
             fprintf(file, "monomial order                 DRL\n");
         }
@@ -163,16 +164,16 @@ void print_round_information_header(
     if (st->info_level > 1) {
         if (st->trace_level != APPLY_TRACER) {
             fprintf(f, "\n");
-            fprintf(f, "Legend for f4 information\n");
+            fprintf(f, "Legend for F4 information\n");
             fprintf(f, "--------------------------------------------------------\n");
-            fprintf(f, "deg       current degree of pairs selected in this round\n");
-            fprintf(f, "sel       number of pairs selected in this round\n");
-            fprintf(f, "pairs     total number of pairs in pair list\n");
+            fprintf(f, "deg       current degree of pairs (signatures) selected in this round\n");
+            fprintf(f, "sel       number of pairs (signatures) selected in this round\n");
+            fprintf(f, "pairs     total number of pairs (pending signatures) in pair list\n");
             fprintf(f, "mat       matrix dimensions (# rows x # columns)\n");
             fprintf(f, "density   density of the matrix\n");
             fprintf(f, "new data  # new elements for basis in this round\n");
             fprintf(f, "          # zero reductions during linear algebra\n");
-            fprintf(f, "time(rd)  time of the current f4 round in seconds given\n");
+            fprintf(f, "time(rd)  time of the current F4 round in seconds given\n");
             fprintf(f, "          for real and cpu time\n");
             fprintf(f, "--------------------------------------------------------\n");
             fprintf(f, "\ndeg     sel   pairs        mat          density \
@@ -180,7 +181,7 @@ void print_round_information_header(
             fprintf(f, "-------------------------------------------------\
 -----------------------------------------------------\n");
         } else {
-            fprintf(f, "Legend for f4 information\n");
+            fprintf(f, "Legend for F4 information\n");
             fprintf(f, "--------------------------------------------------------\n");
             fprintf(f, "round     # of current tracer round\n");
             fprintf(f, "deg       current degree of pairs selected in this round\n");
@@ -188,7 +189,7 @@ void print_round_information_header(
             fprintf(f, "density   density of the matrix\n");
             fprintf(f, "new data  # new elements for basis in this round\n");
             fprintf(f, "          # zero reductions during linear algebra\n");
-            fprintf(f, "time(rd)  time of the current f4 round in seconds given\n");
+            fprintf(f, "time(rd)  time of the current F4 round in seconds given\n");
             fprintf(f, "          for real and cpu time\n");
             fprintf(f, "--------------------------------------------------------\n");
             fprintf(f, "\n    round     deg          mat          density \

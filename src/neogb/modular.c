@@ -70,11 +70,13 @@ void free_trace_cache(
 {
     len_t i;
     if (tr->tc != NULL) {
-        for (i = 0; i < tr->ltd; ++i) {
+        for (i = 0; i < tr->ltd + tr->fin; ++i) {
             if (tr->tc[i] != NULL) {
                 free(tr->tc[i]->rows);
                 free(tr->tc[i]->ro);
                 free(tr->tc[i]->ev);
+                free(tr->tc[i]->hc);
+                free(tr->tc[i]->rcf);
                 free(tr->tc[i]);
             }
         }
@@ -104,7 +106,7 @@ void free_trace(
             free(tr->ts[i].nlms);
             /* free(tr->ts[i].lmh); */
         }
-        for (i = 0; i < tr->ltd; ++i) {
+        for (i = 0; i < tr->ltd + tr->fin; ++i) {
             free(tr->td[i].tri);
             free(tr->td[i].rri);
             for (j = 0; j < tr->td[i].tld/2; ++j) {
@@ -117,6 +119,9 @@ void free_trace(
         free(tr->lm);
         free(tr->lmh);
         free(tr->lmps);
+        free(tr->glm);
+        free(tr->gperm);
+        sg_rec_free(tr->sgr);
         free(tr->ts);
         free(tr->td);
         free(tr->rd);
@@ -761,7 +766,7 @@ bs_t *f4sat_trace_application_phase(
     update_lm(bs, bht, st);
 
     if(st->info_level>1){
-        fprintf(VERBSTREAM, "Application phase with prime p = %d\n%u f4 rounds and %u saturation rounds\n",
+        fprintf(VERBSTREAM, "Application phase with prime p = %d\n%u F4 rounds and %u saturation rounds\n",
                 fc, trace->ltd, trace->rld);
     }
     /* let's start the f4 rounds,  we are done when no more spairs
@@ -1911,9 +1916,14 @@ int64_t f4_trace_julia(
      * read some input data for applying heuristics */
     calculate_divmask(bht);
 
-    /* sort initial elements, smallest lead term first */
-    sort_r(bs_qq->hm, (unsigned long)bs_qq->ld, sizeof(hm_t *),
-            initial_input_cmp, bht);
+    /* the signature-based F4 takes the generators in their given order,
+     * the order of the indices of the signatures follows the input as
+     * read; the plain F4 sorts the initial elements, smallest lead term
+     * first (gebauer-1988 §4.6) */
+    if (st->use_signatures == 0) {
+        sort_r(bs_qq->hm, (unsigned long)bs_qq->ld, sizeof(hm_t *),
+                initial_input_cmp, bht);
+    }
     remove_content_of_initial_basis(bs_qq);
 
     /* generate lucky prime numbers */

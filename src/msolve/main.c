@@ -243,6 +243,14 @@ static inline void display_help(char *str){
   display_option_help_noopt("42 - sparse / dense linearization\n");
   display_option_help_noopt("     (probabilistic).\n");
   display_option_help_noopt("44 - sparse linearization (probabilistic).\n");
+  display_option_help_noopt("45 - as 44 over prime fields, then the basis is\n");
+  display_option_help_noopt("     proven exactly, computed again with 2 if the\n");
+  display_option_help_noopt("     proof fails; the result is exact. Faster where\n");
+  display_option_help_noopt("     many rows reduce to zero, else up to several\n");
+  display_option_help_noopt("     times slower. As 2 over QQ.\n");
+  display_option_help_noopt("46 - as 44, with one thread the combinations are\n");
+  display_option_help_noopt("     formed in blocks of rows that grow while they\n");
+  display_option_help_noopt("     give no new pivots (probabilistic).\n");
   display_option_help('L', "lifting-mulmat", "LIF", "Controls lifting of multiplication matrices over\n");
   display_option_help_noopt("the rationals.\n");
   display_option_help_noopt("0 - no lifting (default).\n");
@@ -274,6 +282,33 @@ static inline void display_help(char *str){
   display_option_help('q', "", "Q", "Uses signature-based algorithms.\n");
   display_option_help_noopt("0 - no (default).\n");
   display_option_help_noopt("1 - yes.\n");
+  display_option_help(0, "signature-f4", "SIG", "Computes Groebner bases in DRL over prime fields\n");
+  display_option_help_noopt("below 2^31 by a signature-based F4 first, which\n");
+  display_option_help_noopt("hands over to F4 where it does not pay off.\n");
+  display_option_help_noopt("Over GF(16) resp. GF(256) only with 1 or 2.\n");
+  display_option_help_noopt("-1 - where no trace is learned.\n");
+  display_option_help_noopt("0  - no.\n");
+  display_option_help_noopt("1  - yes, also learning traces over the rationals.\n");
+  display_option_help_noopt("2  - as 1, without handing over (for testing).\n");
+  display_option_help_noopt("3  - as -1, the traces over the rationals are\n");
+  display_option_help_noopt("     learned by F4 selecting the S-pairs which\n");
+  display_option_help_noopt("     do not reduce to zero in a signature-based\n");
+  display_option_help_noopt("     run.\n");
+  display_option_help_noopt("By default as -1; for Groebner bases over the\n");
+  display_option_help_noopt("rationals (option -g) as 1 with --gb-lifting 0\n");
+  display_option_help_noopt("or 1, as 3 with --gb-lifting 2.\n");
+  display_option_help(0, "gb-lifting", "GBL", "Lifting of Groebner bases over the rationals\n");
+  display_option_help_noopt("from their images modulo primes.\n");
+  display_option_help_noopt("0 - CRT and rational reconstruction of each\n");
+  display_option_help_noopt("    coefficient.\n");
+  display_option_help_noopt("1 - mixed radix digits of the coefficients times\n");
+  display_option_help_noopt("    their common denominator, rational\n");
+  display_option_help_noopt("    reconstruction only for new denominators.\n");
+  display_option_help_noopt("2 - the lifting of the multi-threaded version\n");
+  display_option_help_noopt("    (F4 traces learned guided by a signature-\n");
+  display_option_help_noopt("    based run, CRT and rational reconstruction\n");
+  display_option_help_noopt("    or LLL, 31 or 52 bit primes, options\n");
+  display_option_help_noopt("    --gb-prime-bits, --local-threads; default).\n");
   display_option_help(0, "random-seed", "SEED", "Random seed to initialize the pseudo-random\n");
   display_option_help_noopt("generator.\n");
   display_option_help_noopt("-1       - time(0) will be used (default).\n");
@@ -368,6 +403,8 @@ static void getoptions(
     BOOLEAN_ZEROS_OPTION,
     LEX_OPTION,
     ELIM_DRL_OPTION,
+    SIGNATURE_F4_OPTION,
+    GB_LIFTING_OPTION,
     /* Below is the template for the next long option with
      * no equivalent short option */
     /* NEXT_OPTION */
@@ -395,6 +432,8 @@ static void getoptions(
     {"precision", required_argument, NULL, 'p'},
     {"parametrization", required_argument, NULL, 'P'},
     {"random-seed", required_argument, NULL, RANDOM_SEED_OPTION},
+    {"signature-f4", required_argument, NULL, SIGNATURE_F4_OPTION},
+    {"gb-lifting", required_argument, NULL, GB_LIFTING_OPTION},
     {"separating-element", required_argument, NULL, SEPARATING_ELEMENT_OPTION},
     {"dense-route", required_argument, NULL, DENSE_ROUTE_OPTION},
     {"split", required_argument, NULL, SPLIT_OPTION},
@@ -624,6 +663,22 @@ static void getoptions(
     case RANDOM_SEED_OPTION:
       *seed = strtoll(optarg, NULL, 10);
       break;
+    case SIGNATURE_F4_OPTION:
+      neogb_sig_f4 = strtol(optarg, NULL, 10);
+      if (neogb_sig_f4 == 3) {
+          msolve_guided_learning = 1;
+          neogb_sig_f4 = -1;
+      }
+      if (neogb_sig_f4 < -1 || neogb_sig_f4 > 2) {
+          neogb_sig_f4 = SIG_F4_DEFAULT;
+      }
+      break;
+    case GB_LIFTING_OPTION:
+      msolve_gb_lifting = strtol(optarg, NULL, 10);
+      if (msolve_gb_lifting < 0 || msolve_gb_lifting > 2) {
+          msolve_gb_lifting = 2;
+      }
+      break;
     /* Below is the template for the next long option with
      * no equivalent short option */
     /* case NEXT_OPTION: */
@@ -821,6 +876,17 @@ int main(int argc, char **argv){
     data_gens_ff_t *gens = allocate_data_gens();
 
     get_data_from_file(files->in_file, &nr_vars, &field_char, &nr_gens, gens);
+    /* the last generator with -S and -C, the last normal_form ones with
+     * -n have a role of their own: none of them may be left out because
+     * it vanishes modulo the field characteristic */
+    {
+      const int32_t nlast = MAX(saturate || colon ? 1 : 0, normal_form);
+      if (nlast > gens->ngens_last_kept) {
+        fprintf(ERRSTREAM, "An input generator used by option -S, -C or -n ");
+        fprintf(ERRSTREAM, "vanishes modulo %" PRId64 ".\n", field_char);
+        exit(1);
+      }
+    }
     if (boolean) {
       if (field_char != 2) {
         fprintf(ERRSTREAM, "The boolean ring (option --boolean) needs ");
@@ -864,6 +930,10 @@ int main(int argc, char **argv){
     gens->gb_prime_bits = gb_prime_bits;
     gens->gb_local_threads = gb_local_threads;
 
+    if(field_char == 0 && la_option == 45){
+        /* the basis is only proven over prime fields */
+        la_option = 2;
+    }
     if(0 < field_char && field_char < pow(2, 15)){
         if(la_option > 2){
             if(info_level){

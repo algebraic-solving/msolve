@@ -3152,7 +3152,8 @@ int msolve_trace_qq(mpz_param_t *mpz_paramp,
   /* choose next_prime of some random number between 1<<30 and 1303905301 */
   /* (roughly, there are ~ 10**7 such primes) */
   prime = next_prime(rand() % (1303905301 - (1 << 30) + 1) + (1 << 30));
-  while (gens->field_char == 0 && (is_lucky_prime_ui(prime, bs_qq) || is_member(prime, (*binit_primes)))) {
+  while (gens->field_char == 0 && (is_lucky_prime_ui(prime, bs_qq) || is_member(prime, (*binit_primes))
+                                   || coefficients_collide_ui(prime, bs_qq))) {
     prime = next_prime(rand() % (1303905301 - (1 << 30) + 1) + (1 << 30));
   }
   primeinit = prime;
@@ -3916,6 +3917,23 @@ int msolve_trace_qq(mpz_param_t *mpz_paramp,
 	      fflush(VERBSTREAM);
         }
         nbadprimes++;
+        /* a prime which ran F4 disagrees with the trace: either it is bad,
+         * which is rare, or the first prime is, and then the primes which
+         * agree with the trace are as bad as it is (they may all divide
+         * the same coefficients of the input). The images computed from
+         * the matrix lifted by -L from these primes would agree with the
+         * trace, so that the bad primes would no longer be seen and the
+         * output would be lifted from images of another system: -L is
+         * given up, so that every prime runs F4 and the computation
+         * restarts with another first prime if the bad primes outnumber
+         * the good ones. It is only given up in a batch which ran F4, so
+         * that the images obtained so far all come from F4. */
+        if (trace_det->lift_matrix && trace_det->f4_batch) {
+          trace_det_give_up_lifting(trace_det);
+          if (info_level) {
+            fprintf(VERBSTREAM, "<-L given up>");
+          }
+        }
         if (nbadprimes > nprimes) {
           free_msolve_trace_qq_initial_data(invalid_gens, st, lp, bs_qq, bs, nmod_params,
               bad_primes, bmatrix, bdiv_xn, blen_gb_xn, bstart_cf_gb_xn, bextra_nf,
@@ -6900,7 +6918,8 @@ restart:
 
             uint32_t prime = next_prime(1<<30);
             prime = next_prime(rand() % (1303905301 - (1<<30) + 1) + (1<<30));
-            while(is_lucky_prime_ui(prime, bs_qq)){
+            while(is_lucky_prime_ui(prime, bs_qq)
+                  || coefficients_collide_ui(prime, bs_qq)){
                 prime = next_prime(rand() % (1303905301 - (1<<30) + 1) + (1<<30));
             }
 
@@ -7084,7 +7103,8 @@ restart:
 
             uint32_t prime = next_prime(1<<30);
             prime = next_prime(rand() % (1303905301 - (1<<30) + 1) + (1<<30));
-            while(is_lucky_prime_ui(prime, bs_qq)){
+            while(is_lucky_prime_ui(prime, bs_qq)
+                  || coefficients_collide_ui(prime, bs_qq)){
                 prime = next_prime(rand() % (1303905301 - (1<<30) + 1) + (1<<30));
             }
 

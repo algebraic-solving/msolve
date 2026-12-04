@@ -663,6 +663,9 @@ static int print_msolve_lexgb_qq(data_gens_ff_t *gens, msflags_t flags){
     /* learning on p0 */
     uint32_t p0 = lexgb_next_prime(rand() % (1303905301 - (1 << 30) + 1) + (1 << 30),
                                    bs, 0);
+    while(coefficients_collide_ui(p0, bs)){
+      p0 = lexgb_next_prime(p0, bs, 0);
+    }
     if(info_level){
       fprintf(VERBSTREAM, "Initial prime = %u\n", p0);
     }

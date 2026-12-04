@@ -3336,6 +3336,107 @@ static int sg_hand_over(
     return why != NULL;
 }
 
+/* the degree of the signature of the S-pair of a and b, as set by
+ * sg_pair_signature() whether or not a criterion applies */
+static deg_t sg_pair_degree(
+        const sg_t * const sg,
+        const len_t a,
+        const len_t b
+        )
+{
+    len_t j;
+    const sg_el_t * const g = sg->e + a;
+    const sg_el_t * const h = sg->e + b;
+    const len_t x = g->tau > h->tau ? a : b;
+    const len_t y = g->tau > h->tau ? b : a;
+    const uint64_t * const lx = SG_PL(sg, x);
+    const uint64_t * const ly = SG_PL(sg, y);
+    const uint64_t * const sx = SG_PS(sg, x);
+    deg_t d = 0;
+    for (j = 0; j < sg->nw; ++j) {
+        d += sg_lane_sum(sx[j] + sg_max(lx[j], ly[j]) - lx[j]);
+    }
+    return d;
+}
+
+/* the largest number of elements for which the pairs F4 has to reduce are
+ * told, see sg_keep_pairs() */
+#define SG_KEEP_MAX 6000
+
+static int sg_key_cmp(
+        const void *a,
+        const void *b
+        )
+{
+    const uint64_t x = *(const uint64_t *)a;
+    const uint64_t y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+/* The S-pairs of the elements of a run which hands over, which F4 still
+ * has to reduce: those whose signature is still pending. The S-pairs
+ * which a criterion removed (a syzygy signature, the Koszul syzygy of
+ * coprime lead terms, a base divisor, equal indices of the signatures)
+ * or whose signature was reduced in a round have a standard
+ * representation. The pairs with elements whose pairs were not formed
+ * yet, those of the last round, are all kept. Bit b of row a (a > b) of
+ * the result is set for a pair F4 has to reduce, NULL if there are too
+ * many elements. */
+static uint64_t **sg_keep_pairs(
+        sg_t *sg
+        )
+{
+    len_t a, b;
+    /* the degree up to which all signatures were reduced */
+    deg_t done = 0;
+    for (a = 0; a < sg->pld; ++a) {
+        if (a == 0 || sg->ps[a].deg - 1 < done) {
+            done = sg->ps[a].deg - 1;
+        }
+    }
+    const len_t n = sg->ld;
+    if (n > SG_KEEP_MAX || sg->wide) {
+        return NULL;
+    }
+    const len_t evl = sg->bht->evl;
+    uint64_t *pk = (uint64_t *)malloc(((unsigned long)sg->pld + 1) * sizeof(uint64_t));
+    for (a = 0; a < sg->pld; ++a) {
+        pk[a] = ((uint64_t)sg->ps[a].ix << 32) | sg->ps[a].sm;
+    }
+    qsort(pk, sg->pld, sizeof(uint64_t), sg_key_cmp);
+    uint64_t **keep = (uint64_t **)calloc((unsigned long)n + 1, sizeof(uint64_t *));
+    const len_t nw  = sg->nw;
+    uint64_t sm[nw];
+    exp_t esm[evl];
+    for (a = 0; a < n; ++a) {
+        keep[a] = (uint64_t *)calloc((unsigned long)(a / 64 + 1), sizeof(uint64_t));
+        if (a >= sg->trisz || sg->tri[a] == NULL) {
+            memset(keep[a], 0xff, (unsigned long)(a / 64 + 1) * sizeof(uint64_t));
+            continue;
+        }
+        for (b = 0; b < a; ++b) {
+            len_t ix;
+            int coprime;
+            /* a pair removed by a criterion has a standard
+             * representation by elements of lower signatures, which all
+             * exist if its signature is not above the rounds done */
+            if (sg_tri_get(sg, a, b) || !sg_pair_signature(sg, a, b, &ix, sm, &coprime)) {
+                if (sg_pair_degree(sg, a, b) > done) {
+                    keep[a][b / 64] |= (uint64_t)1 << (b % 64);
+                }
+                continue;
+            }
+            sg_unpack(sm, esm, evl);
+            const uint64_t key = ((uint64_t)ix << 32) | sg_insert(esm, sg->bht);
+            if (bsearch(&key, pk, sg->pld, sizeof(uint64_t), sg_key_cmp) != NULL) {
+                keep[a][b / 64] |= (uint64_t)1 << (b % 64);
+            }
+        }
+    }
+    free(pk);
+    return keep;
+}
+
 static void sg_free(
         sg_t *sg
         )
@@ -3639,6 +3740,7 @@ static int sig_f4(
         md->sig_legend = 1;
     }
     int ok = sg.wide == 0;
+    int handed = 0;
     while (ok && sg.pld > 0) {
         const len_t ob    = sg.ld;
         sg.maxgap         = 0;
@@ -3662,6 +3764,7 @@ static int sig_f4(
         }
         if (sg_hand_over(&sg, (len_t)nn, sg.maxgap, md)) {
             ok = 0;
+            handed = 1;
             break;
         }
         for (i = ob; i < sg.ld; ++i) {
@@ -3698,6 +3801,10 @@ static int sig_f4(
             && md->zz == 0 && sg.ld > ng) {
         /* F4 goes on from the elements found so far, which lie in the
          * ideal and contain the input generators */
+        if (handed) {
+            md->sg_keep  = sg_keep_pairs(&sg);
+            md->sg_nkeep = md->sg_keep != NULL ? sg.ld : 0;
+        }
         hm_t **ep    = (hm_t **)malloc((unsigned long)(sg.ld + 1) * sizeof(hm_t *));
         cf32_t **ecf = (cf32_t **)malloc((unsigned long)(sg.ld + 1) * sizeof(cf32_t *));
         for (i = 0; i < sg.ld; ++i) {

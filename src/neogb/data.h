@@ -579,6 +579,10 @@ struct md_t
     int32_t split_pend;   /* the last round was a piece, its new elements
                            * are not read yet */
     int32_t split_cont;   /* the last piece asks for another one */
+    uint64_t **sg_keep;   /* the S-pairs of the elements a signature-based
+                           * run hands over which F4 still has to reduce:
+                           * bit b of row a, b < a, see sg_keep_pairs() */
+    len_t sg_nkeep;       /* number of rows of sg_keep */
     /* the CPU time after which the run stops with the error 5, 0 for none,
      * see core_f4() */
     double run_deadline;

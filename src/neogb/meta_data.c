@@ -36,6 +36,8 @@ md_t *copy_meta_data(
     md->application_nr_add  = 0;
     md->application_nr_red  = 0;
     md->zz_nonunit = 0;
+    md->sg_keep  = NULL;
+    md->sg_nkeep = 0;
     md->zz_roff = NULL;
     md->zz_rbi  = NULL;
     md->rc      = NULL;
@@ -91,6 +93,10 @@ void free_meta_data(
     free(md->zz_roff);
     free(md->zz_rbi);
     free_row_cache(md);
+    for (len_t i = 0; i < md->sg_nkeep && md->sg_keep != NULL; ++i) {
+        free(md->sg_keep[i]);
+    }
+    free(md->sg_keep);
     free(md->vm);
 
     ht_t *ht = md->ht;

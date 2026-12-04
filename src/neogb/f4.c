@@ -870,11 +870,37 @@ static int32_t initialize_f4(
         len_t *perm = sort_input_generators(bs, md);
         if (md->trace_level == LEARN_TRACER) {
             md->tr->gperm = perm;
-        } else {
-            free(perm);
         }
         md->np = md->ngens;
         done   = update(bs, md);
+        if (md->sg_keep != NULL) {
+            /* the S-pairs of the elements of a signature-based run which
+             * were removed by its criteria or reduced in its rounds are
+             * not reduced again */
+            spair_t *ps = md->ps->p;
+            len_t k = 0;
+            for (len_t i = 0; i < md->ps->ld; ++i) {
+                int keep = 1;
+                if (ps[i].gen1 < (len_t)md->ngens && ps[i].gen2 < (len_t)md->ngens) {
+                    len_t x = perm[ps[i].gen1];
+                    len_t y = perm[ps[i].gen2];
+                    if (x < y) {
+                        const len_t t = x;
+                        x = y;
+                        y = t;
+                    }
+                    keep = x >= md->sg_nkeep
+                        || (md->sg_keep[x][y / 64] >> (y % 64)) & 1;
+                }
+                if (keep) {
+                    ps[k++] = ps[i];
+                }
+            }
+            md->ps->ld = k;
+        }
+        if (md->trace_level != LEARN_TRACER) {
+            free(perm);
+        }
         /* the generators may hold linear elements, e.g. the elements of a
          * signature-based run F4 goes on from */
         if (!done && md->trace_level == NO_TRACER && md->nev == 0

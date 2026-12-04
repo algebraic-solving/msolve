@@ -142,6 +142,131 @@ AS_IF([test "x$enable_avx512f" = xyes], [
 ], [test "x$enable_avx2" = xyes], [
   MSOLVE_CHECK_TARGET_FEATURE([__AVXIFMA__], [AVX-IFMA])
 ])
+# Runtime dispatch, see src/msolve/simd_dispatch.h: neogb and fglm are also
+# compiled for the feature levels x86-64-v3, x86-64-v4 and x86-64-v4 with
+# AVX-512IFMA which the compiler target lacks, and the entry points select
+# at runtime the highest level supported by the CPU. By default this is
+# done if the compiler target is x86-64 without AVX2, e.g. the baseline
+# target of Linux distributions; targets with AVX2 use their kernels only.
+AC_ARG_ENABLE([simd-dispatch],
+    [AS_HELP_STRING([--enable-simd-dispatch],
+        [also compile the SIMD kernels for x86-64-v3, x86-64-v4 and
+         x86-64-v4 with AVX-512IFMA, selected at runtime (default: if the
+         compiler target is x86-64 without AVX2)])],
+    [], [enable_simd_dispatch=auto])
+AS_CASE([$enable_simd_dispatch], [yes|no|auto], [],
+    [AC_MSG_ERROR([bad value $enable_simd_dispatch for --enable-simd-dispatch])])
+SIMD_V3_CFLAGS="-mavx2 -mfma -mbmi -mbmi2 -mpopcnt"
+SIMD_V4_CFLAGS="$SIMD_V3_CFLAGS -mavx512f -mavx512bw -mavx512cd -mavx512dq -mavx512vl"
+SIMD_V4IFMA_CFLAGS="$SIMD_V4_CFLAGS -mavx512ifma"
+msolve_simd_v3=no
+msolve_simd_v4=no
+msolve_simd_v4ifma=no
+msolve_simd_dispatch=
+# MSOLVE_SIMD_LEVEL(level, flags, feature of the compiler target which
+#                   makes the level useless, intrinsic test, cpu features)
+AC_DEFUN([MSOLVE_SIMD_LEVEL], [
+  AC_MSG_CHECKING([whether to compile the x86-64-$1 kernels for runtime dispatch])
+  msolve_save_CFLAGS=$CFLAGS
+  CFLAGS="$CFLAGS $2"
+  AC_LINK_IFELSE([AC_LANG_PROGRAM([[
+#include <immintrin.h>
+]], [[
+$4
+    __builtin_cpu_init();
+    return $5;
+]])], [
+    CFLAGS=$msolve_save_CFLAGS
+    AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[
+#ifdef $3
+#error The compiler target has these kernels
+#endif
+]], [[]])], [msolve_simd_$1=yes])
+  ])
+  CFLAGS=$msolve_save_CFLAGS
+  AC_MSG_RESULT([$msolve_simd_$1])
+])
+AS_IF([test "x$enable_simd_dispatch" != xno], [
+  AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[
+#if !defined(__x86_64__) || !defined(__GNUC__)
+#error Runtime dispatch needs an x86-64 target and GCC or Clang
+#endif
+]], [[]])], [msolve_simd_x86_64=yes], [msolve_simd_x86_64=no])
+  AS_IF([test "x$enable_simd_dispatch" = xauto && test "x$msolve_simd_x86_64" = xyes], [
+    AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[
+#ifdef __AVX2__
+#error The compiler target has AVX2
+#endif
+]], [[]])], [], [enable_simd_dispatch=no])
+  ])
+  AS_IF([test "x$msolve_simd_x86_64" = xno], [
+    AS_IF([test "x$enable_simd_dispatch" = xyes],
+        [AC_MSG_ERROR([--enable-simd-dispatch requires an x86-64 target and GCC or Clang])])
+    enable_simd_dispatch=no
+  ])
+])
+AS_IF([test "x$enable_simd_dispatch" != xno], [
+  AS_IF([test "x$msolve_avx2_requested" != xno], [
+    MSOLVE_SIMD_LEVEL([v3], [$SIMD_V3_CFLAGS], [__AVX2__], [
+    volatile int s = 1;
+    __m256i v = _mm256_set1_epi32(s);
+    s = _mm256_extract_epi32(_mm256_add_epi32(v, v), 0);
+], [__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")
+        && __builtin_cpu_supports("bmi") && __builtin_cpu_supports("bmi2")
+        && __builtin_cpu_supports("popcnt")])
+  ])
+  AS_IF([test "x$msolve_avx512f_requested" != xno], [
+    MSOLVE_SIMD_LEVEL([v4], [$SIMD_V4_CFLAGS], [__AVX512F__], [
+    volatile int s = 1;
+    __m512i v = _mm512_set1_epi16(s);
+    s = _mm512_cvtsi512_si32(_mm512_mullo_epi16(v, v));
+], [__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")
+        && __builtin_cpu_supports("avx512cd") && __builtin_cpu_supports("avx512dq")
+        && __builtin_cpu_supports("avx512vl")])
+  ])
+  AS_IF([test "x$msolve_simd_v4" = xyes], [
+    MSOLVE_SIMD_LEVEL([v4ifma], [$SIMD_V4IFMA_CFLAGS], [__AVX512IFMA__], [
+    volatile long long s = 1;
+    __m512i v = _mm512_set1_epi64(s);
+    s = _mm512_cvtsi512_si32(_mm512_madd52lo_epu64(v, v, v));
+], [__builtin_cpu_supports("avx512ifma")])
+  ])
+  AS_IF([test "x$msolve_simd_v3$msolve_simd_v4" = xnono], [
+    AS_IF([test "x$enable_simd_dispatch" = xyes],
+        [AC_MSG_ERROR([--enable-simd-dispatch: the compiler can build no level which the compiler target lacks])])
+    enable_simd_dispatch=no
+  ], [
+    enable_simd_dispatch=yes
+    AC_DEFINE([MSOLVE_SIMD_DISPATCH_ENABLED], [1],
+        [Define to select the SIMD kernels of neogb and fglm at runtime])
+    AS_IF([test "x$msolve_simd_v3" = xyes], [
+      AC_DEFINE([MSOLVE_SIMD_HAVE_V3], [1], [Define if the x86-64-v3 kernels are compiled for runtime dispatch])
+      msolve_simd_dispatch="$msolve_simd_dispatch x86-64-v3"
+    ])
+    AS_IF([test "x$msolve_simd_v4" = xyes], [
+      AC_DEFINE([MSOLVE_SIMD_HAVE_V4], [1], [Define if the x86-64-v4 kernels are compiled for runtime dispatch])
+      msolve_simd_dispatch="$msolve_simd_dispatch x86-64-v4"
+    ])
+    AS_IF([test "x$msolve_simd_v4ifma" = xyes], [
+      AC_DEFINE([MSOLVE_SIMD_HAVE_V4IFMA], [1], [Define if the x86-64-v4 kernels with AVX-512IFMA are compiled for runtime dispatch])
+      msolve_simd_dispatch="$msolve_simd_dispatch x86-64-v4-ifma"
+    ])
+    # explicitly disabled kernels stay disabled in the variants
+    AS_IF([test "x$msolve_avx2_requested" = xno], [
+      AC_DEFINE([MSOLVE_SIMD_NO_AVX2_KERNELS], [1], [Define to disable the AVX2 kernels of the variants for runtime dispatch])
+    ])
+    AS_IF([test "x$msolve_avx512bw_requested" = xno], [
+      AC_DEFINE([MSOLVE_SIMD_NO_AVX512BW_KERNELS], [1], [Define to disable the AVX-512BW kernels of the variants for runtime dispatch])
+    ])
+  ])
+])
+AM_CONDITIONAL([SIMD_DISPATCH_V3], [test "x$msolve_simd_v3" = xyes])
+AM_CONDITIONAL([SIMD_DISPATCH_V4], [test "x$msolve_simd_v4" = xyes])
+AM_CONDITIONAL([SIMD_DISPATCH_V4IFMA], [test "x$msolve_simd_v4ifma" = xyes])
+AC_SUBST([SIMD_V3_CFLAGS])
+AC_SUBST([SIMD_V4_CFLAGS])
+AC_SUBST([SIMD_V4IFMA_CFLAGS])
+
 AX_GCC_BUILTIN([__builtin_constant_p])
 AX_GCC_BUILTIN([__builtin_clzll])
 AX_GCC_BUILTIN([__builtin_clzl])
@@ -614,7 +739,11 @@ AC_CONFIG_LINKS([
 ])
 AC_OUTPUT
 AC_MSG_NOTICE([SIMD kernels:${msolve_simd_kernels:- none}])
-AS_IF([test "x$enable_avx2" = xno && test "x$enable_avx512f" = xno &&
+AS_IF([test "x$enable_simd_dispatch" = xyes], [
+  AC_MSG_NOTICE([SIMD kernels selected at runtime:$msolve_simd_dispatch])
+])
+AS_IF([test "x$enable_simd_dispatch" != xyes &&
+       test "x$enable_avx2" = xno && test "x$enable_avx512f" = xno &&
        test "x$msolve_avx2_requested" = xauto &&
        test "x$msolve_avx512f_requested" = xauto], [
   AC_COMPILE_IFELSE([AC_LANG_SOURCE([[

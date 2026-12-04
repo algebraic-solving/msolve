@@ -243,6 +243,8 @@ bs_t *f4_trace_application_phase(
         const uint32_t fc             /* characteristic of field */
         )
 {
+    MSOLVE_SIMD_DISPATCH(f4_trace_application_phase, (trace, tht, ggb, lbht,
+            gst, fc));
     /* timings */
     double ct0, ct1, rt0, rt1;
     double rrt0, rrt1; /* for one round only */
@@ -425,6 +427,8 @@ bs_t *f4sat_trace_application_test_phase(
         const uint32_t fc             /* characteristic of field */
         )
 {
+    MSOLVE_SIMD_DISPATCH(f4sat_trace_application_test_phase, (trace, tht, ggb,
+            gsat, lbht, gst, fc));
     /* timings */
     double ct0, ct1, rt0, rt1;
     double rrt0, rrt1; /* for one round only */
@@ -711,6 +715,8 @@ bs_t *f4sat_trace_application_phase(
         const uint32_t fc             /* characteristic of field */
         )
 {
+    MSOLVE_SIMD_DISPATCH(f4sat_trace_application_phase, (trace, tht, ggb,
+            gsat, lbht, gst, fc));
     /* timings */
     double ct = cputime();
     double rt = realtime();
@@ -1006,6 +1012,8 @@ bs_t *f4_trace_learning_phase(
         const int32_t fc          /* characteristic of field */
         )
 {
+    MSOLVE_SIMD_DISPATCH(f4_trace_learning_phase, (trace, tht, ggb, gbht, gst,
+            fc));
     /* timings */
     double ct0, ct1, rt0, rt1;
     double rrt0, rrt1; /* for one round only */
@@ -1190,6 +1198,8 @@ bs_t *f4sat_trace_learning_phase_1(
         const int32_t fc          /* characteristic of field */
         )
 {
+    MSOLVE_SIMD_DISPATCH(f4sat_trace_learning_phase_1, (trace, tht, ggb, gsat,
+            gbhtp, gst, fc));
     /* timings */
     double ct = cputime();
     double rt = realtime();
@@ -1517,6 +1527,8 @@ bs_t *f4sat_trace_learning_phase_2(
         const int32_t fc          /* characteristic of field */
         )
 {
+    MSOLVE_SIMD_DISPATCH(f4sat_trace_learning_phase_2, (trace, tht, ggb, gsat,
+            gbhtp, gst, fc));
     /* timings */
     double ct = cputime();
     double rt = realtime();
@@ -1851,6 +1863,10 @@ int64_t f4_trace_julia(
         int32_t info_level
         )
 {
+    MSOLVE_SIMD_DISPATCH(f4_trace_julia, (bld, blen, bexp, bcf, lens, exps,
+            cfs, field_char, mon_order, elim_block_len, nr_vars, nr_gens,
+            ht_size, nr_threads, max_nr_pairs, reset_ht, la_option, reduce_gb,
+            prime_start, nr_primes, pbm_file, info_level));
     /* only for computations over the rationals */
     if (field_char != 0) {
         fprintf(ERRSTREAM, "Tracer only for computations over Q. Call\n");
@@ -1973,6 +1989,7 @@ bs_t *modular_f4(
         const uint32_t fc             /* characteristic of field */
         )
 {
+    MSOLVE_SIMD_DISPATCH(modular_f4, (ggb, gbht, gst, fc));
     /* timings */
     double ct0, ct1, rt0, rt1;
     double rrt0, rrt1; /* for one round only */

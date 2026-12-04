@@ -642,6 +642,7 @@ int core_sba_schreyer(
         md_t **stp
         )
 {
+    MSOLVE_SIMD_DISPATCH(core_sba_schreyer, (bsp, htp, stp));
     bs_t *in    = *bsp;
     ht_t *ht    = *htp;
     md_t *st  = *stp;

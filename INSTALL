@@ -71,6 +71,29 @@ omit the AVX2 kernels. To require one of these features, pass its
 `--enable` option. Configure will report an error if it cannot build the
 requested kernels with your target flags.
 
+Runtime selection of the SIMD kernels
+=====================================
+
+If the compiler target is x86-64 without AVX2, for example the baseline
+target of a distribution, configure also compiles the Groebner basis and
+FGLM libraries for the feature levels x86-64-v3 (AVX2 and FMA), x86-64-v4
+(AVX-512) and x86-64-v4 with AVX-512 IFMA. At runtime msolve uses the
+highest of these levels supported by the CPU, so that the same binaries
+run on any x86-64 CPU and use its SIMD instructions. Configure lists the
+levels it compiles. Use `--disable-simd-dispatch` to compile the kernels of
+the compiler target only, or `--enable-simd-dispatch` to also compile the
+levels above an x86-64 target with AVX2. The `--disable-avx2`,
+`--disable-avx512f` and `--disable-avx512bw` options also apply to these
+levels.
+
+The environment variable `MSOLVE_SIMD` lowers the level used at runtime to
+`baseline`, `x86-64-v3`, `x86-64-v4` or `x86-64-v4-ifma`, for example to
+compare timings:
+
+```shell
+MSOLVE_SIMD=baseline ./msolve -f input.ms
+```
+
 Note to macOS users
 ===================
 

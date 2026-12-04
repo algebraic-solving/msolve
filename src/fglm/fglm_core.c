@@ -21,6 +21,9 @@
 #if HAVE_CONFIG_H
 #include "config.h"
 #endif
+/* fglm has no x86-64-v4-ifma variant, see ../msolve/simd_dispatch.h */
+#define MSOLVE_SIMD_NO_V4IFMA_VARIANT
+#include "../msolve/simd_dispatch.h"
 
 #include<stdio.h>
 #include<stdlib.h>
@@ -33,6 +36,9 @@
 
 #ifdef _OPENMP
 #include<omp.h>
+#elif defined MSOLVE_SIMD_VARIANT
+/* defined by the baseline translation unit */
+double omp_get_wtime(void);
 #else
 double omp_get_wtime(void) { return realtime();}
 #endif
@@ -1488,6 +1494,9 @@ param_t *nmod_fglm_compute_trace_data(sp_matfglm_t *matrix, mod_t prime,
                                       fglm_bms_data_t **bdata_bms,
                                       int *success,
                                       md_t *st){
+  MSOLVE_SIMD_DISPATCH(nmod_fglm_compute_trace_data, (matrix, prime, nvars,
+                       block_size, nlins, linvars, lineqs, squvars, dmin,
+                       info_level, bdata, bdata_bms, success, st));
 #if DEBUGFGLM > 0
   fprintf(ERRSTREAM, "prime = %u\n", prime);
 #endif
@@ -1733,6 +1742,9 @@ param_t *nmod_fglm_shape(sp_matfglm_t *matrix, mod_t prime,
                          szmat_t nvars, szmat_t block_size, szmat_t nlins,
                          nvars_t *linvars, uint32_t *lineqs, nvars_t *squvars,
                          int lead_only, int info_level, md_t *st){
+  MSOLVE_SIMD_DISPATCH(nmod_fglm_shape, (matrix, prime, nvars, block_size,
+                       nlins, linvars, lineqs, squvars, lead_only, info_level,
+                       st));
   const szmat_t D = matrix->ncols;
   /* initialize_fglm_data reads vecinit[block_size]: block_size >= D only if
    * x_n is linear, then not in shape position */
@@ -1837,6 +1849,9 @@ int nmod_fglm_compute_apply_trace_data(sp_matfglm_t *matrix,
                                        const long degelim,
                                        const int info_level,
 				       md_t *st){
+  MSOLVE_SIMD_DISPATCH(nmod_fglm_compute_apply_trace_data, (matrix, prime,
+                       param, nvars, bsz, nlins, linvars, lineqs, squvars,
+                       data_fglm, data_bms, deg_init, degelim, info_level, st));
 #if DEBUGFGLM > 0
   fprintf(ERRSTREAM, "prime = %u\n", prime);
 #endif
@@ -2070,6 +2085,9 @@ param_t *nmod_fglm_guess_colon(sp_matfglmcol_t *matrix,
 			       nvars_t *squvars,
 			       const int info_level,
 			       md_t *st){
+  MSOLVE_SIMD_DISPATCH(nmod_fglm_guess_colon, (matrix, prime, leftvec,
+                       leftvecparam, nvars, nlins, linvars, lineqs, squvars,
+                       info_level, st));
 #if DEBUGFGLM > 0
   fprintf(ERRSTREAM, "prime = %u\n", prime);
 #endif

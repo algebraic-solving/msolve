@@ -89,6 +89,48 @@ jobs:
           fi
           grep -F -- '--enable-avx512bw requires' explicit-bw.log
 
+  simd-dispatch:
+    name: SIMD (runtime dispatch on x86-64 baseline)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CFLAGS: -O2 -march=x86-64
+    steps:
+      - uses: actions/checkout@v6
+      - run: sudo apt-get install -y libgmp-dev libflint-dev libmpfr-dev
+      - run: ./autogen.sh
+      - name: Check the levels compiled for runtime dispatch
+        run: |
+          ./configure
+          grep -Fx "/* #undef HAVE_AVX2 */" config.h
+          for level in DISPATCH_ENABLED HAVE_V3 HAVE_V4 HAVE_V4IFMA; do
+            grep -Fx "#define MSOLVE_SIMD_$level 1" config.h
+          done
+      - run: make -j2 check TESTS=
+      - name: Run the tests at each level supported by the CPU
+        # MSOLVE_SIMD lowers the level selected at runtime.
+        run: |
+          has() {
+            for flag in "$@"; do
+              grep -qw "$flag" /proc/cpuinfo || return 1
+            done
+          }
+          levels="baseline"
+          if has avx2 fma bmi1 bmi2 popcnt; then
+            levels="$levels x86-64-v3"
+            if has avx512f avx512bw avx512cd avx512dq avx512vl; then
+              levels="$levels x86-64-v4"
+              if has avx512ifma; then
+                levels="$levels x86-64-v4-ifma"
+              fi
+            fi
+          fi
+          for level in $levels; do
+            echo "::group::make check at $level"
+            MSOLVE_SIMD=$level SEED=1617753600 make -j2 check
+            echo "::endgroup::"
+          done
+
   build:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60

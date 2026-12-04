@@ -26,7 +26,11 @@
  * 2: as 1 without handing over to F4 (for testing), SIG_F4_DEFAULT: as -1,
  * and as 1 for the traces of Groebner bases over the rationals, see
  * core_groebner_qq() */
+/* defined once, by the baseline translation unit, if gb.c is also
+ * compiled for runtime dispatch, see ../msolve/simd_dispatch.h */
+#ifndef MSOLVE_SIMD_VARIANT
 int32_t neogb_sig_f4 = SIG_F4_DEFAULT;
+#endif
 
 /* functions */
 /* bs_t *initialize_basis(

@@ -7,6 +7,7 @@ libmsolve_la_LDFLAGS	= -version-info $(LT_VERSION)
 libmsolve_la_LIBADD		=	../usolve/libusolve.la ../fglm/libfglm.la ../neogb/libneogb.la
 
 EXTRA_DIST	=	  msolve-data.h \
+								simd_dispatch.h \
 								msolve-version.h \
 								msolve.h \
 								getdelim.h \

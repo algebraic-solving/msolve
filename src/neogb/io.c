@@ -1124,6 +1124,7 @@ void linear_algebra(
         md_t *st
         )
 {
+    MSOLVE_SIMD_DISPATCH_VOID(linear_algebra, (mat, tbr, bs, st));
     switch (st->ff_bits) {
         case 0:
             if (st->zz != 0) {

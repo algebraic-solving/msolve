@@ -2812,14 +2812,26 @@ static bs_t *run_f4(
                 rc_t *rc = md->rc;
                 /* the rows of the first round are all new, the hit rate is
                  * taken from then on */
+                /* the hit rate of the windows of RC_WINDOW tries decides:
+                 * the rows kept pay off from about 45 percent of hits,
+                 * the first tries of an instance may all be new (the hit
+                 * rate of the whole run is not known before), so the
+                 * cache is left only after several windows in a row below
+                 * the limit */
                 if (rd == 1) {
                     rc->wtries = rc->tries;
                     rc->whits  = rc->hits;
-                } else if (rc->tries - rc->wtries >= 50000
-                        && 10 * (rc->hits - rc->whits)
-                            < 6 * (rc->tries - rc->wtries)) {
-                    stop_matrix_columns(bs->ht);
-                    free_row_cache(md);
+                    rc->nbad   = 0;
+                } else if (rc->tries - rc->wtries >= RC_WINDOW) {
+                    const uint64_t dt = rc->tries - rc->wtries;
+                    const uint64_t dh = rc->hits - rc->whits;
+                    rc->wtries = rc->tries;
+                    rc->whits  = rc->hits;
+                    rc->nbad   = 100 * dh < RC_MIN_PERCENT * dt ? rc->nbad + 1 : 0;
+                    if (rc->nbad >= RC_BAD_WINDOWS) {
+                        stop_matrix_columns(bs->ht);
+                        free_row_cache(md);
+                    }
                 }
             }
             if (md->zz_max_rd > 0 && rd >= md->zz_max_rd) {

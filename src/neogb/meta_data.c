@@ -41,6 +41,9 @@ md_t *copy_meta_data(
     md->zz_roff = NULL;
     md->zz_rbi  = NULL;
     md->rc      = NULL;
+    md->rdc_stamp = NULL;
+    md->rdc_red   = NULL;
+    md->rdc_sz    = 0;
     md->vm      = NULL;
     md->vmn     = 0;
 
@@ -93,6 +96,8 @@ void free_meta_data(
     free(md->zz_roff);
     free(md->zz_rbi);
     free_row_cache(md);
+    free(md->rdc_stamp);
+    free(md->rdc_red);
     for (len_t i = 0; i < md->sg_nkeep && md->sg_keep != NULL; ++i) {
         free(md->sg_keep[i]);
     }

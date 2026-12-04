@@ -467,7 +467,17 @@ typedef struct
     uint64_t wtries;    /* tries and hits at the last check of the hit rate */
     uint64_t whits;
     int off;            /* the hit rate is too low to keep rows */
+    int nbad;           /* the windows of tries in a row with a low hit rate */
 } rc_t;
+
+/* The rows kept between the rounds of F4 pay off from about this
+ * percentage of hits on: the hit rate is judged in windows of RC_WINDOW
+ * tries, and the rows are given up after RC_BAD_WINDOWS windows in a row
+ * below it. The tries of the first windows may all be new rows, while
+ * the later rounds use most of them again. */
+#define RC_WINDOW       100000
+#define RC_MIN_PERCENT  45
+#define RC_BAD_WINDOWS  2
 
 typedef struct md_t md_t;
 struct md_t
@@ -594,6 +604,12 @@ struct md_t
      * earlier new element divides its own, see insert_and_update_spairs() */
     int32_t crit_early;
     rc_t *rc;             /* rows kept between rounds, NULL if none */
+    uint32_t *rdc_stamp;  /* per monomial of the basis hash table, the number of
+                           * basis elements when its reducer was found, plus
+                           * one, 0 if not found yet, see rdc_lookup() */
+    len_t *rdc_red;       /* the basis element of the reducer plus one, 0 if the
+                           * monomial has none */
+    hl_t rdc_sz;          /* size of the two */
     /* variable masks of the lead monomials of the first vmn basis elements,
      * see insert_and_update_spairs() */
     uint64_t *vm;

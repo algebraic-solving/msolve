@@ -1611,6 +1611,65 @@ static void sig_cached_multiplied_polys(
     free(direct);
 }
 
+
+/* The reducer of a monomial found in an earlier round, if the hash table of
+ * the basis keeps the monomials over the rounds (sht == bht): it stays
+ * the one of the search unless its element is redundant by now or an
+ * element made since divides the monomial and is not longer, the elements
+ * made since are the last ones in bs->lmps. Returns the position of the
+ * reducer in bs->lm plus 1, 0 if there is none, and -1 if the search has
+ * to be done again. posof[e] is that position plus 1 of the element e. */
+static inline int64_t rdc_lookup(
+        const bs_t * const bs,
+        const md_t * const md,
+        const hm_t m,
+        const ht_t * const sht,
+        const len_t * const posof
+        )
+{
+    if (m >= md->rdc_sz || md->rdc_stamp[m] == 0) {
+        return -1;
+    }
+    const len_t stamp = md->rdc_stamp[m] - 1;
+    const len_t ent   = md->rdc_red[m];
+    len_t clen        = (len_t)-1;
+    int64_t ret       = 0;
+    if (ent != 0) {
+        if (posof[ent-1] == 0) {
+            return -1;
+        }
+        ret  = posof[ent-1];
+        clen = bs->hm[ent-1][LENGTH];
+    }
+    /* the first of the elements made since */
+    len_t lo = 0, hi = bs->lml;
+    while (lo < hi) {
+        const len_t mid = lo + (hi - lo) / 2;
+        if (bs->lmps[mid] < stamp) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo == bs->lml) {
+        return ret;
+    }
+    const sdm_t ns = ~sht->hd[m].sdm;
+    const exp_t * const e = sht->ev[m];
+    const len_t evl = bs->ht->evl;
+    for (len_t i = lo; i < bs->lml; ++i) {
+        if (bs->lm[i] & ns) {
+            continue;
+        }
+        const hm_t * const b = bs->hm[bs->lmps[i]];
+        if (b[LENGTH] <= clen
+                && exp_is_multiple(e, bs->ht->ev[b[OFFSET]], evl)) {
+            return -1;
+        }
+    }
+    return ret;
+}
+
 static void symbolic_preprocessing(
         mat_t *mat,
         bs_t *bs,
@@ -1675,6 +1734,25 @@ static void symbolic_preprocessing(
         fr_initialize_reducer_index(&fri, bs);
     }
 
+    /* the reducers of the monomials found in earlier rounds */
+    const int use_rdc = md->zz == 0 && sht == bht && sht->cl != NULL
+        && md->trace_level == NO_TRACER && !md->in_final_reduction_step;
+    len_t *posof = NULL;
+    if (use_rdc) {
+        if (md->rdc_sz < sht->esz + 1) {
+            const hl_t ns = sht->esz + 1;
+            md->rdc_stamp = (uint32_t *)realloc(md->rdc_stamp, (unsigned long)ns * sizeof(uint32_t));
+            md->rdc_red   = (len_t *)realloc(md->rdc_red, (unsigned long)ns * sizeof(len_t));
+            memset(md->rdc_stamp + md->rdc_sz, 0, (unsigned long)(ns - md->rdc_sz) * sizeof(uint32_t));
+            memset(md->rdc_red + md->rdc_sz, 0, (unsigned long)(ns - md->rdc_sz) * sizeof(len_t));
+            md->rdc_sz = ns;
+        }
+        posof = (len_t *)calloc((unsigned long)bs->ld + 1, sizeof(len_t));
+        for (len_t q = 0; q < bs->lml; ++q) {
+            posof[bs->lmps[q]] = q + 1;
+        }
+    }
+
     hl_t lo = ncl ? 0 : 1;
     while (lo < (ncl ? sht->cld : sht->eld)) {
         const hl_t hi = ncl ? sht->cld : sht->eld;
@@ -1725,8 +1803,24 @@ static void symbolic_preprocessing(
                     continue;
                 }
             }
+            if (use_rdc) {
+                const int64_t r = rdc_lookup(bs, md, cols[j], sht, posof);
+                if (r >= 0) {
+                    red[j] = (len_t)r;
+                    continue;
+                }
+            }
             red[j]  = md->zz != 0 ? find_reducer(bs, &ri, cols[j], sht)
                 : fr_find_reducer(bs, &fri, cols[j], sht);
+        }
+        if (use_rdc && !hit) {
+            /* the reducers are checked against all elements made so far */
+            for (j = 0; j < nc; ++j) {
+                if (cols[j] < md->rdc_sz) {
+                    md->rdc_stamp[cols[j]] = (uint32_t)bs->ld + 1;
+                    md->rdc_red[cols[j]]   = red[j] == 0 ? 0 : bs->lmps[red[j]-1] + 1;
+                }
+            }
         }
         if (hit) {
             md->deadline_hit = 1;
@@ -1816,6 +1910,7 @@ static void symbolic_preprocessing(
     } else {
         fr_free_reducer_index(&fri);
     }
+    free(posof);
     free(cols);
     free(red);
     free(polys);

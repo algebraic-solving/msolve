@@ -850,6 +850,200 @@ static int ml_sig_rounds(
     return ml->act != 0;
 }
 
+/* sets the primes p[0], ..., p[n-1] < 2^31 of the lanes of ml, n <= ML,
+ * all lanes alive and no elements */
+static void ml_init(
+        ml_t *ml,
+        const uint64_t * const p,
+        const len_t n
+        )
+{
+    len_t l;
+
+    memset(ml, 0, sizeof(ml_t));
+    ml->nl = n;
+    for (l = 0; l < ML; ++l) {
+        ml->p[l]   = l < n ? p[l] : p[0];
+        ml->big[l] = ((uint64_t)1 << 63) / ml->p[l] * ml->p[l];
+        ml->mu[l]  = (uint64_t)(((unsigned __int128)1 << 64) / ml->p[l]);
+    }
+    ml->act = ((uint32_t)1 << n) - 1;
+}
+
+/* room in ml for the ng input generators of the trace tr of F4 and the
+ * new elements of its rounds */
+static void ml_alloc_elements(
+        ml_t *ml,
+        const trace_t * const tr,
+        const len_t ng
+        )
+{
+    len_t r;
+
+    len_t ne = ng + 1;
+    for (r = 0; r < tr->ltd; ++r) {
+        ne += tr->td[r].nlm;
+    }
+    ml->ld  = 0;
+    ml->sz  = ne;
+    ml->hm  = (hm_t **)malloc((unsigned long)ml->sz * sizeof(hm_t *));
+    ml->ncf = ne;
+    ml->cf  = (uint32_t **)calloc((unsigned long)ml->ncf, sizeof(uint32_t *));
+}
+
+static void ml_free_elements(
+        ml_t *ml
+        )
+{
+    len_t i;
+
+    for (i = 0; i < ml->ld; ++i) {
+        free(ml->hm[i]);
+    }
+    for (i = 0; i < ml->ncf; ++i) {
+        free(ml->cf[i]);
+    }
+    free(ml->hm);
+    free(ml->cf);
+    ml->hm  = NULL;
+    ml->cf  = NULL;
+    ml->ld  = ml->sz = ml->ncf = 0;
+}
+
+/* the input generators gbs->hm[0], ..., gbs->hm[ng-1] over the rationals,
+ * monic in each lane */
+static void ml_inputs_qq(
+        ml_t *ml,
+        const bs_t * const gbs,
+        const len_t ng
+        )
+{
+    len_t i, j, l;
+
+    for (i = 0; i < ng; ++i) {
+        const hm_t * const g = gbs->hm[i];
+        const len_t len = g[LENGTH];
+        const len_t idx = g[COEFFS];
+        ml->hm[i] = (hm_t *)malloc((unsigned long)(len + OFFSET) * sizeof(hm_t));
+        memcpy(ml->hm[i], g, (unsigned long)(len + OFFSET) * sizeof(hm_t));
+        uint32_t *cf = (uint32_t *)malloc((unsigned long)(len + 1) * ML * sizeof(uint32_t));
+        for (j = 0; j < len; ++j) {
+            for (l = 0; l < ML; ++l) {
+                cf[(unsigned long)j*ML + l] = (uint32_t)mpz_fdiv_ui(
+                        gbs->cf_qq[idx][j], ml->p[l]);
+            }
+        }
+        ml_normalize(ml, cf, len);
+        ml->cf[idx] = cf;
+    }
+    ml->ld = ng;
+}
+
+/* the ng input generators of ml in the order of the trace tr */
+static void ml_permute_inputs(
+        ml_t *ml,
+        const trace_t * const tr,
+        const len_t ng
+        )
+{
+    len_t i;
+
+    if (tr->gperm != NULL) {
+        hm_t **h = (hm_t **)malloc((unsigned long)ng * sizeof(hm_t *));
+        for (i = 0; i < ng; ++i) {
+            h[i] = ml->hm[tr->gperm[i]];
+        }
+        memcpy(ml->hm, h, (unsigned long)ng * sizeof(hm_t *));
+        free(h);
+    }
+}
+
+/* applies the rounds of the trace tr of F4 to the input generators of ml,
+ * then its final reduction: returns the number of reduced elements, which
+ * are written to *finp and *fcfp as by ml_round(), or -1 if the trace does
+ * not apply */
+static int64_t ml_f4_rounds(
+        ml_t *ml,
+        const trace_t * const tr,
+        ht_t *bht,
+        hm_t ***finp,
+        uint32_t ***fcfp
+        )
+{
+    len_t r;
+
+    *finp = NULL;
+    *fcfp = NULL;
+    int ok = 1;
+    for (r = 0; r < tr->ltd && ok && ml->act != 0; ++r) {
+        const td_t * const td = tr->td + r;
+        ok = ml_round(ml, tr->tc[r], td->nlms, td->nlm, tr, bht,
+                NULL, NULL) == (int64_t)td->nlm;
+    }
+    if (ok && ml->act != 0) {
+        return ml_round(ml, tr->tc[tr->ltd], NULL, 0, tr, bht, finp, fcfp);
+    }
+    return -1;
+}
+
+/* frees the nf reduced elements written by ml_f4_rounds() */
+static void ml_free_final(
+        hm_t **fin,
+        uint32_t **fcf,
+        const int64_t nf
+        )
+{
+    int64_t i;
+
+    for (i = 0; i < nf; ++i) {
+        free(fin[i]);
+        free(fcf[i]);
+    }
+    free(fin);
+    free(fcf);
+}
+
+/* out[l] gets the reduced basis of lane l for l < n, or NULL if the lane
+ * is dropped or if nf < 0 */
+static void ml_lane_bases(
+        const ml_t * const ml,
+        hm_t * const *fin,
+        uint32_t * const *fcf,
+        const int64_t nf,
+        const len_t n,
+        ht_t *bht,
+        bs_t **out
+        )
+{
+    len_t l;
+
+    for (l = 0; l < n; ++l) {
+        out[l] = nf >= 0 && (ml->act >> l & 1)
+            ? ml_lane_basis(ml, fin, fcf, (len_t)nf, l, bht) : NULL;
+    }
+}
+
+/* 1 if the positions of the columns of all matrices of the trace tr in
+ * the hash table they are applied on are stored, see
+ * core_f4_multi_read_only() */
+static int ml_trace_read_only(
+        const trace_t * const tr
+        )
+{
+    len_t r;
+
+    if (tr == NULL || tr->tc == NULL) {
+        return 0;
+    }
+    for (r = 0; r <= tr->ltd; ++r) {
+        const tc_t * const tc = __atomic_load_n(tr->tc + r, __ATOMIC_ACQUIRE);
+        if (tc == NULL || tc->hc == NULL) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* A trace of F4 is applied without new monomials in the hash table
  * once the positions of the columns of all its matrices in it are known,
  * as after an application on that hash table, see ml_round(). A trace of
@@ -860,25 +1054,18 @@ int core_f4_multi_read_only(
         )
 {
     const trace_t * const tr = gmd->tr;
-    if (tr == NULL || tr->sgr != NULL || tr->tc == NULL) {
+    if (tr == NULL || tr->sgr != NULL) {
         return 0;
     }
-    for (len_t r = 0; r <= tr->ltd; ++r) {
-        const tc_t * const tc = __atomic_load_n(tr->tc + r, __ATOMIC_ACQUIRE);
-        if (tc == NULL || tc->hc == NULL) {
-            return 0;
-        }
-    }
-    return 1;
+    return ml_trace_read_only(tr);
 }
 
 /* Applies the trace gmd->tr at the primes p[0], ..., p[n-1] < 2^31,
  * n <= ML, in one pass, see above. All matrices of the trace must be
- * stored, as after its first application. out[l] gets the reduced basis
- * modulo p[l], or NULL if p[l] is a bad prime or if the pass could not
- * tell: then bit l of *und is set, and the trace is to be applied at p[l]
- * alone. Returns 0 if the trace cannot be applied this way, then out is
- * not set and *und is 0. */
+ * stored, as after its first application. out[l] gets the reduced basis modulo p[l], or NULL if p[l]
+ * is a bad prime or if the pass could not tell: then bit l of *und is
+ * set, and the trace is to be applied at p[l] alone. Returns 0 if the
+ * trace cannot be applied this way, then out is not set and *und is 0. */
 int core_f4_multi(
         bs_t *gbs,
         md_t *gmd,
@@ -888,7 +1075,7 @@ int core_f4_multi(
         uint32_t *und
         )
 {
-    len_t i, j, l, r;
+    len_t i, l, r;
 
     *und = 0;
 
@@ -911,14 +1098,7 @@ int core_f4_multi(
     }
     ht_t *bht = gbs->ht;
     ml_t ml;
-    memset(&ml, 0, sizeof(ml_t));
-    ml.nl = n;
-    for (l = 0; l < ML; ++l) {
-        ml.p[l]   = l < n ? p[l] : p[0];
-        ml.big[l] = ((uint64_t)1 << 63) / ml.p[l] * ml.p[l];
-        ml.mu[l]  = (uint64_t)(((unsigned __int128)1 << 64) / ml.p[l]);
-    }
-    ml.act = ((uint32_t)1 << n) - 1;
+    ml_init(&ml, p, n);
 
     if (tr->sgr != NULL) {
         /* the rounds of the signature-based run, then its final reduction */
@@ -952,78 +1132,19 @@ int core_f4_multi(
         return 1;
     }
 
-    /* the input generators, monic in each lane */
+    /* the input generators, monic in each lane, in the order of the
+     * trace */
     const len_t ng = (len_t)gmd->ngens;
-    len_t ne = ng + 1;
-    for (r = 0; r < tr->ltd; ++r) {
-        ne += tr->td[r].nlm;
-    }
-    ml.sz  = ne;
-    ml.hm  = (hm_t **)malloc((unsigned long)ml.sz * sizeof(hm_t *));
-    ml.ncf = ne;
-    ml.cf  = (uint32_t **)calloc((unsigned long)ml.ncf, sizeof(uint32_t *));
-    for (i = 0; i < ng; ++i) {
-        const hm_t * const g = gbs->hm[i];
-        const len_t len = g[LENGTH];
-        const len_t idx = g[COEFFS];
-        ml.hm[i] = (hm_t *)malloc((unsigned long)(len + OFFSET) * sizeof(hm_t));
-        memcpy(ml.hm[i], g, (unsigned long)(len + OFFSET) * sizeof(hm_t));
-        uint32_t *cf = (uint32_t *)malloc((unsigned long)(len + 1) * ML * sizeof(uint32_t));
-        for (j = 0; j < len; ++j) {
-            for (l = 0; l < ML; ++l) {
-                cf[(unsigned long)j*ML + l] = (uint32_t)mpz_fdiv_ui(
-                        gbs->cf_qq[idx][j], ml.p[l]);
-            }
-        }
-        ml_normalize(&ml, cf, len);
-        ml.cf[idx] = cf;
-    }
-    ml.ld = ng;
-    if (tr->gperm != NULL) {
-        hm_t **h = (hm_t **)malloc((unsigned long)ng * sizeof(hm_t *));
-        for (i = 0; i < ng; ++i) {
-            h[i] = ml.hm[tr->gperm[i]];
-        }
-        memcpy(ml.hm, h, (unsigned long)ng * sizeof(hm_t *));
-        free(h);
-    }
+    ml_alloc_elements(&ml, tr, ng);
+    ml_inputs_qq(&ml, gbs, ng);
+    ml_permute_inputs(&ml, tr, ng);
 
-    int ok = 1;
-    for (r = 0; r < tr->ltd && ok && ml.act != 0; ++r) {
-        const td_t * const td = tr->td + r;
-        ok = ml_round(&ml, tr->tc[r], td->nlms, td->nlm, tr, bht,
-                NULL, NULL) == (int64_t)td->nlm;
-    }
     hm_t **fin    = NULL;
     uint32_t **fc = NULL;
-    int64_t nf    = -1;
-    if (ok && ml.act != 0) {
-        nf = ml_round(&ml, tr->tc[tr->ltd], NULL, 0, tr, bht, &fin, &fc);
-    }
-    if (nf >= 0) {
-        for (l = 0; l < n; ++l) {
-            out[l] = (ml.act >> l & 1)
-                ? ml_lane_basis(&ml, fin, fc, (len_t)nf, l, bht) : NULL;
-        }
-        for (i = 0; i < (len_t)nf; ++i) {
-            free(fin[i]);
-            free(fc[i]);
-        }
-    } else {
-        for (l = 0; l < n; ++l) {
-            out[l] = NULL;
-        }
-    }
-    free(fin);
-    free(fc);
-    for (i = 0; i < ml.ld; ++i) {
-        free(ml.hm[i]);
-    }
-    for (i = 0; i < ml.ncf; ++i) {
-        free(ml.cf[i]);
-    }
-    free(ml.hm);
-    free(ml.cf);
+    const int64_t nf = ml_f4_rounds(&ml, tr, bht, &fin, &fc);
+    ml_lane_bases(&ml, fin, fc, nf, n, bht, out);
+    ml_free_final(fin, fc, nf);
+    ml_free_elements(&ml);
     *und = ml.und & (((uint32_t)1 << n) - 1);
     return 1;
 }

@@ -69,6 +69,7 @@
  * percentage of its new elements, see sg_hand_over() */
 #define SG_EARLY_ZERO        25
 #define SG_EARLY_ZERO_LEARN  40
+#define SG_LARGE        150   /* least new elements of a large round */
 #define SG_OUTGROWN_MIN 5     /* least new elements of a round tested */
 
 /* Packed monomials: the exponents of the variables in lanes of SG_LB bits,
@@ -3310,6 +3311,13 @@ static int sg_hand_over(
     }
     if (why == NULL && nn >= SG_OUTGROWN_MIN && 10 * sg->ndiv >= 8 * nn) {
         why = "outgrown";
+    }
+    if (why == NULL && nn >= SG_LARGE && 4 * sg->ndiv >= nn
+            && 10 * (uint64_t)sg->nzero < nn) {
+        /* a large round whose elements are in part divisible by those
+         * found before and which has few zero reductions: F4 reduces
+         * the rest of the rounds better */
+        why = "large round";
     }
 
     if (why == NULL && nn > 0) {

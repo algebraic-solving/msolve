@@ -2726,13 +2726,16 @@ static void *gb_apply_worker(void *p){
 
 /* default bitsize of the primes of the multi-modular computation of
    core_groebner_qq, 31 or 52 (F4 then computes with 64 bit integers, its
-   vectorized kernels need primes below 2^52): with AVX-512 IFMA, F4 costs
+   vectorized kernels need primes below 2^52): with AVX-512 IFMA, from the
+   compiler target or selected at runtime (see simd_dispatch.h), F4 costs
    less per bit of the modulus with primes of 52 bits */
+static inline int gb_prime_bits_default(void){
 #if defined HAVE_AVX512_IFMA
-#define GB_PRIME_BITS_DEFAULT 52
+  return 52;
 #else
-#define GB_PRIME_BITS_DEFAULT 31
+  return msolve_simd_level() >= MSOLVE_SIMD_V4IFMA ? 52 : 31;
 #endif
+}
 
 /* The trace is applied at GB_PASS_PRIMES primes below 2^31 in one pass,
    see core_f4_multi(), where a trial shows that this costs less per bit
@@ -2969,7 +2972,7 @@ restart:
     learn = 0;
     if(fc == 0){
       pbits = (prime_bits == 31 || prime_bits == 52) ? prime_bits
-        : GB_PRIME_BITS_DEFAULT;
+        : gb_prime_bits_default();
       if(pbits == 52 && wide_restarts > 0){
         pbits = 31;
         if(info_level){

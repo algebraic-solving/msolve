@@ -162,6 +162,11 @@ int initialize_gba_input_data(
         int32_t info_level
         )
 {
+    MSOLVE_SIMD_DISPATCH(initialize_gba_input_data, (bsp, bhtp, stp, lens,
+            exps, cfs, field_char, mon_order, elim_block_len, nr_vars,
+            nr_gens, nr_nf, ht_size, nr_threads, max_nr_pairs, reset_ht,
+            la_option, use_signatures, reduce_gb, pbm_file, truncate_lifting,
+            info_level));
     return initialize_gba_input_data_internal(bsp, bhtp, stp, lens, exps,
             cfs, field_char, mon_order, elim_block_len, nr_vars, nr_gens,
             nr_nf, ht_size, nr_threads, max_nr_pairs, reset_ht, la_option,
@@ -197,6 +202,11 @@ int initialize_gba_input_data_zz(
         int32_t info_level
         )
 {
+    MSOLVE_SIMD_DISPATCH(initialize_gba_input_data_zz, (bsp, bhtp, stp, lens,
+            exps, cfs, field_char, mon_order, elim_block_len, nr_vars,
+            nr_gens, nr_nf, ht_size, nr_threads, max_nr_pairs, reset_ht,
+            la_option, use_signatures, reduce_gb, pbm_file, truncate_lifting,
+            info_level));
     return initialize_gba_input_data_internal(bsp, bhtp, stp, lens, exps,
             cfs, field_char, mon_order, elim_block_len, nr_vars, nr_gens,
             nr_nf, ht_size, nr_threads, max_nr_pairs, reset_ht, la_option,
@@ -211,6 +221,7 @@ bs_t *core_gba(
         const uint64_t fc
         )
 {
+    MSOLVE_SIMD_DISPATCH(core_gba, (bs, md, errp, fc));
     return core_f4(bs, md, errp, fc);
 }
 
@@ -244,6 +255,8 @@ bs_t *gba_trace_learning_phase(
         const int32_t fc          /* characteristic of field */
         )
 {
+    MSOLVE_SIMD_DISPATCH(gba_trace_learning_phase, (trace, tht, ggb, gbht,
+            gst, fc));
     if (gst->use_signatures == 0) {
         return f4_trace_learning_phase(trace, tht, ggb, gbht, gst, fc);
     } else {
@@ -261,6 +274,8 @@ bs_t *gba_trace_application_phase(
         const int32_t fc          /* characteristic of field */
         )
 {
+    MSOLVE_SIMD_DISPATCH(gba_trace_application_phase, (trace, tht, ggb, lbht,
+            gst, fc));
     if (gst->use_signatures == 0) {
         return f4_trace_application_phase(trace, tht, ggb, lbht, gst, fc);
     } else {

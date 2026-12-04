@@ -171,7 +171,74 @@ uint32_t FGLMC_DOT(const uint32_t *, const uint32_t *, int64_t, nmod_t,
                    uint64_t);
 void FGLMC_DOT3(uint32_t *, const uint32_t *, const uint32_t *,
                 const uint32_t *, const uint32_t *, int64_t, nmod_t, uint64_t);
+#elif defined(MSOLVE_SIMD_DISPATCH_ENABLED)
+/* the same with the dot products of the variants of libfglm selected at
+ * runtime, see simd_dispatch.h, if any */
+#ifdef HAVE_FLINT_NMOD_H
+#include <flint/nmod.h>
+#endif
+#define FGLMC_TN 1
+#define FGLMC_TN_MAX_PRIME 1515531528
+#define FGLMC_TN_SPLIT_BITS 56   // __DOT_SPLIT_BITS of linalg-fglm.c
+typedef uint32_t (*fglmc_dot_t)(const uint32_t *, const uint32_t *, int64_t,
+                                nmod_t, uint64_t);
+typedef void (*fglmc_dot3_t)(uint32_t *, const uint32_t *, const uint32_t *,
+                             const uint32_t *, const uint32_t *, int64_t,
+                             nmod_t, uint64_t);
+#ifdef MSOLVE_SIMD_HAVE_V3
+uint32_t _nmod32_vec_dot_split_avx2_v3(const uint32_t *, const uint32_t *,
+                                       int64_t, nmod_t, uint64_t);
+void _nmod32_vec_dot3_split_avx2_v3(uint32_t *, const uint32_t *,
+                                    const uint32_t *, const uint32_t *,
+                                    const uint32_t *, int64_t, nmod_t,
+                                    uint64_t);
+#endif
+#ifdef MSOLVE_SIMD_HAVE_V4
+uint32_t _nmod32_vec_dot_split_avx512_v4(const uint32_t *, const uint32_t *,
+                                         int64_t, nmod_t, uint64_t);
+void _nmod32_vec_dot3_split_avx512_v4(uint32_t *, const uint32_t *,
+                                      const uint32_t *, const uint32_t *,
+                                      const uint32_t *, int64_t, nmod_t,
+                                      uint64_t);
+#endif
+/* the dot products of the level selected at runtime (libfglm has no
+ * x86-64-v4-ifma variant), NULL at the baseline level */
+static inline fglmc_dot_t fglmc_dot(void){
+  switch(msolve_simd_level()){
+    case MSOLVE_SIMD_V4IFMA:
+    case MSOLVE_SIMD_V4:
+#ifdef MSOLVE_SIMD_HAVE_V4
+      return _nmod32_vec_dot_split_avx512_v4;
+#endif
+    case MSOLVE_SIMD_V3:
+#ifdef MSOLVE_SIMD_HAVE_V3
+      return _nmod32_vec_dot_split_avx2_v3;
+#endif
+    default:
+      return NULL;
+  }
+}
+static inline fglmc_dot3_t fglmc_dot3(void){
+  switch(msolve_simd_level()){
+    case MSOLVE_SIMD_V4IFMA:
+    case MSOLVE_SIMD_V4:
+#ifdef MSOLVE_SIMD_HAVE_V4
+      return _nmod32_vec_dot3_split_avx512_v4;
+#endif
+    case MSOLVE_SIMD_V3:
+#ifdef MSOLVE_SIMD_HAVE_V3
+      return _nmod32_vec_dot3_split_avx2_v3;
+#endif
+    default:
+      return NULL;
+  }
+}
+#define FGLMC_DOT (fglmc_dot())
+#define FGLMC_DOT3 (fglmc_dot3())
+#define FGLMC_TN_RUNTIME 1
+#endif
 
+#ifdef FGLMC_TN
 /* M->tn_t and M->tn_rows, if all the rows of T_n are computed and p is small
  * enough */
 static void fglmc_tn_init(sp_multimatfglm_t *M){
@@ -179,6 +246,11 @@ static void fglmc_tn_init(sp_multimatfglm_t *M){
   if(M->tn_t != NULL || M->nvars < 1 || M->charac > FGLMC_TN_MAX_PRIME){
     return;
   }
+#ifdef FGLMC_TN_RUNTIME
+  if(fglmc_dot() == NULL){
+    return;
+  }
+#endif
   const szmat_t *sel = M->rowsel + (uint64_t)(M->nvars - 1) * D;
   szmat_t nd = 0;
   for(szmat_t k = 0; k < D; k++){

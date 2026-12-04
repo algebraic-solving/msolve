@@ -32,6 +32,8 @@ void get_normal_form_matrix(
         mat_t **matp
         )
 {
+    MSOLVE_SIMD_DISPATCH_VOID(get_normal_form_matrix, (tbr, bht, start, st,
+            shtp, hcmp, matp));
     /* hi_t *hcm   = *hcmp; */
     ht_t *sht   = *shtp;
     mat_t*mat   = *matp;
@@ -62,6 +64,7 @@ bs_t *core_nf(
         const int header_footer
         )
 {
+    MSOLVE_SIMD_DISPATCH(core_nf, (tbr, md, mul, bs, errp, header_footer));
     double ct = cputime();
     double rt = realtime();
 
@@ -151,6 +154,10 @@ int64_t export_nf(
         const int32_t info_level
         )
 {
+    MSOLVE_SIMD_DISPATCH(export_nf, (mallocp, nf_ld, nf_len, nf_exp, nf_cf,
+            nr_tbr_gens, tbr_lens, tbr_exps, tbr_cfs, nr_bs_gens, bs_lens,
+            bs_exps, bs_cfs, field_char, mon_order, elim_block_len, nr_vars,
+            bs_is_gb, nr_threads, info_level));
     /* timings */
     double ct = cputime();
     double rt = realtime();

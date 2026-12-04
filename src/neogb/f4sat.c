@@ -503,6 +503,7 @@ int core_f4sat(
         int32_t*errp
         )
 {
+    MSOLVE_SIMD_DISPATCH(core_f4sat, (gbs, gsat, gmd, errp));
     double ct = cputime();
     double rt = realtime();
 

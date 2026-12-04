@@ -888,6 +888,7 @@ int core_f4_multi(
         uint32_t *und
         )
 {
+    MSOLVE_SIMD_DISPATCH(core_f4_multi, (gbs, gmd, p, n, out, und));
     len_t i, j, l, r;
 
     *und = 0;

@@ -141,8 +141,8 @@ static inline void display_help(char *str){
   display_option_help_noopt("Groebner basis over the rationals with \"-g 2\".\n");
   display_option_help_noopt("31 - primes of 31 bits.\n");
   display_option_help_noopt("52 - primes of 52 bits.\n");
-  display_option_help_noopt("Default: 52 if msolve is built with AVX-512\n");
-  display_option_help_noopt("IFMA, else 31.\n");
+  display_option_help_noopt("Default: 52 if msolve uses AVX-512 IFMA\n");
+  display_option_help_noopt("(compiler target or runtime dispatch), else 31.\n");
   display_option_help(0, "local-threads", "LTHR", "Number of threads applying the tracer to each\n");
   display_option_help_noopt("prime with \"-g 2\": the THR threads compute\n");
   display_option_help_noopt("THR/LTHR primes in parallel, which needs less\n");

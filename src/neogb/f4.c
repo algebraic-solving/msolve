@@ -2135,6 +2135,7 @@ bs_t *core_f4(
         const uint64_t fc
         )
 {
+    MSOLVE_SIMD_DISPATCH(core_f4, (gbs, gmd, errp, fc));
     if (use_drl_for_elimination(gmd)) {
         return core_f4_elim_via_drl(gbs, gmd, errp, fc);
     }
@@ -2202,6 +2203,10 @@ int64_t export_f4_64(
         const int32_t info_level
         )
 {
+    MSOLVE_SIMD_DISPATCH(export_f4_64, (mallocp, bld, blen, bexp, bcf, lens,
+            exps, cfs, field_char, mon_order, elim_block_len, nr_vars,
+            nr_gens, ht_size, nr_threads, max_nr_pairs, reset_ht, la_option,
+            reduce_gb, pbm_file, info_level));
     /* timings */
     double ct0, ct1, rt0, rt1;
     ct0 = cputime();
@@ -2291,6 +2296,10 @@ int64_t export_f4(
         const int32_t info_level
         )
 {
+    MSOLVE_SIMD_DISPATCH(export_f4, (mallocp, bld, blen, bexp, bcf, lens,
+            exps, cfs, field_char, mon_order, elim_block_len, nr_vars,
+            nr_gens, ht_size, nr_threads, max_nr_pairs, reset_ht, la_option,
+            reduce_gb, pbm_file, info_level));
     if (field_char > INT32_MAX) {
         fprintf(ERRSTREAM, "Field characteristic must be 0 or < 2^31.\n");
         exit(1);

@@ -21,6 +21,7 @@
 #if HAVE_CONFIG_H
 #include "config.h"
 #endif
+#include "simd_dispatch.h"
 
 #include "msolve-data.h"
 #include "msolve-data.c"

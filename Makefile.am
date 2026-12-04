@@ -52,6 +52,7 @@ checkdiff       = \
 			  test/diff/diff_zero-coefficients-p7.sh \
 			  test/diff/diff_zero-generator-last-p31.sh \
 			  test/diff/diff_zero-coefficients-syntax-p7.sh \
+			  test/diff/diff_zero-coefficients-qq.sh \
 			  test/diff/diff_cyclic7-qq-truncate.sh \
 			  test/diff/diff_katsura4-zz.sh \
 			  test/diff/diff_quadrics3-zz.sh \

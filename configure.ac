@@ -147,7 +147,8 @@ AX_GCC_BUILTIN([__builtin_clzll])
 AX_GCC_BUILTIN([__builtin_clzl])
 
 # FLINT's build configuration does not guarantee that its fft_small headers
-# are usable with our compiler target (for example, AVX2 also needs FMA).
+# are usable with our compiler target (for example, AVX2 also needs FMA,
+# and recent FLINT compiles them without AVX2 on unfused generic vectors).
 # Compile the vector operations used by Hensel lifting without adding flags.
 AC_CACHE_CHECK([whether FLINT fft_small is usable with the compiler target],
     [msolve_cv_flint_fft_small], [
@@ -158,6 +159,14 @@ AC_CACHE_CHECK([whether FLINT fft_small is usable with the compiler target],
 #error FLINT fft_small is unavailable
 #else
 #include <flint/fft_small.h>
+
+/* Hensel lifting needs vec4d_fmsub and vec4d_fnmadd to round once. The
+   generic backends of machine_vectors.h, used without AVX2 or NEON,
+   compute them unfused. */
+#if !((defined(__AVX2__) && defined(__FMA__)) || defined(__ARM_NEON)) \
+    || defined(FLINT_MACHINE_VECTORS_GENERIC)
+#error FLINT vector operations are not fused for the compiler target
+#endif
 
 /* External inputs and an observable result prevent constant folding from
    hiding unsupported intrinsics in the inline vector operations. */

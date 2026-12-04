@@ -239,8 +239,16 @@ jobs:
 
 
   flintdev-assert-ntl:
-    name: FLINT git version, compiled with assert and NTL
+    name: FLINT git version, compiled with assert and NTL, msolve target ${{ matrix.target }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The default target of the runner's gcc, and the baseline x86-64
+          # target, without AVX2 or FMA, used by most distributions.
+          - { target: default, cflags: "" }
+          - { target: x86-64, cflags: 'CFLAGS="-g -O2 -march=x86-64"' }
     env:
       CC: "gcc"
     steps:
@@ -249,6 +257,11 @@ jobs:
         run: |
           sudo apt-get install -y libgmp-dev libmpfr-dev libntl-dev autoconf libtool-bin
           $CC --version
+          # Default target of the compiler, which may enable AVX2 and FMA
+          $CC -v 2>&1 | grep -o -- '--with-arch[^ ]*' || true
+          $CC -Q --help=target | grep -E '^ +-march='
+          echo | $CC -dM -E - | grep -E '__(AVX2|FMA)__' || true
+          apt-config dump | grep -i variant || true
           make --version
           autoconf --version
           libtool --version
@@ -264,14 +277,22 @@ jobs:
         continue-on-error: true
       - name: "Build and Test msolve"
         run: |
-          ./autogen.sh && ./configure && $MAKE && make check
+          ./autogen.sh && ./configure ${{ matrix.cflags }} && $MAKE && make check
       - name: show test-suite.log if test failed
         if: failure()
         run: cat test-suite.log || true
 
   flintdev-assert-ntl-fixed-seed:
-    name: FLINT git version, compiled with assert and NTL, make check with fixed seed
+    name: FLINT git version, compiled with assert and NTL, make check with fixed seed, msolve target ${{ matrix.target }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The default target of the runner's gcc, and the baseline x86-64
+          # target, without AVX2 or FMA, used by most distributions.
+          - { target: default, cflags: "" }
+          - { target: x86-64, cflags: 'CFLAGS="-g -O2 -march=x86-64"' }
     env:
       CC: "gcc"
     steps:
@@ -280,6 +301,11 @@ jobs:
         run: |
           sudo apt-get install -y libgmp-dev libmpfr-dev libntl-dev autoconf libtool-bin
           $CC --version
+          # Default target of the compiler, which may enable AVX2 and FMA
+          $CC -v 2>&1 | grep -o -- '--with-arch[^ ]*' || true
+          $CC -Q --help=target | grep -E '^ +-march='
+          echo | $CC -dM -E - | grep -E '__(AVX2|FMA)__' || true
+          apt-config dump | grep -i variant || true
           make --version
           autoconf --version
           libtool --version
@@ -295,7 +321,7 @@ jobs:
         continue-on-error: true
       - name: "Build and Test msolve"
         run: |
-          ./autogen.sh && ./configure && $MAKE && SEED=1617753600 make check
+          ./autogen.sh && ./configure ${{ matrix.cflags }} && $MAKE && SEED=1617753600 make check
       - name: show test-suite.log if test failed
         if: failure()
         run: cat test-suite.log || true

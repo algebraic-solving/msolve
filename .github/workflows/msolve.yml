@@ -257,6 +257,11 @@ jobs:
         run: |
           sudo apt-get install -y libgmp-dev libmpfr-dev libntl-dev autoconf libtool-bin
           $CC --version
+          # Default target of the compiler, which may enable AVX2 and FMA
+          $CC -v 2>&1 | grep -o -- '--with-arch[^ ]*' || true
+          $CC -Q --help=target | grep -E '^ +-march='
+          echo | $CC -dM -E - | grep -E '__(AVX2|FMA)__' || true
+          apt-config dump | grep -i variant || true
           make --version
           autoconf --version
           libtool --version
@@ -296,6 +301,11 @@ jobs:
         run: |
           sudo apt-get install -y libgmp-dev libmpfr-dev libntl-dev autoconf libtool-bin
           $CC --version
+          # Default target of the compiler, which may enable AVX2 and FMA
+          $CC -v 2>&1 | grep -o -- '--with-arch[^ ]*' || true
+          $CC -Q --help=target | grep -E '^ +-march='
+          echo | $CC -dM -E - | grep -E '__(AVX2|FMA)__' || true
+          apt-config dump | grep -i variant || true
           make --version
           autoconf --version
           libtool --version

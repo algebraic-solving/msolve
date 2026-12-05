@@ -3227,9 +3227,14 @@ static void LA_FF(exact_sparse_linear_algebra)(
     }
     /* the dense path does not check the lead coefficients of the new
      * pivots, see LA_FF(check_unit_lead_coefficient) */
+    /* the rows of an application of the trace are the ones which lead to
+     * new pivots: the block reduction pays from a lower density of the rows
+     * than for the rows of the other runs, which include rows reduced to
+     * zero */
+    const uint64_t dense_ratio = st->trace_level == APPLY_TRACER ? 5 : 2;
     if (st->nf == 0 && st->in_final_reduction_step == 0 && mat->nrl > 0
             && st->zz_unit == 0
-            && 2 * nnz >= (uint64_t)mat->nrl * mat->ncr) {
+            && dense_ratio * nnz >= (uint64_t)mat->nrl * mat->ncr) {
         /* when learning the trace we need to know which rows of mat->tr
          * reduce to new pivots and which known pivots they used */
         const int learn = st->trace_level == LEARN_TRACER;

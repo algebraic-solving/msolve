@@ -40,6 +40,10 @@
 
 #define ML 8
 
+/* the matrices with at least this many reducer rows have their rows reduced
+ * in pairs, see ml_round() */
+#define ML_PAIR_MIN_ROWS 4000
+
 typedef struct ml_t ml_t;
 struct ml_t
 {
@@ -181,6 +185,122 @@ static inline void ml_add_row(
 #endif
 }
 
+/* as ml_add_row() for two dense rows, m1 times the pivot row to dr1 and m2
+ * times to dr2, the data of the pivot row are read once */
+static inline void ml_add_row2(
+        uint64_t *dr1,
+        uint64_t *dr2,
+        const hm_t * const pr,
+        const uint32_t * const pc,
+        const len_t pl,
+        const uint64_t * const m1,
+        const uint64_t * const m2,
+        const uint64_t * const big
+        )
+{
+    len_t j;
+#if defined HAVE_AVX512_F
+    const __m512i vm1 = _mm512_loadu_si512((const void *)m1);
+    const __m512i vm2 = _mm512_loadu_si512((const void *)m2);
+    const __m512i vb  = _mm512_loadu_si512((const void *)big);
+    for (j = 1; j < pl; ++j) {
+        uint64_t *y1 = dr1 + (unsigned long)pr[j] * ML;
+        uint64_t *y2 = dr2 + (unsigned long)pr[j] * ML;
+        const __m512i c = _mm512_cvtepu32_epi64(
+                _mm256_loadu_si256((const __m256i *)(pc + (unsigned long)j * ML)));
+        __m512i t1 = _mm512_add_epi64(_mm512_loadu_si512((const void *)y1),
+                _mm512_mul_epu32(vm1, c));
+        __m512i t2 = _mm512_add_epi64(_mm512_loadu_si512((const void *)y2),
+                _mm512_mul_epu32(vm2, c));
+        t1 = _mm512_mask_sub_epi64(t1, _mm512_cmpge_epu64_mask(t1, vb), t1, vb);
+        t2 = _mm512_mask_sub_epi64(t2, _mm512_cmpge_epu64_mask(t2, vb), t2, vb);
+        _mm512_storeu_si512((void *)y1, t1);
+        _mm512_storeu_si512((void *)y2, t2);
+    }
+#else
+    ml_add_row(dr1, pr, pc, pl, m1, big);
+    ml_add_row(dr2, pr, pc, pl, m2, big);
+    (void)j;
+#endif
+}
+
+/* reduces the dense rows dr1 and dr2 together, as ml_reduce_row() does for
+ * each of them, the pivot rows are read once for both. The remainders go to
+ * rc1, rv1 and rc2, rv2, their lengths to *n1 and *n2. */
+static void ml_reduce_rows2(
+        ml_t *ml,
+        uint64_t *dr1,
+        uint64_t *dr2,
+        const len_t sc,
+        const len_t nc,
+        hm_t * const *piv,
+        uint32_t * const *pcf,
+        hm_t *rc1,
+        uint32_t *rv1,
+        len_t *n1,
+        hm_t *rc2,
+        uint32_t *rv2,
+        len_t *n2
+        )
+{
+    len_t c, l, nr1 = 0, nr2 = 0;
+    uint64_t m1[ML], m2[ML];
+    for (c = sc; c < nc; ++c) {
+        uint64_t * const x1 = dr1 + (unsigned long)c * ML;
+        uint64_t * const x2 = dr2 + (unsigned long)c * ML;
+        uint64_t a1 = 0, a2 = 0;
+        for (l = 0; l < ML; ++l) {
+            a1 |= x1[l];
+            a2 |= x2[l];
+        }
+        if ((a1 | a2) == 0) {
+            continue;
+        }
+        a1 = a2 = 0;
+        for (l = 0; l < ML; ++l) {
+            const uint64_t v1 = ml_mod(x1[l], ml->p[l], ml->mu[l]);
+            const uint64_t v2 = ml_mod(x2[l], ml->p[l], ml->mu[l]);
+            x1[l] = 0;
+            x2[l] = 0;
+            const int live = ml->act >> l & 1;
+            m1[l] = (v1 == 0 || !live) ? 0 : ml->p[l] - v1;
+            m2[l] = (v2 == 0 || !live) ? 0 : ml->p[l] - v2;
+            a1 |= m1[l];
+            a2 |= m2[l];
+        }
+        if ((a1 | a2) == 0) {
+            continue;
+        }
+        if (piv[c] != NULL) {
+            if (a1 != 0 && a2 != 0) {
+                ml_add_row2(dr1, dr2, piv[c] + OFFSET, pcf[c], piv[c][LENGTH],
+                        m1, m2, ml->big);
+            } else if (a1 != 0) {
+                ml_add_row(dr1, piv[c] + OFFSET, pcf[c], piv[c][LENGTH], m1, ml->big);
+            } else {
+                ml_add_row(dr2, piv[c] + OFFSET, pcf[c], piv[c][LENGTH], m2, ml->big);
+            }
+            continue;
+        }
+        if (a1 != 0) {
+            rc1[nr1] = c;
+            for (l = 0; l < ML; ++l) {
+                rv1[(unsigned long)nr1*ML + l] = (uint32_t)(m1[l] == 0 ? 0 : ml->p[l] - m1[l]);
+            }
+            nr1++;
+        }
+        if (a2 != 0) {
+            rc2[nr2] = c;
+            for (l = 0; l < ML; ++l) {
+                rv2[(unsigned long)nr2*ML + l] = (uint32_t)(m2[l] == 0 ? 0 : ml->p[l] - m2[l]);
+            }
+            nr2++;
+        }
+    }
+    *n1 = nr1;
+    *n2 = nr2;
+}
+
 /* the rows of the matrix stored in the trace, decompressed if needed */
 static hm_t **ml_rows(
         const tc_t * const tc,
@@ -314,49 +434,94 @@ static int64_t ml_round(
     uint32_t **npc  = (uint32_t **)malloc((unsigned long)(nrl + 1) * sizeof(uint32_t *));
     len_t nnp = 0;
     int ok = 1;
-    for (i = 0; i < nrl && ok; ++i) {
-        const hm_t * const r  = rows[nru+i];
-        const uint32_t * const cf = ml->cf[r[COEFFS]];
-        const len_t len = r[LENGTH];
+    /* in large matrices the rows are reduced in pairs, the pivot rows are
+     * read once for both; the second row of a pair does not see the new
+     * pivot of the first, so its remainder is reduced further if it meets
+     * one. In small ones the second dense row only costs. */
+    const int pairs = nru >= ML_PAIR_MIN_ROWS;
+    uint64_t *dr2  = pairs ? (uint64_t *)calloc((unsigned long)nc * ML, sizeof(uint64_t)) : NULL;
+    hm_t *rc2      = pairs ? (hm_t *)malloc((unsigned long)(nc + 1) * sizeof(hm_t)) : NULL;
+    uint32_t *rv2  = pairs ? (uint32_t *)malloc((unsigned long)(nc + 1) * ML * sizeof(uint32_t)) : NULL;
+    for (i = 0; i < nrl && ok; i += pairs ? 2 : 1) {
+        const len_t np2 = pairs && i + 1 < nrl ? 2 : 1;
         hm_t sc = nc;
-        for (j = 0; j < len; ++j) {
-            const hm_t c = r[OFFSET+j];
+        for (len_t q = 0; q < np2; ++q) {
+            const hm_t * const r      = rows[nru+i+q];
+            const uint32_t * const cf = ml->cf[r[COEFFS]];
+            const len_t len           = r[LENGTH];
+            uint64_t * const d        = q == 0 ? dr : dr2;
+            for (j = 0; j < len; ++j) {
+                const hm_t c = r[OFFSET+j];
+                for (l = 0; l < ML; ++l) {
+                    d[(unsigned long)c*ML + l] = cf[(unsigned long)j*ML + l];
+                }
+                if (c < sc) {
+                    sc = c;
+                }
+            }
+        }
+        len_t nr[2] = {0, 0};
+        if (np2 == 2) {
+            ml_reduce_rows2(ml, dr, dr2, sc, nc, piv, pcf, rc, rv, nr,
+                    rc2, rv2, nr + 1);
+        } else {
+            nr[0] = ml_reduce_row(ml, dr, sc, nc, piv, pcf, rc, rv);
+        }
+        for (len_t q = 0; q < np2 && ok; ++q) {
+            hm_t *rcq     = q == 0 ? rc : rc2;
+            uint32_t *rvq = q == 0 ? rv : rv2;
+            if (q == 1) {
+                /* a column of the remainder which is a pivot now */
+                len_t t;
+                for (t = 0; t < nr[1]; ++t) {
+                    if (piv[rcq[t]] != NULL) {
+                        break;
+                    }
+                }
+                if (t < nr[1]) {
+                    const hm_t first = rcq[0];
+                    for (t = 0; t < nr[1]; ++t) {
+                        for (l = 0; l < ML; ++l) {
+                            dr[(unsigned long)rcq[t]*ML + l] = rvq[(unsigned long)t*ML + l];
+                        }
+                    }
+                    nr[1] = ml_reduce_row(ml, dr, first, nc, piv, pcf, rc, rv);
+                    rcq = rc;
+                    rvq = rv;
+                }
+            }
+            if (nr[q] == 0) {
+                /* reduces to zero in all lanes: no good prime */
+                ok = 0;
+                break;
+            }
+            /* lanes without the lead term of the remainder are bad */
             for (l = 0; l < ML; ++l) {
-                dr[(unsigned long)c*ML + l] = cf[(unsigned long)j*ML + l];
+                if ((ml->act >> l & 1) && rvq[l] == 0) {
+                    ml->act &= ~((uint32_t)1 << l);
+                }
             }
-            if (c < sc) {
-                sc = c;
+            if (ml->act == 0) {
+                ok = 0;
+                break;
             }
+            hm_t *row = (hm_t *)malloc((unsigned long)(nr[q] + OFFSET) * sizeof(hm_t));
+            row[LENGTH]  = nr[q];
+            row[PRELOOP] = nr[q] % UNROLL;
+            memcpy(row + OFFSET, rcq, (unsigned long)nr[q] * sizeof(hm_t));
+            uint32_t *pc = (uint32_t *)malloc((unsigned long)nr[q] * ML * sizeof(uint32_t));
+            memcpy(pc, rvq, (unsigned long)nr[q] * ML * sizeof(uint32_t));
+            ml_normalize(ml, pc, nr[q]);
+            piv[rcq[0]] = row;
+            pcf[rcq[0]] = pc;
+            np[nnp]  = row;
+            npc[nnp] = pc;
+            nnp++;
         }
-        const len_t nr = ml_reduce_row(ml, dr, sc, nc, piv, pcf, rc, rv);
-        if (nr == 0) {
-            /* reduces to zero in all lanes: no good prime */
-            ok = 0;
-            break;
-        }
-        /* lanes without the lead term of the remainder are bad */
-        for (l = 0; l < ML; ++l) {
-            if ((ml->act >> l & 1) && rv[l] == 0) {
-                ml->act &= ~((uint32_t)1 << l);
-            }
-        }
-        if (ml->act == 0) {
-            ok = 0;
-            break;
-        }
-        hm_t *row = (hm_t *)malloc((unsigned long)(nr + OFFSET) * sizeof(hm_t));
-        row[LENGTH]  = nr;
-        row[PRELOOP] = nr % UNROLL;
-        memcpy(row + OFFSET, rc, (unsigned long)nr * sizeof(hm_t));
-        uint32_t *pc = (uint32_t *)malloc((unsigned long)nr * ML * sizeof(uint32_t));
-        memcpy(pc, rv, (unsigned long)nr * ML * sizeof(uint32_t));
-        ml_normalize(ml, pc, nr);
-        piv[rc[0]] = row;
-        pcf[rc[0]] = pc;
-        np[nnp]  = row;
-        npc[nnp] = pc;
-        nnp++;
     }
+    free(dr2);
+    free(rc2);
+    free(rv2);
     /* interreduce the new pivots, the ones leading farthest right first */
     for (k = nc; ok && k > ncl; --k) {
         const len_t c = k - 1;

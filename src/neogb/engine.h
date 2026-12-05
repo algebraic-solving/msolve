@@ -101,6 +101,12 @@ int core_f4_multi_read_only(
         const md_t * const gmd
         );
 
+/* 1 if the traces learned for gmd are traces of F4, which core_f4_multi()
+ * applies once all their matrices are stored, see multi.c */
+int core_f4_multi_learned(
+        const md_t * const gmd
+        );
+
 int64_t export_results_from_gba(
     /* return values */
     int32_t *bld,   /* basis load */

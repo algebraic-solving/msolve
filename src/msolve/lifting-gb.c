@@ -2434,15 +2434,32 @@ static inline double lll_witnesses_cost(const double bits, const int noguess){
     + (noguess ? 5.0e-11 * pow(LLL_WIT_K1 + 1, 2.37) * pow(bits, 1.63) : 0);
 }
 
-/* estimated elapsed time of the application of the trace for one prime,
-   from the operations recorded in the trace, with the weights of the cost
-   model of hensel.c (see HENSEL_KAPPA_F4); 0 if no trace is learned */
-static inline double lll_prime_cost(const md_t *st){
-  if(st == NULL || st->tr == NULL){
+/* estimated elapsed time of the application of the trace tr for one
+   prime, from the operations recorded in it, with the weights of the cost
+   model of hensel.c (see HENSEL_KAPPA_F4); 0 if tr is NULL */
+static inline double lll_trace_cost(const trace_t *tr){
+  if(tr == NULL){
     return 0;
   }
-  return 1.5e-10 * (double)st->tr->nmadd + 2.6e-10 * (double)st->tr->nmadd_new
-    + 2.2e-9 * (double)st->tr->nterms;
+  return 1.5e-10 * (double)tr->nmadd + 2.6e-10 * (double)tr->nmadd_new
+    + 2.2e-9 * (double)tr->nterms;
+}
+
+/* estimated elapsed time of the applications of the traces for one prime:
+   the trace of st, or, for an elimination order computed via the DRL
+   Groebner basis (see core_f4_elim_via_drl), whose traces are those of
+   st->drl_md and st->elim_md, both of them; 0 if no trace is learned */
+static inline double lll_prime_cost(const md_t *st){
+  if(st == NULL){
+    return 0;
+  }
+  if(st->tr != NULL){
+    return lll_trace_cost(st->tr);
+  }
+  if(st->drl_md != NULL && st->elim_md != NULL){
+    return lll_trace_cost(st->drl_md->tr) + lll_trace_cost(st->elim_md->tr);
+  }
+  return 0;
 }
 
 /* number of primes of the next attempt of LLL after a failed one with

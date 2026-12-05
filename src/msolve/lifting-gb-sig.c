@@ -1032,11 +1032,20 @@ static bs_t *guided_trace_learning(bs_t *bs_qq, md_t *st, const int32_t fc,
                                    const int info_level, int32_t *errp){
   const int32_t osig = neogb_sig_f4;
   neogb_sig_f4 = 1;
+  if(info_level > 1){
+    fprintf(VERBSTREAM, "Learning the trace guided by a signature-based run: "
+            "1st computation, signature-based run (finds the S-pairs which "
+            "do not reduce to zero)\n");
+  }
   bs_t *ref = core_gba(bs_qq, st, errp, fc);
   neogb_sig_f4 = osig;
   if(*errp == 0 && ref != NULL && (st->tr == NULL || st->tr->sgr == NULL)){
     /* the signature-based run has handed over to F4, which has learned
        the trace */
+    if(info_level > 1){
+      fprintf(VERBSTREAM, "The signature-based run handed over to F4, which "
+              "has learned the trace: no 2nd computation needed\n");
+    }
     return ref;
   }
   bs_t *bs = NULL;
@@ -1051,6 +1060,10 @@ static bs_t *guided_trace_learning(bs_t *bs_qq, md_t *st, const int32_t fc,
     }
     free_trace(&(st->tr));
     st->trace_level = NO_TRACER;
+    if(info_level > 1){
+      fprintf(VERBSTREAM, "2nd computation: F4 guided by the 1st one learns "
+              "the trace\n");
+    }
     bs = core_gba(bs_qq, st, errp, fc);
     free(st->glcm);
     free(st->gref);
@@ -1066,7 +1079,10 @@ static bs_t *guided_trace_learning(bs_t *bs_qq, md_t *st, const int32_t fc,
     }
   }
   if(info_level){
-    fprintf(VERBSTREAM, "trace learned without guide\n");
+    fprintf(VERBSTREAM, "trace learned without guide%s\n",
+            (info_level > 1 && ref != NULL && bs != NULL)
+            ? " (the basis of the guided F4 differs from the one of the "
+              "signature-based run)" : "");
   }
   if(bs != NULL){
     free_basis_without_hash_table(&bs);

@@ -532,61 +532,104 @@ static int64_t ml_round(
     return ret;
 }
 
-/* the reduced basis of lane l, its elements without the terms whose
- * coefficients vanish at the prime of the lane */
-static bs_t *ml_lane_basis(
-        const ml_t * const ml,
-        hm_t * const *fin,
-        uint32_t * const *fcf,
+/* frees the elements of the basis held by ml, they are not needed once the
+ * final reduction is done */
+static void ml_free_elements(
+        ml_t *ml
+        )
+{
+    len_t i;
+
+    for (i = 0; i < ml->ld; ++i) {
+        free(ml->hm[i]);
+    }
+    for (i = 0; i < ml->ncf; ++i) {
+        free(ml->cf[i]);
+    }
+    free(ml->hm);
+    free(ml->cf);
+    ml->hm  = NULL;
+    ml->cf  = NULL;
+    ml->ld  = 0;
+    ml->ncf = 0;
+}
+
+/* the reduced bases of the lanes l < n set in act, their elements without
+ * the terms whose coefficients vanish at the prime of the lane (NULL for the
+ * other lanes). The elements fin[i], fcf[i] are freed as soon as the row i
+ * of each lane is built, so that the memory in use does not grow by the size
+ * of all the lane bases at once. */
+static void ml_lane_bases(
+        const len_t n,
+        const uint32_t act,
+        hm_t **fin,
+        uint32_t **fcf,
         const len_t nf,
-        const len_t l,
-        ht_t *bht
+        ht_t *bht,
+        bs_t **out
         )
 {
     len_t i, j;
+    len_t l;
 
-    bs_t *bs    = (bs_t *)calloc(1, sizeof(bs_t));
     const len_t sz = nf > 0 ? nf : 1;
-    bs->ht      = bht;
-    bs->ght     = 1;
-    bs->ld      = bs->lml = nf;
-    bs->sz      = sz;
-    bs->hm      = (hm_t **)malloc((unsigned long)sz * sizeof(hm_t *));
-    bs->cf_32   = (cf32_t **)malloc((unsigned long)sz * sizeof(cf32_t *));
-    bs->lmps    = (bl_t *)malloc((unsigned long)sz * sizeof(bl_t));
-    bs->lm      = (sdm_t *)malloc((unsigned long)sz * sizeof(sdm_t));
-    bs->red     = (int8_t *)calloc((unsigned long)sz, sizeof(int8_t));
+    for (l = 0; l < n; ++l) {
+        out[l] = NULL;
+        if (!(act >> l & 1)) {
+            continue;
+        }
+        bs_t *bs    = (bs_t *)calloc(1, sizeof(bs_t));
+        bs->ht      = bht;
+        bs->ght     = 1;
+        bs->ld      = bs->lml = nf;
+        bs->sz      = sz;
+        bs->hm      = (hm_t **)malloc((unsigned long)sz * sizeof(hm_t *));
+        bs->cf_32   = (cf32_t **)malloc((unsigned long)sz * sizeof(cf32_t *));
+        bs->lmps    = (bl_t *)malloc((unsigned long)sz * sizeof(bl_t));
+        bs->lm      = (sdm_t *)malloc((unsigned long)sz * sizeof(sdm_t));
+        bs->red     = (int8_t *)calloc((unsigned long)sz, sizeof(int8_t));
+        out[l]      = bs;
+    }
     for (i = 0; i < nf; ++i) {
         const hm_t * const r = fin[i];
-        len_t n = 0;
-        for (j = 0; j < r[LENGTH]; ++j) {
-            n += fcf[i][(unsigned long)j*ML + l] != 0;
-        }
-        hm_t *row  = (hm_t *)malloc((unsigned long)(n + OFFSET) * sizeof(hm_t));
-        cf32_t *cf = (cf32_t *)malloc((unsigned long)(n + 1) * sizeof(cf32_t));
-        n = 0;
-        for (j = 0; j < r[LENGTH]; ++j) {
-            const uint32_t v = fcf[i][(unsigned long)j*ML + l];
-            if (v != 0) {
-                row[OFFSET+n] = r[OFFSET+j];
-                cf[n++]       = v;
+        for (l = 0; l < n; ++l) {
+            bs_t *bs = out[l];
+            if (bs == NULL) {
+                continue;
             }
+            len_t m = 0;
+            for (j = 0; j < r[LENGTH]; ++j) {
+                m += fcf[i][(unsigned long)j*ML + l] != 0;
+            }
+            hm_t *row  = (hm_t *)malloc((unsigned long)(m + OFFSET) * sizeof(hm_t));
+            cf32_t *cf = (cf32_t *)malloc((unsigned long)(m + 1) * sizeof(cf32_t));
+            m = 0;
+            for (j = 0; j < r[LENGTH]; ++j) {
+                const uint32_t v = fcf[i][(unsigned long)j*ML + l];
+                if (v != 0) {
+                    row[OFFSET+m] = r[OFFSET+j];
+                    cf[m++]       = v;
+                }
+            }
+            row[LENGTH]  = m;
+            row[PRELOOP] = m % UNROLL;
+            row[COEFFS]  = i;
+            row[MULT]    = 0;
+            row[BINDEX]  = 0;
+            row[DEG]     = bht->hd[row[OFFSET]].deg;
+            if (row[DEG] == 0) {
+                bs->constant = 1;
+            }
+            bs->hm[i]     = row;
+            bs->cf_32[i]  = cf;
+            bs->lmps[i]   = i;
+            bs->lm[i]     = bht->hd[row[OFFSET]].sdm;
         }
-        row[LENGTH]  = n;
-        row[PRELOOP] = n % UNROLL;
-        row[COEFFS]  = i;
-        row[MULT]    = 0;
-        row[BINDEX]  = 0;
-        row[DEG]     = bht->hd[row[OFFSET]].deg;
-        if (row[DEG] == 0) {
-            bs->constant = 1;
-        }
-        bs->hm[i]     = row;
-        bs->cf_32[i]  = cf;
-        bs->lmps[i]   = i;
-        bs->lm[i]     = bht->hd[row[OFFSET]].sdm;
+        free(fin[i]);
+        free(fcf[i]);
+        fin[i] = NULL;
+        fcf[i] = NULL;
     }
-    return bs;
 }
 
 /* the reduced input generators modulo p, as the applications of the trace
@@ -929,24 +972,16 @@ int core_f4_multi(
         if (ok && ml.act != 0) {
             nf = ml_round(&ml, tr->tc[tr->ltd], NULL, 0, tr, bht, &fin, &fc);
         }
-        for (l = 0; l < n; ++l) {
-            out[l] = nf >= 0 && (ml.act >> l & 1)
-                ? ml_lane_basis(&ml, fin, fc, (len_t)nf, l, bht) : NULL;
-        }
-        for (i = 0; nf > 0 && i < (len_t)nf; ++i) {
-            free(fin[i]);
-            free(fc[i]);
+        ml_free_elements(&ml);
+        if (nf >= 0) {
+            ml_lane_bases(n, ml.act, fin, fc, (len_t)nf, bht, out);
+        } else {
+            for (l = 0; l < n; ++l) {
+                out[l] = NULL;
+            }
         }
         free(fin);
         free(fc);
-        for (i = 0; i < ml.ld; ++i) {
-            free(ml.hm[i]);
-        }
-        for (i = 0; i < ml.ncf; ++i) {
-            free(ml.cf[i]);
-        }
-        free(ml.hm);
-        free(ml.cf);
         *und = ml.und & (((uint32_t)1 << n) - 1);
         /* the trace applies, bad lanes or not */
         return 1;
@@ -1000,15 +1035,9 @@ int core_f4_multi(
     if (ok && ml.act != 0) {
         nf = ml_round(&ml, tr->tc[tr->ltd], NULL, 0, tr, bht, &fin, &fc);
     }
+    ml_free_elements(&ml);
     if (nf >= 0) {
-        for (l = 0; l < n; ++l) {
-            out[l] = (ml.act >> l & 1)
-                ? ml_lane_basis(&ml, fin, fc, (len_t)nf, l, bht) : NULL;
-        }
-        for (i = 0; i < (len_t)nf; ++i) {
-            free(fin[i]);
-            free(fc[i]);
-        }
+        ml_lane_bases(n, ml.act, fin, fc, (len_t)nf, bht, out);
     } else {
         for (l = 0; l < n; ++l) {
             out[l] = NULL;
@@ -1016,14 +1045,6 @@ int core_f4_multi(
     }
     free(fin);
     free(fc);
-    for (i = 0; i < ml.ld; ++i) {
-        free(ml.hm[i]);
-    }
-    for (i = 0; i < ml.ncf; ++i) {
-        free(ml.cf[i]);
-    }
-    free(ml.hm);
-    free(ml.cf);
     *und = ml.und & (((uint32_t)1 << n) - 1);
     return 1;
 }

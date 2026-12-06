@@ -830,6 +830,8 @@ typedef struct
     sdm_t *sdm;         /* short divisor masks */
     uint64_t *vm;       /* masks of the variables, folded to 64 bits */
     len_t *pos;         /* positions of the lead monomials in bs->lm */
+    len_t *rend;        /* the end of the run of the entries of the same
+                         * length as the one of the entry */
     exp_t *ev;          /* exponent vectors of the lead monomials */
     len_t n;
     len_t evl;
@@ -873,6 +875,7 @@ static void fr_initialize_reducer_index(
     ri->sdm = (sdm_t *)malloc((unsigned long)(n + 1) * sizeof(sdm_t));
     ri->vm  = (uint64_t *)malloc((unsigned long)(n + 1) * sizeof(uint64_t));
     ri->pos = (len_t *)malloc((unsigned long)(n + 1) * sizeof(len_t));
+    ri->rend = (len_t *)malloc((unsigned long)(n + 1) * sizeof(len_t));
     ri->ev  = (exp_t *)malloc((unsigned long)(n + 1) * evl * sizeof(exp_t));
     fr_red_key_t *k = (fr_red_key_t *)malloc((unsigned long)(n + 1) * sizeof(fr_red_key_t));
     for (i = 0; i < n; ++i) {
@@ -882,6 +885,9 @@ static void fr_initialize_reducer_index(
         k[i].pos = i;
     }
     qsort(k, (unsigned long)n, sizeof(fr_red_key_t), fr_red_key_cmp);
+    for (i = n; i > 0; --i) {
+        ri->rend[i-1] = i == n || k[i].len != k[i-1].len ? i : ri->rend[i];
+    }
     for (i = 0; i < n; ++i) {
         const exp_t * const e = bs->ht->ev[bs->hm[k[i].idx][OFFSET]];
         ri->pos[i] = k[i].pos;
@@ -900,10 +906,12 @@ static void fr_free_reducer_index(
     free(ri->sdm);
     free(ri->vm);
     free(ri->pos);
+    free(ri->rend);
     free(ri->ev);
     ri->sdm = NULL;
     ri->vm  = NULL;
     ri->pos = NULL;
+    ri->rend = NULL;
     ri->ev  = NULL;
     ri->n   = 0;
 }
@@ -1032,9 +1040,12 @@ static inline len_t fr_find_reducer(
     const uint64_t nv = ~fr_reducer_variable_mask(e, evl, ri->ebl);
     len_t cand[FR_TIES];
     len_t nc = 0, clen = 0;
-    for (l0 = 0; l0 < n && nc < FR_TIES; l0 += 64) {
+    /* the entries are sorted by the length of their elements: past the
+     * run of the length of the first divisor there is no tie */
+    len_t lim = n;
+    for (l0 = 0; l0 < lim && nc < FR_TIES; l0 += 64) {
         uint64_t bits = fr_reducer_candidates(ri, l0,
-                n - l0 < 64 ? n : l0 + 64, ns, nv);
+                lim - l0 < 64 ? lim : l0 + 64, ns, nv);
         while (bits != 0 && nc < FR_TIES) {
             const len_t l = l0 + (len_t)__builtin_ctzll(bits);
             bits &= bits - 1;
@@ -1042,8 +1053,11 @@ static inline len_t fr_find_reducer(
             if (exp_is_multiple(e, f, evl)) {
                 const len_t len = bs->hm[bs->lmps[ri->pos[l]]][LENGTH];
                 if (nc > 0 && len != clen) {
-                    l0 = n;
+                    l0 = lim;
                     break;
+                }
+                if (nc == 0) {
+                    lim = ri->rend[l];
                 }
                 clen = len;
                 cand[nc++] = ri->pos[l];

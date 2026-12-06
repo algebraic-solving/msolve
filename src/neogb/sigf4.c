@@ -1362,6 +1362,7 @@ static void sg_reducer_index(
     ri->sdm = (sdm_t *)malloc((unsigned long)(n + 1) * sizeof(sdm_t));
     ri->vm  = (uint64_t *)malloc((unsigned long)(n + 1) * sizeof(uint64_t));
     ri->pos = (len_t *)malloc((unsigned long)(n + 1) * sizeof(len_t));
+    ri->rend = NULL;
     ri->ev  = (exp_t *)malloc((unsigned long)(n + 1) * evl * sizeof(exp_t));
     for (i = 0; i < n; ++i) {
         const hm_t lm = sg->e[ro[i]].p[OFFSET];

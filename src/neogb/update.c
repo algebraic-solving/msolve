@@ -289,13 +289,19 @@ static inline deg_t pair_degree(
 }
 
 /* bit i - b0 is set for each i = b0, ..., b1-1, b1 - b0 <= 64, where the
- * variable mask vm[i] meets bvm and k < mk[i] */
+ * variable mask vm[i] meets bvm and k < mk[i], and where the variables of
+ * vm[i] outside of bvm, whose complement is nbvm, are not at least two
+ * with one of them among the variables ones: a kept pair whose lcm is the
+ * lead monomial times a variable of ones divides the lcm of such a pair
+ * properly */
 static inline uint64_t pair_candidates(
         const uint64_t * const vm,
         const len_t * const mk,
         const len_t b0,
         const len_t b1,
         const uint64_t bvm,
+        const uint64_t nbvm,
+        const uint64_t ones,
         const len_t k
         )
 {
@@ -303,17 +309,25 @@ static inline uint64_t pair_candidates(
     uint64_t bits = 0;
 #if defined(__AVX512F__) && defined(__AVX512VL__)
     const __m512i vb = _mm512_set1_epi64((long long)bvm);
+    const __m512i vn = _mm512_set1_epi64((long long)nbvm);
+    const __m512i vo = _mm512_set1_epi64((long long)ones);
     const __m256i vk = _mm256_set1_epi32((int)k);
+    const __m512i one = _mm512_set1_epi64(1);
     for (; i + 8 <= b1; i += 8) {
         const __m512i v   = _mm512_loadu_si512((const void *)(vm + i));
         const __m256i m   = _mm256_loadu_si256((const __m256i *)(mk + i));
+        const __m512i t   = _mm512_and_si512(v, vn);
         const __mmask8 a  = _mm512_test_epi64_mask(v, vb);
         const __mmask8 c  = _mm256_cmpgt_epu32_mask(m, vk);
-        bits |= (uint64_t)(a & c) << (i - b0);
+        const __mmask8 d  = _mm512_test_epi64_mask(t, vo)
+            & _mm512_test_epi64_mask(t, _mm512_sub_epi64(t, one));
+        bits |= (uint64_t)(a & c & ~d) << (i - b0);
     }
 #endif
     for (; i < b1; ++i) {
-        bits |= (uint64_t)((vm[i] & bvm) != 0 && k < mk[i]) << (i - b0);
+        const uint64_t t = vm[i] & nbvm;
+        const int d = (t & ones) != 0 && (t & (t - 1)) != 0;
+        bits |= (uint64_t)((vm[i] & bvm) != 0 && k < mk[i] && !d) << (i - b0);
     }
     return bits;
 }
@@ -665,6 +679,8 @@ static void insert_and_update_spairs(
         }
     }
     const len_t nb8 = 64 * ((evl + 63) / 64);
+    /* the variable masks hold one bit for each variable */
+    const int exact_vm = evl <= 64;
     uint8_t *cev8   = NULL;
     if (emax < 256 && st->nev == 0) {
         cev8 = (uint8_t *)calloc((uint64_t)ncd * nb8, sizeof(uint8_t));
@@ -742,11 +758,37 @@ static void insert_and_update_spairs(
             ? cev8 + (uint64_t)nc * nb8 : NULL;
         len_t nf = 0;
         len_t c0;
+        /* the variables x such that the lcm of the lead monomial and the
+         * one of an older element is the lead monomial times x: of the
+         * pairs whose lcm has x and another variable outside of the lead
+         * monomial no one is formed, the lcm of the pair of x divides
+         * theirs properly. Needs one bit for each variable. */
+        uint64_t ones = 0;
+        if (exact_vm && st->nev == 0) {
+            for (c0 = 0; c0 < nc; c0 += 64) {
+                uint64_t bits = pair_candidates(cvm, cmby, c0,
+                        nc - c0 < 64 ? nc : c0 + 64, bvm, 0, 0, k);
+                while (bits != 0) {
+                    const len_t j = c0 + (len_t)__builtin_ctzll(bits);
+                    bits &= bits - 1;
+                    const uint64_t c = cvm[j] & ~bvm;
+                    if (c == 0 || (c & (c - 1)) != 0 || (c & ones) != 0) {
+                        continue;
+                    }
+                    const deg_t gdeg = eb8 != NULL
+                        ? gcd_degree_8(cev8 + (uint64_t)j * nb8, eb8, nb8)
+                        : gcd_degree(cev + (uint64_t)j * evl, eb, bht);
+                    if (gdeg != 0 && ctd[j] + bdeg - gdeg == bdeg + 1) {
+                        ones |= c;
+                    }
+                }
+            }
+        }
         for (c0 = 0; c0 < nc; c0 += 64) {
         /* the pairs with redundant elements and the pairs of coprime lead
          * terms, i.e. of disjoint variable masks, are not formed */
         uint64_t bits = pair_candidates(cvm, cmby, c0,
-                nc - c0 < 64 ? nc : c0 + 64, bvm, k);
+                nc - c0 < 64 ? nc : c0 + 64, bvm, ~bvm, ones, k);
         while (bits != 0) {
             /* the exponents of the lcm are only computed for the pairs
              * that are not removed by an lcm of lower degree, the short

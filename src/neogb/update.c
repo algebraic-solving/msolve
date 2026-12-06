@@ -197,35 +197,9 @@ typedef struct {
     const ht_t *ht;
 } spair_cmp_local_t;
 
-/* same order as spair_cmp_update(), for positions of pairs in a local
- * hash table view where equal lcms may have different positions */
-static int spair_cmp_update_local(
-        const void *a,
-        const void *b,
-        void *ctx
-        )
-{
-    const spair_cmp_local_t *c = (spair_cmp_local_t *)ctx;
-    const len_t ta = *((len_t *)a);
-    const len_t tb = *((len_t *)b);
-    const spair_t *sa = c->p + ta;
-    const spair_t *sb = c->p + tb;
-    const int mc = monomial_cmp(ta, tb, c->ht);
-    if (mc != 0) {
-        return mc;
-    }
-    if (sa->deg != sb->deg) {
-        return (sa->deg < sb->deg) ? -1 : 1;
-    }
-    if (sa->gen1 != sb->gen1) {
-        return (sa->gen1 < sb->gen1) ? -1 : 1;
-    }
-    return 0;
-}
-
 /* order of the pairs of one new element with lcms of one degree for
  * finding the equal lcms: by the hash values of the lcms, stored in the
- * local hash table view, then as spair_cmp_update_local() for pairs of
+ * local hash table view, then by degree and older element for pairs of
  * equal lcms; equal lcms have equal hash values */
 static int spair_cmp_update_hash(
         const void *a,
@@ -373,6 +347,122 @@ static inline uint64_t mask_passes(
 #define IDX_ELEMENTS_PER_VAR 8
 #define IDX_MAX_VARS 12
 
+/* whether the exponents en of a monomial, in bytes, are at most the ones of
+ * the lcm of the monomials with the exponents ea and eb, padded to a
+ * multiple nb of 64 bytes */
+static inline int divides_lcm_8(
+        const uint8_t * const ea,
+        const uint8_t * const eb,
+        const uint8_t * const en,
+        const len_t nb
+        )
+{
+    len_t i;
+#if defined(__AVX512BW__)
+    for (i = 0; i < nb; i += 64) {
+        const __m512i m = _mm512_max_epu8(
+                _mm512_loadu_si512((const void *)(ea + i)),
+                _mm512_loadu_si512((const void *)(eb + i)));
+        if (_mm512_cmple_epu8_mask(
+                    _mm512_loadu_si512((const void *)(en + i)), m)
+                != ~(__mmask64)0) {
+            return 0;
+        }
+    }
+    return 1;
+#elif defined(__AVX2__)
+    for (i = 0; i < nb; i += 32) {
+        const __m256i m = _mm256_max_epu8(
+                _mm256_loadu_si256((const __m256i *)(ea + i)),
+                _mm256_loadu_si256((const __m256i *)(eb + i)));
+        const __m256i n = _mm256_loadu_si256((const __m256i *)(en + i));
+        if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(n, m), m))
+                != -1) {
+            return 0;
+        }
+    }
+    return 1;
+#else
+    for (i = 0; i < nb; ++i) {
+        if (en[i] > (ea[i] > eb[i] ? ea[i] : eb[i])) {
+            return 0;
+        }
+    }
+    return 1;
+#endif
+}
+
+/* as pair_degree() for a graded order, with the exponents of the lead
+ * monomials in bytes and their total degrees */
+static inline deg_t pair_degree_8(
+        deg_t *ldp,
+        const bi_t g,
+        const bi_t n,
+        const int useless,
+        const uint64_t * const vm,
+        const uint8_t * const lev8,
+        const deg_t * const ltd,
+        const len_t nb
+        )
+{
+    const deg_t gdeg = (vm[g] & vm[n]) == 0 ? 0
+        : gcd_degree_8(lev8 + (uint64_t)g * nb, lev8 + (uint64_t)n * nb, nb);
+    const deg_t ldeg = ltd[g] + ltd[n] - gdeg;
+    *ldp = ldeg;
+    if (useless) {
+        return -1;
+    }
+    return gdeg == 0 ? -2 : ldeg;
+}
+
+/* the pairs may hold no lcm in the hash table (lcm == 0), it is made where
+ * the pair is selected: the short divisor mask of the lcm is the one of the
+ * lead monomials, the lcm is divisible by the lead monomial nlm iff one of
+ * the exponents of each variable of the lead monomials is, and its degree is
+ * the degree of the pair, as the pairs are only deferred where the order is
+ * graded */
+static inline sdm_t pair_lcm_sdm(
+        const spair_t * const q,
+        const bs_t * const bs,
+        const ht_t * const bht
+        )
+{
+    if (q->lcm != 0) {
+        return bht->hd[q->lcm].sdm;
+    }
+    return bht->hd[bs->hm[q->gen1][OFFSET]].sdm
+        | bht->hd[bs->hm[q->gen2][OFFSET]].sdm;
+}
+
+static inline int pair_lcm_divisible(
+        const spair_t * const q,
+        const hm_t nlm,
+        const bs_t * const bs,
+        const ht_t * const bht
+        )
+{
+    if (q->lcm != 0) {
+        return check_monomial_division(q->lcm, nlm, bht);
+    }
+    const hm_t l1 = bs->hm[q->gen1][OFFSET];
+    const hm_t l2 = bs->hm[q->gen2][OFFSET];
+    if (bht->hd[nlm].sdm & ~(bht->hd[l1].sdm | bht->hd[l2].sdm)) {
+        return 0;
+    }
+    const exp_t * const ea = bht->ev[l1];
+    const exp_t * const eb = bht->ev[l2];
+    const exp_t * const en = bht->ev[nlm];
+    const len_t evl = bht->evl;
+    const len_t ebl = bht->ebl;
+    len_t i;
+    for (i = 1; i < evl; ++i) {
+        if (i != ebl && en[i] > (ea[i] > eb[i] ? ea[i] : eb[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* mask of the variables of the lcm of the pair q */
 static inline uint64_t pair_support(
         const spair_t * const q,
@@ -419,6 +509,9 @@ static void remove_pairs_by_new_elements(
 {
     uint64_t t0;
     const uint64_t nt = (np + GM_TILE - 1) / GM_TILE;
+    const uint8_t * const lev8 = st->lev8;
+    const deg_t * const ltd = st->ltd;
+    const len_t nb8 = 64 * ((bht->evl + 63) / 64);
 
     /* Bitmap index over the variables: plane v holds a bit for each pair
      * whose lcm has the variable v (folded to 64 variables). A new element
@@ -516,22 +609,33 @@ static void remove_pairs_by_new_elements(
                 while (bits != 0) {
                     i     = b0 + (uint64_t)__builtin_ctzll(bits);
                     bits  &= bits - 1;
-                    if (p[i].deg < 0
-                            || !check_monomial_division(p[i].lcm, nlm, bht)) {
+                    if (p[i].deg < 0) {
+                        continue;
+                    }
+                    if (p[i].lcm == 0 && lev8 != NULL) {
+                        if (!divides_lcm_8(lev8 + (uint64_t)p[i].gen1 * nb8,
+                                    lev8 + (uint64_t)p[i].gen2 * nb8,
+                                    lev8 + (uint64_t)n * nb8, nb8)) {
+                            continue;
+                        }
+                    } else if (!pair_lcm_divisible(p + i, nlm, bs, bht)) {
                         continue;
                     }
                     /* the degrees of the pairs of g1 and g2 with n, only
                      * computed where n divides the lcm */
                     const bi_t g1   = p[i].gen1;
                     const bi_t g2   = p[i].gen2;
-                    const deg_t ld  = total_degree(bht->ev[p[i].lcm], bht);
+                    const deg_t ld  = p[i].lcm != 0
+                        ? total_degree(bht->ev[p[i].lcm], bht) : p[i].deg;
                     deg_t l1, l2;
-                    const deg_t d1  = pair_degree(&l1, g1, n,
-                            g1 < bl ? mby[g1] <= k : nby[g1-bl] <= k,
-                            vm, bs, bht, st);
-                    const deg_t d2  = pair_degree(&l2, g2, n,
-                            g2 < bl ? mby[g2] <= k : nby[g2-bl] <= k,
-                            vm, bs, bht, st);
+                    const int u1 = g1 < bl ? mby[g1] <= k : nby[g1-bl] <= k;
+                    const int u2 = g2 < bl ? mby[g2] <= k : nby[g2-bl] <= k;
+                    const deg_t d1  = lev8 != NULL
+                        ? pair_degree_8(&l1, g1, n, u1, vm, lev8, ltd, nb8)
+                        : pair_degree(&l1, g1, n, u1, vm, bs, bht, st);
+                    const deg_t d2  = lev8 != NULL
+                        ? pair_degree_8(&l2, g2, n, u2, vm, lev8, ltd, nb8)
+                        : pair_degree(&l2, g2, n, u2, vm, bs, bht, st);
                     /* a pair of coprime lead monomials is settled by the
                      * product criterion alone, so it also counts where its
                      * lcm is the one of the pair (Roune, 2012, D.1) */
@@ -744,6 +848,34 @@ static void insert_and_update_spairs(
         for (i = st->vmn; i < bl + npivs; ++i) {
             st->vm[i] = variable_mask(bht->ev[bs->hm[i][OFFSET]], bht);
         }
+        if (!st->lev8_off && st->nev == 0) {
+            const len_t nb = 64 * ((evl + 63) / 64);
+            int big = 0;
+            st->lev8 = (uint8_t *)realloc(st->lev8,
+                    (uint64_t)(bl + npivs) * nb);
+            st->ltd  = (deg_t *)realloc(st->ltd,
+                    (uint64_t)(bl + npivs) * sizeof(deg_t));
+#pragma omp parallel for num_threads(nthrds) private(i) reduction(|:big)
+            for (i = st->vmn; i < bl + npivs; ++i) {
+                const exp_t * const e = bht->ev[bs->hm[i][OFFSET]];
+                uint8_t * const r = st->lev8 + (uint64_t)i * nb;
+                memset(r, 0, nb);
+                for (len_t v = 1; v < evl; ++v) {
+                    if (v != bht->ebl) {
+                        big |= e[v] > 255;
+                        r[v] = (uint8_t)e[v];
+                    }
+                }
+                st->ltd[i] = total_degree(e, bht);
+            }
+            if (big) {
+                free(st->lev8);
+                free(st->ltd);
+                st->lev8     = NULL;
+                st->ltd      = NULL;
+                st->lev8_off = 1;
+            }
+        }
         st->vmn = bl + npivs;
     }
     uint64_t *vm = st->vm;
@@ -880,8 +1012,17 @@ static void insert_and_update_spairs(
     len_t dxsz    = nmax;
     exp_t *dx     = (exp_t *)malloc((uint64_t)dxsz * sizeof(exp_t));
     len_t *dp     = (len_t *)malloc((uint64_t)dxsz * sizeof(len_t));
-    spair_t *sp   = (spair_t *)malloc((uint64_t)nmax * sizeof(spair_t));
     len_t *cps    = (len_t *)malloc((uint64_t)nmax * sizeof(len_t));
+    /* hash set of the lcms of one degree: slots, the stamp of the set a
+     * slot belongs to, which is cleared by the next stamp */
+    len_t hsz = 16;
+    while (hsz < 2 * nmax) {
+        hsz *= 2;
+    }
+    const len_t hmask = hsz - 1;
+    len_t *hslot      = (len_t *)malloc((uint64_t)hsz * sizeof(len_t));
+    uint32_t *hstamp  = (uint32_t *)calloc((uint64_t)hsz, sizeof(uint32_t));
+    uint32_t hcur     = 0;
     len_t *cnt    = NULL;
     deg_t ccap    = 0;
     ht_t lht      = *bht;
@@ -1025,27 +1166,60 @@ static void insert_and_update_spairs(
                     }
                     hd[srt[l]].val = (val_t)(h >> 32);
                 }
-                sort_r(srt+b0, (unsigned long)(m - b0), sizeof(len_t),
-                        spair_cmp_update_hash, &ctx);
+                /* in a graded order equal lcms have equal degrees, the
+                 * first pair of an lcm is the one of the oldest element,
+                 * found by a hash set in the order of the pairs; else
+                 * the pairs are sorted */
+                if (st->nev != 0) {
+                    sort_r(srt+b0, (unsigned long)(m - b0), sizeof(len_t),
+                            spair_cmp_update_hash, &ctx);
+                } else {
+                    hcur++;
+                }
             }
+            const int hs_on = st->nev == 0 && m - b0 > 1;
             len_t r0 = b0;  /* start of the run of equal hash values */
             for (l = b0; l < m; ++l) {
                 const len_t x = srt[l];
-                if (m - b0 == 1 || (l > b0 && hd[srt[l-1]].val != hd[x].val)) {
-                    r0 = l;
-                }
-                len_t q;
-                for (q = r0; q < l; ++q) {
-                    if (memcmp(ev[srt[q]], ev[x],
-                                (uint64_t)evl * sizeof(exp_t)) == 0) {
-                        break;
+                if (hs_on) {
+                    const val_t hv = hd[x].val;
+                    len_t sl = (len_t)hv & hmask;
+                    int dup = 0;
+                    while (hstamp[sl] == hcur) {
+                        const len_t y = hslot[sl];
+                        if (hd[y].val == hv && memcmp(ev[y], ev[x],
+                                    (uint64_t)evl * sizeof(exp_t)) == 0) {
+                            dup = 1;
+                            break;
+                        }
+                        sl = (sl + 1) & hmask;
                     }
-                }
-                if (q < l) {
-                    if (p[x].deg >= 0) {
-                        p[x].deg = -1;
+                    if (dup) {
+                        if (p[x].deg >= 0) {
+                            p[x].deg = -1;
+                        }
+                        continue;
                     }
-                    continue;
+                    hstamp[sl] = hcur;
+                    hslot[sl]  = x;
+                } else {
+                    if (m - b0 == 1
+                            || (l > b0 && hd[srt[l-1]].val != hd[x].val)) {
+                        r0 = l;
+                    }
+                    len_t q;
+                    for (q = r0; q < l; ++q) {
+                        if (memcmp(ev[srt[q]], ev[x],
+                                    (uint64_t)evl * sizeof(exp_t)) == 0) {
+                            break;
+                        }
+                    }
+                    if (q < l) {
+                        if (p[x].deg >= 0) {
+                            p[x].deg = -1;
+                        }
+                        continue;
+                    }
                 }
                 const exp_t * const ex  = cev + (uint64_t)cps[x] * evl;
                 if (doff[nd] + evl > dxsz) {
@@ -1072,15 +1246,13 @@ static void insert_and_update_spairs(
             }
             b0  = b1;
         }
-        /* the remaining pairs come first, in the order of the criterion */
-        if (ns > 1) {
-            sort_r(srt, (unsigned long)ns, sizeof(len_t),
-                    spair_cmp_update_local, &ctx);
+        /* the remaining pairs come first, by increasing older element: the
+         * selection of the pairs sorts them by their lcms */
+        for (l = 0, ns = 0; l < nf; ++l) {
+            if (p[l].deg >= 0) {
+                p[ns++] = p[l];
+            }
         }
-        for (l = 0; l < ns; ++l) {
-            sp[l] = p[srt[l]];
-        }
-        memcpy(p, sp, (uint64_t)ns * sizeof(spair_t));
         nkp[k] = ns;
     }
     free(e);
@@ -1092,8 +1264,9 @@ static void insert_and_update_spairs(
     free(doff);
     free(dx);
     free(dp);
-    free(sp);
     free(cps);
+    free(hslot);
+    free(hstamp);
     free(cnt);
     }
     free(onesk);
@@ -1108,7 +1281,7 @@ static void insert_and_update_spairs(
 #pragma omp parallel for num_threads(nthrds) private(i) \
         schedule(static, 4096)
     for (i = 0; i < pl; ++i) {
-        pnm[i]  = ~bht->hd[ps[i].lcm].sdm;
+        pnm[i]  = ~pair_lcm_sdm(ps + i, bs, bht);
     }
     remove_pairs_by_new_elements(ps, pnm, pl, NULL, 0, npivs, bl, mby,
             nby, vm, bs, bht, st);
@@ -1135,8 +1308,11 @@ static void insert_and_update_spairs(
         nrem  += nkp[k];
     }
     spair_t *pq     = (spair_t *)malloc((nrem + nfp) * sizeof(spair_t));
-    /* the lcms of the remaining pairs are inserted in bht */
-    while (bht->esz - bht->eld < nrem + nfp) {
+    /* the lcms of the remaining pairs are inserted in bht, where the order
+     * is graded they are made where a pair is selected: most pairs are
+     * removed by later elements before */
+    const int defer = st->nev == 0;
+    while (bht->esz - bht->eld < (defer ? 0 : nrem) + nfp) {
         enlarge_hash_table(bht);
     }
     j = 0;
@@ -1146,7 +1322,7 @@ static void insert_and_update_spairs(
             if (pp[off[k]+i].deg >= 0) {
                 pq[j] = pp[off[k]+i];
                 /* insert the lcm of the remaining new pair */
-                pq[j].lcm = get_lcm(bs->hm[pq[j].gen1][OFFSET],
+                pq[j].lcm = defer ? 0 : get_lcm(bs->hm[pq[j].gen1][OFFSET],
                         bs->hm[pq[j].gen2][OFFSET], bht, bht);
                 j++;
             }
@@ -1165,7 +1341,7 @@ static void insert_and_update_spairs(
 #pragma omp parallel for num_threads(nthrds) private(j) \
         schedule(static, 4096)
     for (j = 0; j < soff[npivs]; ++j) {
-        qnm[j]  = ~bht->hd[pp[j].lcm].sdm;
+        qnm[j]  = ~pair_lcm_sdm(pp + j, bs, bht);
     }
     remove_pairs_by_new_elements(pp, qnm, soff[npivs], soff, 1, npivs, bl,
             mby, nby, vm, bs, bht, st);

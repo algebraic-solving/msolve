@@ -614,6 +614,12 @@ struct md_t
      * see insert_and_update_spairs() */
     uint64_t *vm;
     len_t vmn;
+    /* the exponents of the variables of the same lead monomials in bytes,
+     * padded to a multiple of 64 bytes, and their total degrees; NULL if
+     * lev8_off: an exponent is too large or the order is not graded */
+    uint8_t *lev8;
+    deg_t *ltd;
+    int lev8_off;
     /* if not NULL, F4 is guided by a known reduced Groebner basis: its
      * ngref lead terms are in gref, gcov marks the ones divisible by the
      * lead term of an element of the basis of F4 among the first gchk

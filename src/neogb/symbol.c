@@ -373,6 +373,20 @@ static int32_t select_spairs_by_minimal_degree(
             ps[j++]     = tmp;
         }
     }
+    /* the pairs are kept without their lcm in the hash table, it is made
+     * for the pairs selected */
+    for (i = 0, k = 0; i < j; ++i) {
+        k += ps[i].lcm == 0;
+    }
+    while (bht->esz - bht->eld < k) {
+        enlarge_hash_table(bht);
+    }
+    for (i = 0; i < j; ++i) {
+        if (ps[i].lcm == 0) {
+            ps[i].lcm = get_lcm(bs->hm[ps[i].gen1][OFFSET],
+                    bs->hm[ps[i].gen2][OFFSET], bht, bht);
+        }
+    }
     sort_r(ps, (unsigned long)j, sizeof(spair_t), spair_cmp, bht);
 
     /* compute a truncated GB? Check maximal degree. */

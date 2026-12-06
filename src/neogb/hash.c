@@ -1899,6 +1899,9 @@ static void reset_hash_table(
       }
     }
     for (i = 0; i < pld; ++i) {
+        if (ps[i].lcm == 0) {
+            continue;
+        }
         e = oev[ps[i].lcm];
 #if PARALLEL_HASHING
         ps[i].lcm = check_insert_in_hash_table(e, 0, ht);

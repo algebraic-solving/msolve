@@ -46,6 +46,9 @@ md_t *copy_meta_data(
     md->rdc_sz    = 0;
     md->vm      = NULL;
     md->vmn     = 0;
+    md->lev8    = NULL;
+    md->ltd     = NULL;
+    md->lev8_off = 0;
 
     if (md->fc < (uint32_t)(1u) << 8) {
         md->ff_bits = 8;
@@ -103,6 +106,8 @@ void free_meta_data(
     }
     free(md->sg_keep);
     free(md->vm);
+    free(md->lev8);
+    free(md->ltd);
 
     ht_t *ht = md->ht;
     if (ht != NULL) {

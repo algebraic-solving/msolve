@@ -365,6 +365,27 @@ static inline uint64_t mask_passes(
     return bits;
 }
 
+/* the bitmap index over the variables of the pairs, see
+ * remove_pairs_by_new_elements(): made from this many pairs on, where this
+ * many new elements come for each variable of the lcm of a pair on average,
+ * and used for new elements with at most IDX_MAX_VARS variables */
+#define IDX_MIN_PAIRS 8192
+#define IDX_ELEMENTS_PER_VAR 8
+#define IDX_MAX_VARS 12
+
+/* mask of the variables of the lcm of the pair q */
+static inline uint64_t pair_support(
+        const spair_t * const q,
+        const uint64_t * const vm,
+        const ht_t * const bht
+        )
+{
+    if (q->type == FIELD_PAIR) {
+        return variable_mask(bht->ev[q->lcm], bht);
+    }
+    return vm[q->gen1] | vm[q->gen2];
+}
+
 /* Gebauer-Moeller: removes the pairs p[0], ..., p[np-1] whose lcm the
  * lead monomial of a new element n = bl + k, k = k0, ..., npivs-1,
  * divides properly, unless the lcm equals the lcm of the pair of one of
@@ -399,6 +420,40 @@ static void remove_pairs_by_new_elements(
     uint64_t t0;
     const uint64_t nt = (np + GM_TILE - 1) / GM_TILE;
 
+    /* Bitmap index over the variables: plane v holds a bit for each pair
+     * whose lcm has the variable v (folded to 64 variables). A new element
+     * can only divide the lcms which have all of its variables, so the
+     * pairs to look at are found by the conjunction of a few planes, not
+     * by testing the masks of all pairs. The index is made where enough new
+     * elements use it: it takes a bit for each variable of each pair. */
+    const uint64_t nw = (np + 63) / 64;
+    uint64_t *planes = NULL;
+    if (np >= IDX_MIN_PAIRS && st->nev == 0) {
+        uint64_t sup = 0, c, i;
+        const uint64_t step = np / 64;
+        for (c = 0, i = 0; c < 64; ++c, i += step) {
+            sup += (uint64_t)__builtin_popcountll(pair_support(p + i, vm, bht));
+        }
+        sup = (sup + 63) / 64;
+        if ((uint64_t)(npivs - k0) >= IDX_ELEMENTS_PER_VAR * sup) {
+            planes = (uint64_t *)calloc(64 * nw, sizeof(uint64_t));
+#pragma omp parallel for num_threads(st->nthrds) private(i) \
+            schedule(static, 256)
+            for (i = 0; i < nw; ++i) {
+                const uint64_t e = 64 * i + 64 < np ? 64 * i + 64 : np;
+                uint64_t j;
+                for (j = 64 * i; j < e; ++j) {
+                    uint64_t m = pair_support(p + j, vm, bht);
+                    while (m != 0) {
+                        const uint64_t v = (uint64_t)__builtin_ctzll(m);
+                        m &= m - 1;
+                        planes[v * nw + i] |= (uint64_t)1 << (j & 63);
+                    }
+                }
+            }
+        }
+    }
+
 #pragma omp parallel for num_threads(st->nthrds) private(t0) \
         schedule(dynamic, 1)
     for (t0 = 0; t0 < nt; ++t0) {
@@ -413,10 +468,51 @@ static void remove_pairs_by_new_elements(
             const len_t n     = bl + k;
             const hm_t nlm    = bs->hm[n][OFFSET];
             const sdm_t nsdm  = bht->hd[nlm].sdm;
+            /* the variables of the new element, if the index is used */
+            uint64_t nv[IDX_MAX_VARS];
+            len_t nnv = 0;
+            if (planes != NULL) {
+                uint64_t m = vm[n];
+                if (__builtin_popcountll(m) <= IDX_MAX_VARS) {
+                    while (m != 0) {
+                        nv[nnv++] = (uint64_t)__builtin_ctzll(m) * nw;
+                        m &= m - 1;
+                    }
+                }
+            }
+            /* the pairs of the tile whose lcms have all the variables */
+            uint64_t acc[GM_TILE / 64];
+            if (nnv > 0) {
+                const uint64_t nwt = (ke - tb + 63) / 64;
+                const uint64_t w0  = tb >> 6;
+                uint64_t w;
+                len_t v;
+                for (w = 0; w < nwt; ++w) {
+                    acc[w] = planes[nv[0] + w0 + w];
+                }
+                for (v = 1; v < nnv; ++v) {
+                    const uint64_t * const pl = planes + nv[v] + w0;
+                    for (w = 0; w < nwt; ++w) {
+                        acc[w] &= pl[w];
+                    }
+                }
+            }
             uint64_t b0;
             for (b0 = tb; b0 < ke; b0 += 64) {
                 const uint64_t b1 = ke - b0 < 64 ? ke : b0 + 64;
-                uint64_t i, bits = mask_passes(nm, b0, b1, nsdm);
+                uint64_t i, bits;
+                if (nnv > 0) {
+                    bits = acc[(b0 - tb) >> 6];
+                    if (bits == 0) {
+                        continue;
+                    }
+                    if (b1 - b0 < 64) {
+                        bits &= ((uint64_t)1 << (b1 - b0)) - 1;
+                    }
+                    bits &= mask_passes(nm, b0, b1, nsdm);
+                } else {
+                    bits = mask_passes(nm, b0, b1, nsdm);
+                }
                 while (bits != 0) {
                     i     = b0 + (uint64_t)__builtin_ctzll(bits);
                     bits  &= bits - 1;
@@ -450,6 +546,7 @@ static void remove_pairs_by_new_elements(
             }
         }
     }
+    free(planes);
 }
 
 /* Boolean ring: writes the field pairs of the basis element g to p and
@@ -636,11 +733,7 @@ static void insert_and_update_spairs(
     }
     /* position of the pairs of the k-th new element */
     uint64_t *off = (uint64_t *)malloc((uint64_t)(npivs+1) * sizeof(uint64_t));
-    off[0] = 0;
-    for (k = 0; k < npivs; ++k) {
-        off[k+1]  = off[k] + nlv + k;
-    }
-    const uint64_t np = off[npivs];
+    uint64_t np = 0;
 
     /* variable masks of the lead monomials */
     if (st->vmn < bl + npivs) {
@@ -714,6 +807,60 @@ static void insert_and_update_spairs(
      * of the hash table. Only the pairs which are not removed by the
      * redundancy of their older element or by the product criterion are
      * formed, cps holds the position of their older element in cand. */
+    /* the variables of the kept pairs of one variable and the number of
+     * the pairs which are formed for each new element, the pairs of an
+     * element are stored from off[k] on */
+    uint64_t *onesk = (uint64_t *)calloc((uint64_t)npivs + 1, sizeof(uint64_t));
+    len_t *cntk     = (len_t *)calloc((uint64_t)npivs + 1, sizeof(len_t));
+#pragma omp parallel for num_threads(nthrds) private(k) schedule(dynamic, 16)
+    for (k = 0; k < npivs; ++k) {
+        const len_t nc = nlv + k;
+        const exp_t * const eb = bht->ev[nch[k]];
+        const uint64_t bvm  = vm[bl + k];
+        const deg_t bdeg    = total_degree(eb, bht);
+        const uint8_t * const eb8 = cev8 != NULL
+            ? cev8 + (uint64_t)nc * nb8 : NULL;
+        len_t c0;
+        uint64_t ones = 0;
+        /* the variables x such that the lcm of the lead monomial and the
+         * one of an older element is the lead monomial times x: of the
+         * pairs whose lcm has x and another variable outside of the lead
+         * monomial no one is formed, the lcm of the pair of x divides
+         * theirs properly. Needs one bit for each variable. */
+        if (exact_vm && st->nev == 0) {
+            for (c0 = 0; c0 < nc; c0 += 64) {
+                uint64_t bits = pair_candidates(cvm, cmby, c0,
+                        nc - c0 < 64 ? nc : c0 + 64, bvm, 0, 0, k);
+                while (bits != 0) {
+                    const len_t j = c0 + (len_t)__builtin_ctzll(bits);
+                    bits &= bits - 1;
+                    const uint64_t c = cvm[j] & ~bvm;
+                    if (c == 0 || (c & (c - 1)) != 0 || (c & ones) != 0) {
+                        continue;
+                    }
+                    const deg_t gdeg = eb8 != NULL
+                        ? gcd_degree_8(cev8 + (uint64_t)j * nb8, eb8, nb8)
+                        : gcd_degree(cev + (uint64_t)j * evl, eb, bht);
+                    if (gdeg != 0 && ctd[j] + bdeg - gdeg == bdeg + 1) {
+                        ones |= c;
+                    }
+                }
+            }
+        }
+        len_t nf = 0;
+        for (c0 = 0; c0 < nc; c0 += 64) {
+            nf += (len_t)__builtin_popcountll(pair_candidates(cvm, cmby, c0,
+                        nc - c0 < 64 ? nc : c0 + 64, bvm, ~bvm, ones, k));
+        }
+        onesk[k] = ones;
+        cntk[k]  = nf;
+    }
+    off[0] = 0;
+    for (k = 0; k < npivs; ++k) {
+        off[k+1]  = off[k] + cntk[k];
+    }
+    np = off[npivs];
+    free(cntk);
     spair_t *pp = (spair_t *)malloc((np + 1) * sizeof(spair_t));
     const len_t nmax  = nlv + npivs;
 #pragma omp parallel num_threads(nthrds) private(i, k)
@@ -758,32 +905,7 @@ static void insert_and_update_spairs(
             ? cev8 + (uint64_t)nc * nb8 : NULL;
         len_t nf = 0;
         len_t c0;
-        /* the variables x such that the lcm of the lead monomial and the
-         * one of an older element is the lead monomial times x: of the
-         * pairs whose lcm has x and another variable outside of the lead
-         * monomial no one is formed, the lcm of the pair of x divides
-         * theirs properly. Needs one bit for each variable. */
-        uint64_t ones = 0;
-        if (exact_vm && st->nev == 0) {
-            for (c0 = 0; c0 < nc; c0 += 64) {
-                uint64_t bits = pair_candidates(cvm, cmby, c0,
-                        nc - c0 < 64 ? nc : c0 + 64, bvm, 0, 0, k);
-                while (bits != 0) {
-                    const len_t j = c0 + (len_t)__builtin_ctzll(bits);
-                    bits &= bits - 1;
-                    const uint64_t c = cvm[j] & ~bvm;
-                    if (c == 0 || (c & (c - 1)) != 0 || (c & ones) != 0) {
-                        continue;
-                    }
-                    const deg_t gdeg = eb8 != NULL
-                        ? gcd_degree_8(cev8 + (uint64_t)j * nb8, eb8, nb8)
-                        : gcd_degree(cev + (uint64_t)j * evl, eb, bht);
-                    if (gdeg != 0 && ctd[j] + bdeg - gdeg == bdeg + 1) {
-                        ones |= c;
-                    }
-                }
-            }
-        }
+        const uint64_t ones = onesk[k];
         for (c0 = 0; c0 < nc; c0 += 64) {
         /* the pairs with redundant elements and the pairs of coprime lead
          * terms, i.e. of disjoint variable masks, are not formed */
@@ -974,6 +1096,7 @@ static void insert_and_update_spairs(
     free(cps);
     free(cnt);
     }
+    free(onesk);
 
     /* Gebauer-Moeller: check old pairs, see
      * remove_pairs_by_new_elements() */

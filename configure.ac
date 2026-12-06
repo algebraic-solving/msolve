@@ -302,6 +302,10 @@ AC_CONFIG_LINKS([
  output_files/elim-31.g2.e1.res:output_files/elim-31.g2.e1.res
  output_files/elim-31.g2.e2.res:output_files/elim-31.g2.e2.res
  test/diff/diff_elim-31.sh:test/diff/diff_elim-31.sh
+ input_files/elim-full-qq.ms:input_files/elim-full-qq.ms
+ output_files/elim-full-qq.g2.e1.res:output_files/elim-full-qq.g2.e1.res
+ output_files/elim-full-qq.g2.e2.res:output_files/elim-full-qq.g2.e2.res
+ test/diff/diff_elim-full-qq.sh:test/diff/diff_elim-full-qq.sh
  input_files/elim-qq.ms:input_files/elim-qq.ms
  output_files/elim-qq.g2.e1.res:output_files/elim-qq.g2.e1.res
  output_files/elim-qq.g2.e2.res:output_files/elim-qq.g2.e2.res
@@ -597,6 +601,7 @@ AC_CONFIG_LINKS([
  test/diff/diff_kat7-qq-wide.sh:test/diff/diff_kat7-qq-wide.sh
  test/diff/diff_multi-primes-qq.sh:test/diff/diff_multi-primes-qq.sh
  test/diff/diff_multi-primes-support-qq.sh:test/diff/diff_multi-primes-support-qq.sh
+ test/diff/diff_multi-primes-elim-qq.sh:test/diff/diff_multi-primes-elim-qq.sh
  input_files/multi-primes-support-qq.ms:input_files/multi-primes-support-qq.ms
  output_files/multi-primes-support-qq.res:output_files/multi-primes-support-qq.res
  input_files/multi-primes-support2-qq.ms:input_files/multi-primes-support2-qq.ms

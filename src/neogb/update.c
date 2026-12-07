@@ -872,8 +872,6 @@ static void insert_and_update_spairs(
         cand[nlv+k] = bl + k;
     }
     /* position of the pairs of the k-th new element */
-    uint64_t *off = (uint64_t *)malloc((uint64_t)(npivs+1) * sizeof(uint64_t));
-    uint64_t np = 0;
 
     /* variable masks of the lead monomials */
     if (st->vmn < bl + npivs) {
@@ -990,12 +988,9 @@ static void insert_and_update_spairs(
      * of the hash table. Only the pairs which are not removed by the
      * redundancy of their older element or by the product criterion are
      * formed, cps holds the position of their older element in cand. */
-    /* the variables of the kept pairs of one variable and the number of
-     * the pairs which are formed for each new element, the pairs of an
-     * element are stored from off[k] on */
+    /* the variables of the kept pairs of one variable of each new element */
     uint64_t *onlk = (uint64_t *)calloc((uint64_t)npivs + 1, sizeof(uint64_t));
     uint64_t *onhk = (uint64_t *)calloc((uint64_t)npivs + 1, sizeof(uint64_t));
-    len_t *cntk     = (len_t *)calloc((uint64_t)npivs + 1, sizeof(len_t));
 #pragma omp parallel for num_threads(nthrds) private(k) schedule(dynamic, 16)
     for (k = 0; k < npivs; ++k) {
         const len_t nc = nlv + k;
@@ -1035,23 +1030,11 @@ static void insert_and_update_spairs(
                 }
             }
         }
-        len_t nf = 0;
-        for (c0 = 0; c0 < nc; c0 += 64) {
-            nf += (len_t)__builtin_popcountll(pair_candidates(cvm, cmby,
-                        clo, chi, c0, nc - c0 < 64 ? nc : c0 + 64, bvm,
-                        ~blo, ~bhi, onl, onh, k));
-        }
         onlk[k]  = onl;
         onhk[k]  = onh;
-        cntk[k]  = nf;
     }
-    off[0] = 0;
-    for (k = 0; k < npivs; ++k) {
-        off[k+1]  = off[k] + cntk[k];
-    }
-    np = off[npivs];
-    free(cntk);
-    spair_t *pp = (spair_t *)malloc((np + 1) * sizeof(spair_t));
+    /* the remaining pairs of each new element */
+    spair_t **pk = (spair_t **)calloc((uint64_t)npivs + 1, sizeof(spair_t *));
     const len_t nmax  = nlv + npivs;
 #pragma omp parallel num_threads(nthrds) private(i, k)
     {
@@ -1059,6 +1042,8 @@ static void insert_and_update_spairs(
     exp_t **ev    = (exp_t **)malloc((uint64_t)nmax * sizeof(exp_t *));
     hd_t *hd      = (hd_t *)calloc((uint64_t)nmax, sizeof(hd_t));
     len_t *srt    = (len_t *)malloc((uint64_t)nmax * sizeof(len_t));
+    /* the pairs formed for one new element */
+    spair_t *pf   = (spair_t *)malloc(((uint64_t)nmax + 1) * sizeof(spair_t));
     sdm_t *dsdm   = (sdm_t *)malloc((uint64_t)nmax * sizeof(sdm_t));
     /* the lcm of the pair of a remaining older element g and the new
      * element n divides the lcm of the pair of h and n iff g has at most
@@ -1091,7 +1076,7 @@ static void insert_and_update_spairs(
     }
 #pragma omp for schedule(dynamic)
     for (k = 0; k < npivs; ++k) {
-        spair_t *p    = pp + off[k];
+        spair_t *p    = pf;
         const len_t n = bl + k;
         const len_t nc = nlv + k;
         const exp_t * const eb = bht->ev[nch[k]];
@@ -1313,7 +1298,10 @@ static void insert_and_update_spairs(
             }
         }
         nkp[k] = ns;
+        pk[k]  = (spair_t *)malloc(((uint64_t)ns + 1) * sizeof(spair_t));
+        memcpy(pk[k], p, (uint64_t)ns * sizeof(spair_t));
     }
+    free(pf);
     free(e);
     free(ev);
     free(hd);
@@ -1381,8 +1369,8 @@ static void insert_and_update_spairs(
     soff[0] = 0;
     for (k = 0; k < npivs; ++k) {
         for (i = 0; i < nkp[k]; ++i) {
-            if (pp[off[k]+i].deg >= 0) {
-                pq[j] = pp[off[k]+i];
+            if (pk[k][i].deg >= 0) {
+                pq[j] = pk[k][i];
                 /* insert the lcm of the remaining new pair */
                 pq[j].lcm = defer ? 0 : get_lcm(bs->hm[pq[j].gen1][OFFSET],
                         bs->hm[pq[j].gen2][OFFSET], bht, bht);
@@ -1394,8 +1382,11 @@ static void insert_and_update_spairs(
         }
         soff[k+1] = j;
     }
-    free(pp);
-    pp  = pq;
+    for (k = 0; k < npivs; ++k) {
+        free(pk[k]);
+    }
+    free(pk);
+    spair_t *pp = pq;
 
     /* Gebauer-Moeller: the old pair check of the later new elements for
      * the pairs of the earlier ones, the lcms are compared as above */
@@ -1447,7 +1438,6 @@ static void insert_and_update_spairs(
     free(nch);
     free(ndeg);
     free(marks);
-    free(off);
     free(soff);
     free(mby);
     free(nby);

@@ -5803,6 +5803,40 @@ static int zz_modular_groebner_basis(
     return ok;
 }
 
+/* Frees what a one-shot Groebner basis branch of core_msolve leaves behind:
+ * the basis bs with its hash table, a further basis sharing that table (the
+ * saturating element, the elements to be reduced), the meta data and the
+ * arrays filled by export_results_from_gba, when exported is nonzero. */
+static void free_gba_branch_data(
+        bs_t **bsp,
+        bs_t **auxp,
+        md_t **stp,
+        int32_t **blen,
+        int32_t **bexp,
+        void **bcf,
+        const int exported
+        )
+{
+    if (exported) {
+        free(*blen);
+        free(*bexp);
+        free(*bcf);
+        *blen = NULL;
+        *bexp = NULL;
+        *bcf  = NULL;
+    }
+    if (auxp != NULL && *auxp != NULL) {
+        free_basis_without_hash_table(auxp);
+    }
+    if (*bsp != NULL) {
+        free_shared_hash_data((*bsp)->ht);
+        free_basis(bsp);
+    }
+    if (*stp != NULL) {
+        free_meta_data(stp);
+    }
+}
+
 /* Frees the result buffers of core_msolve and the primes kept across its
  * genericity restarts. */
 static void free_core_msolve_buffers(
@@ -6266,6 +6300,9 @@ restart:
 		  output_timer_stop(files, &ot);
 		}
             }
+            /* core_f4sat frees sat */
+            free_gba_branch_data(&bs, NULL, &st, blen, bexp, bcf, is_gb != 1);
+            free_core_msolve_buffers(&bld, &blen, &bexp, &bcf, &init_primes);
             return 0;
         }
 	if (colon == 1) {
@@ -6858,8 +6895,10 @@ restart:
             }
             free(st);
             st  = NULL;
+            free(mul);
 
         }
+        free_core_msolve_buffers(&bld, &blen, &bexp, &bcf, &init_primes);
         return 0;
     }
     else{/* characteristic is 0 */
@@ -7257,6 +7296,23 @@ restart:
                     /* printf("bs[%u]->lml = %u\n", i, bs[i]->lml); */
                 }
             /* } */
+            for (i = 0; i < st->nprimes; ++i) {
+                if (bs[i] != NULL) {
+                    /* the bases of the primes use the hash table lht */
+                    free_basis_without_hash_table(&(bs[i]));
+                }
+            }
+            free(bs);
+            free_hash_table(&lht);
+            free_hash_table(&tht);
+            free_trace(&trace);
+            free_basis_without_hash_table(&sat_qq);
+            free_basis(&bs_qq);
+            free_lucky_primes(&lp);
+            free(lp);
+            free(invalid_gens);
+            free_meta_data(&st);
+            free_core_msolve_buffers(&bld, &blen, &bexp, &bcf, &init_primes);
             return 0;
       } else {       /* characteristic is 0 and elim_block = 0 and saturate = 0 */
 

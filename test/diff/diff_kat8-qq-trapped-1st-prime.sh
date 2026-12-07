@@ -24,7 +24,7 @@ code=1
 for L in 0 1; do
     for t in 1 2; do
         $(pwd)/msolve -f input_files/$file.ms -o test/diff/$file.$code.res \
-              -P 2 -L 1 --random-seed 7 -t $t
+              -P 2 -L $L --random-seed 7 -t $t
         if [ $? -gt 0 ]; then
             print_exit $code
         fi

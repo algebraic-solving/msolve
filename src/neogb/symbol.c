@@ -328,6 +328,74 @@ static len_t zz_equal_lcm_criterion(
 #define GF2_SPLIT_TAKE  512
 #define GFP_SPLIT_LEAST 2048
 
+/* order of the pairs of one degree for the partial selection: by lcm, the
+ * pairs of equal lcms by their generators */
+static int spair_cmp_select(
+        const void *a,
+        const void *b,
+        void *htp
+        )
+{
+    const spair_t *pa = (const spair_t *)a;
+    const spair_t *pb = (const spair_t *)b;
+    if (pa->lcm == pb->lcm) {
+        if (pa->gen2 != pb->gen2) {
+            return pa->gen2 < pb->gen2 ? -1 : 1;
+        }
+        return pa->gen1 < pb->gen1 ? -1 : pa->gen1 > pb->gen1;
+    }
+    return spair_cmp(a, b, htp);
+}
+
+/* moves the k-th least of the n pairs ps by spair_cmp_select() to the
+ * position k, the lesser ones in front of it and the greater ones behind */
+static void select_least_pairs(
+        spair_t *ps,
+        const len_t n,
+        const len_t k,
+        ht_t *bht
+        )
+{
+    len_t lo = 0, hi = n - 1;
+    while (lo < hi) {
+        const len_t mid = lo + (hi - lo) / 2;
+        spair_t a = ps[lo], b = ps[mid], c = ps[hi], pv;
+        if (spair_cmp_select(&a, &b, bht) < 0) {
+            pv = spair_cmp_select(&b, &c, bht) < 0 ? b
+                : (spair_cmp_select(&a, &c, bht) < 0 ? c : a);
+        } else {
+            pv = spair_cmp_select(&a, &c, bht) < 0 ? a
+                : (spair_cmp_select(&b, &c, bht) < 0 ? c : b);
+        }
+        len_t i = lo, j = hi;
+        while (i <= j) {
+            while (spair_cmp_select(ps + i, &pv, bht) < 0) {
+                i++;
+            }
+            while (spair_cmp_select(ps + j, &pv, bht) > 0) {
+                j--;
+            }
+            if (i <= j) {
+                spair_t t = ps[i];
+                ps[i]     = ps[j];
+                ps[j]     = t;
+                i++;
+                if (j == 0) {
+                    break;
+                }
+                j--;
+            }
+        }
+        if (k <= j) {
+            hi = j;
+        } else if (k >= i) {
+            lo = i;
+        } else {
+            break;
+        }
+    }
+}
+
 /* selection of spairs, at the moment only selection
 by minial degree of the spairs is supported
 
@@ -387,7 +455,11 @@ static int32_t select_spairs_by_minimal_degree(
                     bs->hm[ps[i].gen2][OFFSET], bht, bht);
         }
     }
-    sort_r(ps, (unsigned long)j, sizeof(spair_t), spair_cmp, bht);
+    /* with a guide the pairs are sorted now, else where the selection is
+     * smaller than the pairs of the degree only the least ones are */
+    if (md->glcm != NULL) {
+        sort_r(ps, (unsigned long)j, sizeof(spair_t), spair_cmp, bht);
+    }
 
     /* compute a truncated GB? Check maximal degree. */
     if (md->max_gb_degree < mdeg) {
@@ -524,13 +596,32 @@ static int32_t select_spairs_by_minimal_degree(
         }
     }
     if (npd > msel) {
+        if (md->glcm == NULL) {
+            select_least_pairs(ps, npd, msel, bht);
+            /* the pairs of the lcm of the last one come next */
+            len_t t = msel + 1;
+            for (i = msel + 1; i < npd; ++i) {
+                if (ps[i].lcm == ps[msel].lcm) {
+                    spair_t tmp = ps[t];
+                    ps[t++]     = ps[i];
+                    ps[i]       = tmp;
+                }
+            }
+        }
         nps = msel;
         lcm = ps[nps].lcm;
         while (nps < npd && ps[nps+1].lcm == lcm) {
             nps++;
         }
+        if (md->glcm == NULL) {
+            sort_r(ps, (unsigned long)nps, sizeof(spair_t),
+                    spair_cmp_select, bht);
+        }
     } else {
         nps = npd;
+        if (md->glcm == NULL) {
+            sort_r(ps, (unsigned long)npd, sizeof(spair_t), spair_cmp, bht);
+        }
     }
     md->split_sel = (int32_t)nps;
     if (md->info_level > 1) {

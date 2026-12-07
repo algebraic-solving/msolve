@@ -2179,6 +2179,26 @@ static fglm_gb_t *shape_lexgb(const sp_multimatfglm_t *mm, int32_t *lmb,
     return G;
 }
 
+/* Frees the basis computed by core_gba in initial_modular_step.  Over a
+ * prime field (in_place, the characteristic of the input is the prime) F4
+ * consumes its input and the result owns the hash table of the input,
+ * which nothing else frees; over the rationals the result shares the hash
+ * table of the input basis, which stays with that basis. */
+static void free_modular_step_basis(
+        bs_t **bsp,
+        const int in_place
+        )
+{
+    if (in_place) {
+        /* the result is the input basis, its owner frees the struct */
+        free_basis(bsp);
+    } else {
+        free_basis_without_hash_table(bsp);
+        free(*bsp);
+    }
+    *bsp = NULL;
+}
+
 static int32_t *initial_modular_step(
                                      sp_matfglm_t **bmatrix,
                                      int32_t **bdiv_xn,
@@ -2217,6 +2237,8 @@ static int32_t *initial_modular_step(
 
     int32_t error = 0;
     int32_t empty_solution_set = 1;
+    /* F4 works in place on gbg when its characteristic is the prime */
+    const int in_place = md->fc == fc;
     bs_t *bs = core_gba(gbg, md, &error, fc);
 
     md->learning_rtime = realtime()-rt;
@@ -2260,8 +2282,7 @@ static int32_t *initial_modular_step(
             }
             output_timer_stop(files, &ot);
         }
-        free_basis_without_hash_table(&(bs));
-        free(bs);
+        free_modular_step_basis(&bs, in_place);
         return NULL;
     }
 
@@ -2275,8 +2296,7 @@ static int32_t *initial_modular_step(
              * basis itself, is not needed */
             *dim       = 0;
             *dquot_ori = -1;
-            free_basis_without_hash_table(&(bs));
-            free(bs);
+            free_modular_step_basis(&bs, in_place);
             return NULL;
         }
         long dquot = 0;
@@ -2366,8 +2386,7 @@ static int32_t *initial_modular_step(
                     fprintf (VERBSTREAM,"------------------------------------------------------------------------------------------------------\n");
                 }
                 free(lmb);
-                free_basis_without_hash_table(&(bs));
-                free(bs);
+                free_modular_step_basis(&bs, in_place);
                 return NULL;
             }
 
@@ -2385,8 +2404,7 @@ static int32_t *initial_modular_step(
                 *dim = 0;
                 *dquot_ori = dquot;
                 free(lmb);
-                free_basis_without_hash_table(&(bs));
-                free(bs);
+                free_modular_step_basis(&bs, in_place);
                 return NULL;
             }
             if((*bparam)->degelimpol != dquot){
@@ -2457,8 +2475,7 @@ static int32_t *initial_modular_step(
         }
         *dim = 0;
         *dquot_ori = dquot;
-        free_basis_without_hash_table(&(bs));
-        free(bs);
+        free_modular_step_basis(&bs, in_place);
         return lmb;
     }
     else{
@@ -2476,8 +2493,7 @@ static int32_t *initial_modular_step(
         }
         *dim  = 1;
         *dquot_ori = -1;
-        free_basis_without_hash_table(&(bs));
-        free(bs);
+        free_modular_step_basis(&bs, in_place);
         return NULL;
     }
 }
@@ -5787,6 +5803,29 @@ static int zz_modular_groebner_basis(
     return ok;
 }
 
+/* Frees the result buffers of core_msolve and the primes kept across its
+ * genericity restarts. */
+static void free_core_msolve_buffers(
+        int32_t **bldp,
+        int32_t ***blenp,
+        int32_t ***bexpp,
+        void ***bcfp,
+        primes_t **init_primesp
+        )
+{
+    free(*bldp);
+    *bldp = NULL;
+    free(*blenp);
+    *blenp = NULL;
+    free(*bexpp);
+    *bexpp = NULL;
+    free(*bcfp);
+    *bcfp = NULL;
+    if (*init_primesp != NULL) {
+        free_lucky_primes(init_primesp);
+    }
+}
+
 int core_msolve(
   int32_t la_option,
   int32_t use_signatures,
@@ -6559,6 +6598,7 @@ restart:
                        &init_primes, info_level, print_gb,
                        generate_pbm, precision, files, round, get_param);
       if(print_gb){
+          free_core_msolve_buffers(&bld, &blen, &bexp, &bcf, &init_primes);
           return 0;
       }
 
@@ -7286,6 +7326,7 @@ restart:
                     generate_pbm, precision, files, round, get_param);
 
             if(print_gb){
+              free_core_msolve_buffers(&bld, &blen, &bexp, &bcf, &init_primes);
               return 0;
             }
 

@@ -88,7 +88,7 @@ void free_rrec_data(rrec_data_t recdata);
 
 static void mpz_upoly_init(mpz_upoly_t poly, deg_t alloc) {
   mpz_t *tmp = NULL;
-  if (alloc) {
+  if (alloc > 0) {
     tmp = (mpz_t *)(malloc(alloc * sizeof(mpz_t)));
     if (tmp == NULL) {
       fprintf(ERRSTREAM, "Unable to allocate in mpz_upoly_init\n");
@@ -106,7 +106,7 @@ static void mpz_upoly_init(mpz_upoly_t poly, deg_t alloc) {
 
 static void mpz_upoly_init2(mpz_upoly_t poly, deg_t alloc, bits_t nbits) {
   mpz_t *tmp = NULL;
-  if (alloc) {
+  if (alloc > 0) {
     tmp = (mpz_t *)(malloc(alloc * sizeof(mpz_t)));
     if (tmp == NULL) {
       fprintf(ERRSTREAM, "Unable to allocate in mpz_upoly_init\n");

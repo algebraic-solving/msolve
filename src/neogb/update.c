@@ -613,14 +613,6 @@ static void insert_and_update_spairs(
     for (k = 0; k < npivs; ++k) {
         cand[nlv+k] = bl + k;
     }
-    /* position of the pairs of the k-th new element */
-    uint64_t *off = (uint64_t *)malloc((uint64_t)(npivs+1) * sizeof(uint64_t));
-    off[0] = 0;
-    for (k = 0; k < npivs; ++k) {
-        off[k+1]  = off[k] + nlv + k;
-    }
-    const uint64_t np = off[npivs];
-
     /* variable masks of the lead monomials */
     uint64_t *vm  = (uint64_t *)malloc((uint64_t)(bl + npivs) * sizeof(uint64_t));
 #pragma omp parallel for num_threads(nthrds) private(i)
@@ -685,7 +677,11 @@ static void insert_and_update_spairs(
      * of the hash table. Only the pairs which are not removed by the
      * redundancy of their older element or by the product criterion are
      * formed, cps holds the position of their older element in cand. */
-    spair_t *pp = (spair_t *)malloc((np + 1) * sizeof(spair_t));
+    /* the pairs of the k-th new element are formed in a block of its
+     * thread of size nmax, the remaining ones end up at the front of the
+     * block and are copied to surv[k], so that only they take memory
+     * beyond one block per thread */
+    spair_t **surv  = (spair_t **)calloc((uint64_t)npivs, sizeof(spair_t *));
     const len_t nmax  = nlv + npivs;
 #pragma omp parallel num_threads(nthrds) private(i, k)
     {
@@ -705,6 +701,7 @@ static void insert_and_update_spairs(
     exp_t *dx     = (exp_t *)malloc((uint64_t)dxsz * sizeof(exp_t));
     len_t *dp     = (len_t *)malloc((uint64_t)dxsz * sizeof(len_t));
     spair_t *sp   = (spair_t *)malloc((uint64_t)nmax * sizeof(spair_t));
+    spair_t *pw   = (spair_t *)malloc((uint64_t)nmax * sizeof(spair_t));
     len_t *cps    = (len_t *)malloc((uint64_t)nmax * sizeof(len_t));
     len_t *cnt    = NULL;
     deg_t ccap    = 0;
@@ -716,7 +713,7 @@ static void insert_and_update_spairs(
     }
 #pragma omp for schedule(dynamic)
     for (k = 0; k < npivs; ++k) {
-        spair_t *p    = pp + off[k];
+        spair_t *p    = pw;
         const len_t n = bl + k;
         const len_t nc = nlv + k;
         const exp_t * const eb = bht->ev[nch[k]];
@@ -903,7 +900,10 @@ static void insert_and_update_spairs(
         for (l = 0; l < ns; ++l) {
             sp[l] = p[srt[l]];
         }
-        memcpy(p, sp, (uint64_t)ns * sizeof(spair_t));
+        if (ns > 0) {
+            surv[k] = (spair_t *)malloc((uint64_t)ns * sizeof(spair_t));
+            memcpy(surv[k], sp, (uint64_t)ns * sizeof(spair_t));
+        }
         nkp[k] = ns;
     }
     free(e);
@@ -916,6 +916,7 @@ static void insert_and_update_spairs(
     free(dx);
     free(dp);
     free(sp);
+    free(pw);
     free(cps);
     free(cnt);
     }
@@ -965,21 +966,20 @@ static void insert_and_update_spairs(
     soff[0] = 0;
     for (k = 0; k < npivs; ++k) {
         for (i = 0; i < nkp[k]; ++i) {
-            if (pp[off[k]+i].deg >= 0) {
-                pq[j] = pp[off[k]+i];
-                /* insert the lcm of the remaining new pair */
-                pq[j].lcm = get_lcm(bs->hm[pq[j].gen1][OFFSET],
-                        bs->hm[pq[j].gen2][OFFSET], bht, bht);
-                j++;
-            }
+            pq[j] = surv[k][i];
+            /* insert the lcm of the remaining new pair */
+            pq[j].lcm = get_lcm(bs->hm[pq[j].gen1][OFFSET],
+                    bs->hm[pq[j].gen2][OFFSET], bht, bht);
+            j++;
         }
+        free(surv[k]);
         if (st->boolean && bs->red[bl+k] == 0) {
             j += field_pairs(pq + j, bl+k, bs, bht, st);
         }
         soff[k+1] = j;
     }
-    free(pp);
-    pp  = pq;
+    free(surv);
+    spair_t *pp = pq;
 
     /* Gebauer-Moeller: the old pair check of the later new elements for
      * the pairs of the earlier ones, the lcms are compared as above */
@@ -1032,7 +1032,6 @@ static void insert_and_update_spairs(
     free(vm);
     free(ndeg);
     free(marks);
-    free(off);
     free(soff);
     free(mby);
     free(nby);

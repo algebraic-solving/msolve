@@ -51,6 +51,22 @@ AS_IF([test "x$enable_openmp" = xforce && test "x$ac_cv_prog_c_openmp" = xunsupp
     [AC_MSG_ERROR([--enable-openmp=force requires OpenMP to compile and link. See INSTALL for macOS flags.])])
 AM_CONDITIONAL([REQUIRE_OPENMP], [test "x$enable_openmp" = xforce])
 
+# check if we want a build with AddressSanitizer, for testing: it reports
+# out-of-bounds accesses and uses after free, which valgrind cannot do for
+# builds with AVX-512 instructions
+AC_ARG_ENABLE([sanitizers],
+	[  --enable-sanitizers     Build with AddressSanitizer (for testing, slower)],
+	[case "${enableval}" in
+		yes) 	sanitizers=true ;;
+		no)		sanitizers=false ;;
+		*)		AC_MSG_ERROR([bad value ${enableval} for --enable-sanitizers]) ;;
+	esac],[sanitizers=false])
+
+if test x$sanitizers = xtrue ; then
+		CFLAGS="$CFLAGS -fsanitize=address -fno-omit-frame-pointer"
+		LDFLAGS="$LDFLAGS -fsanitize=address"
+fi
+
 # Checks for header files.
 AC_CHECK_HEADERS([inttypes.h stdint.h])
 

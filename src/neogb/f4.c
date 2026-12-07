@@ -1169,28 +1169,42 @@ static void process_redundant_elements(
     ht_t *ht = bs->ht;
 
     if (md->trace_level != APPLY_TRACER) {
-        for (i = 0; i < bs->lml; ++i) {
-            hm_t nch = bs->hm[bs->lmps[i]][OFFSET];
-            for (j = 0; j < i; ++j) {
-                if (bs->red[bs->lmps[j]] == 0
-                        && check_monomial_division(nch, bs->hm[bs->lmps[j]][OFFSET], ht)
-                        && (md->zz == 0
-                            || zz_lt_divides(bs, bs->lmps[j], bs->lmps[i], ht))
-                        ) {
-                    bs->red[bs->lmps[i]]  =   1;
-                    md->num_redundant++;
-                    break;
+        const len_t lml = bs->lml;
+        for (i = 0; i < lml; ++i) {
+            const hm_t nch    = bs->hm[bs->lmps[i]][OFFSET];
+            const sdm_t ns    = ~bs->lm[i];
+            len_t j0;
+            /* the lead monomials which have no bit outside of the divisor
+             * mask of the lead monomial i are the ones which may divide it,
+             * these are checked in the order of the basis */
+            for (j0 = 0; j0 < lml && bs->red[bs->lmps[i]] == 0; j0 += 64) {
+                const len_t j1 = lml - j0 < 64 ? lml : j0 + 64;
+                uint64_t bits = 0;
+                j = j0;
+#if defined(__AVX512F__)
+                const __m512i vn = _mm512_set1_epi32((int)ns);
+                for (; j + 16 <= j1; j += 16) {
+                    bits |= (uint64_t)_mm512_testn_epi32_mask(
+                            _mm512_loadu_si512((const void *)(bs->lm + j)), vn)
+                        << (j - j0);
                 }
-            }
-            for (j = i+1; j < bs->lml; ++j) {
-                if (bs->red[bs->lmps[j]] == 0
-                        && check_monomial_division(nch, bs->hm[bs->lmps[j]][OFFSET], ht)
-                        && (md->zz == 0
-                            || zz_lt_divides(bs, bs->lmps[j], bs->lmps[i], ht))
-                        ) {
-                    bs->red[bs->lmps[i]]  =   1;
-                    md->num_redundant++;
-                    break;
+#endif
+                for (; j < j1; ++j) {
+                    bits |= (uint64_t)((bs->lm[j] & ns) == 0) << (j - j0);
+                }
+                while (bits != 0) {
+                    j     = j0 + (len_t)__builtin_ctzll(bits);
+                    bits  &= bits - 1;
+                    if (j != i && bs->red[bs->lmps[j]] == 0
+                            && check_monomial_division(nch,
+                                bs->hm[bs->lmps[j]][OFFSET], ht)
+                            && (md->zz == 0
+                                || zz_lt_divides(bs, bs->lmps[j],
+                                    bs->lmps[i], ht))) {
+                        bs->red[bs->lmps[i]]  =   1;
+                        md->num_redundant++;
+                        break;
+                    }
                 }
             }
         }

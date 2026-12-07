@@ -161,6 +161,13 @@ static inline deg_t gcd_degree_8(
     }
     return (deg_t)(_mm256_extract_epi64(s, 0) + _mm256_extract_epi64(s, 1)
             + _mm256_extract_epi64(s, 2) + _mm256_extract_epi64(s, 3));
+#elif defined(__aarch64__)
+    uint32x4_t s = vdupq_n_u32(0);
+    for (i = 0; i < nb; i += 16) {
+        const uint8x16_t m = vminq_u8(vld1q_u8(a + i), vld1q_u8(b + i));
+        s = vpadalq_u16(s, vpaddlq_u8(m));
+    }
+    return (deg_t)vaddvq_u32(s);
 #else
     deg_t d = 0;
     for (i = 0; i < nb; ++i) {
@@ -314,6 +321,79 @@ static inline uint64_t pair_candidates(
                 | (nl & nh));
         bits |= (uint64_t)(a & c & ~d) << (i - b0);
     }
+#elif defined(__AVX2__)
+    /* four candidates at a time; the tests are made on the lanes which are
+     * zero, AVX2 has no unsigned comparison: m > k is m >= k + 1 */
+    const __m256i vb  = _mm256_set1_epi64x((long long)bvm);
+    const __m256i vnl = _mm256_set1_epi64x((long long)nlo);
+    const __m256i vnh = _mm256_set1_epi64x((long long)nhi);
+    const __m256i vol = _mm256_set1_epi64x((long long)onl);
+    const __m256i voh = _mm256_set1_epi64x((long long)onh);
+    const __m256i one = _mm256_set1_epi64x(1);
+    const __m256i z   = _mm256_setzero_si256();
+    const __m128i vk1 = _mm_set1_epi32((int)(k + 1));
+    for (; i + 4 <= b1; i += 4) {
+        const __m256i v   = _mm256_loadu_si256((const __m256i *)(vm + i));
+        const __m256i tl  = _mm256_and_si256(
+                _mm256_loadu_si256((const __m256i *)(lo + i)), vnl);
+        const __m256i th  = _mm256_and_si256(
+                _mm256_loadu_si256((const __m256i *)(hi + i)), vnh);
+        const __m256i az  = _mm256_cmpeq_epi64(_mm256_and_si256(v, vb), z);
+        const __m256i hz  = _mm256_and_si256(
+                _mm256_cmpeq_epi64(_mm256_and_si256(tl, vol), z),
+                _mm256_cmpeq_epi64(_mm256_and_si256(th, voh), z));
+        const __m256i tlz = _mm256_cmpeq_epi64(tl, z);
+        const __m256i thz = _mm256_cmpeq_epi64(th, z);
+        /* at least two variables: one word has two bits or both have one */
+        const __m256i twz = _mm256_and_si256(_mm256_and_si256(
+                    _mm256_cmpeq_epi64(_mm256_and_si256(tl,
+                            _mm256_sub_epi64(tl, one)), z),
+                    _mm256_cmpeq_epi64(_mm256_and_si256(th,
+                            _mm256_sub_epi64(th, one)), z)),
+                _mm256_or_si256(tlz, thz));
+        /* d = !hz && !twz, the candidate is kept where a, i.e. !az, and !d */
+        const __m256i d   = _mm256_andnot_si256(_mm256_or_si256(hz, twz),
+                _mm256_set1_epi64x(-1));
+        const __m256i ok  = _mm256_andnot_si256(az,
+                _mm256_andnot_si256(d, _mm256_set1_epi64x(-1)));
+        const __m128i m   = _mm_loadu_si128((const __m128i *)(mk + i));
+        const __m128i c   = _mm_cmpeq_epi32(_mm_max_epu32(m, vk1), m);
+        const uint32_t r  = (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(ok))
+            & (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(c));
+        bits |= (uint64_t)r << (i - b0);
+    }
+#elif defined(__aarch64__)
+    /* four candidates at a time, the 64-bit lanes in pairs; the masks of
+     * the pairs are narrowed to 32-bit lanes for the test of mk */
+    const uint64x2_t vb  = vdupq_n_u64(bvm);
+    const uint64x2_t vnl = vdupq_n_u64(nlo);
+    const uint64x2_t vnh = vdupq_n_u64(nhi);
+    const uint64x2_t vol = vdupq_n_u64(onl);
+    const uint64x2_t voh = vdupq_n_u64(onh);
+    const uint64x2_t one = vdupq_n_u64(1);
+    const uint32x4_t vk  = vdupq_n_u32((uint32_t)k);
+    static const uint32_t wt[4] = {1, 2, 4, 8};
+    const uint32x4_t w   = vld1q_u32(wt);
+    for (; i + 4 <= b1; i += 4) {
+        uint32x2_t ok[2];
+        len_t h;
+        for (h = 0; h < 2; ++h) {
+            const uint64x2_t v  = vld1q_u64(vm + i + 2 * h);
+            const uint64x2_t tl = vandq_u64(vld1q_u64(lo + i + 2 * h), vnl);
+            const uint64x2_t th = vandq_u64(vld1q_u64(hi + i + 2 * h), vnh);
+            const uint64x2_t a  = vtstq_u64(v, vb);
+            const uint64x2_t hit = vorrq_u64(vtstq_u64(tl, vol),
+                    vtstq_u64(th, voh));
+            const uint64x2_t two = vorrq_u64(vorrq_u64(
+                        vtstq_u64(tl, vsubq_u64(tl, one)),
+                        vtstq_u64(th, vsubq_u64(th, one))),
+                    vandq_u64(vtstq_u64(tl, tl), vtstq_u64(th, th)));
+            ok[h] = vmovn_u64(vbicq_u64(a, vandq_u64(hit, two)));
+        }
+        const uint32x4_t c = vcgtq_u32(vld1q_u32(mk + i), vk);
+        const uint32x4_t r = vandq_u32(vcombine_u32(ok[0], ok[1]), c);
+        bits |= (uint64_t)vaddvq_u32(vandq_u32(r, w)) << (i - b0);
+    }
 #endif
     for (; i < b1; ++i) {
         const uint64_t tl = lo[i] & nlo;
@@ -351,6 +431,16 @@ static inline uint64_t mask_passes(
         const uint32_t r = (uint32_t)_mm256_movemask_ps(
                 _mm256_castsi256_ps(_mm256_cmpeq_epi32(v, z)));
         bits |= (uint64_t)r << (i - b0);
+    }
+#elif defined(__aarch64__)
+    const uint32x4_t vm = vdupq_n_u32(ms);
+    const uint32x4_t z  = vdupq_n_u32(0);
+    static const uint32_t wt[4] = {1, 2, 4, 8};
+    const uint32x4_t w  = vld1q_u32(wt);
+    for (; i + 4 <= b1; i += 4) {
+        const uint32x4_t c = vceqq_u32(
+                vandq_u32(vld1q_u32(nm + i), vm), z);
+        bits |= (uint64_t)vaddvq_u32(vandq_u32(c, w)) << (i - b0);
     }
 #endif
     for (; i < b1; ++i) {
@@ -398,6 +488,14 @@ static inline int divides_lcm_8(
         const __m256i n = _mm256_loadu_si256((const __m256i *)(en + i));
         if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(n, m), m))
                 != -1) {
+            return 0;
+        }
+    }
+    return 1;
+#elif defined(__aarch64__)
+    for (i = 0; i < nb; i += 16) {
+        const uint8x16_t m = vmaxq_u8(vld1q_u8(ea + i), vld1q_u8(eb + i));
+        if (vminvq_u8(vcleq_u8(vld1q_u8(en + i), m)) != 0xFF) {
             return 0;
         }
     }

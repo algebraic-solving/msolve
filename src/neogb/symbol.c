@@ -1030,6 +1030,39 @@ static inline uint64_t fr_reducer_candidates(
                 _mm256_loadu_si256((const __m256i *)(ri->sdm + l)), vs);
         bits |= (uint64_t)(a & c) << (l - l0);
     }
+#elif defined(__AVX2__)
+    /* eight entries at a time: the masks of the variables in two halves of
+     * four 64-bit lanes, the divisor masks in 32-bit lanes */
+    const __m256i vv = _mm256_set1_epi64x((long long)nv);
+    const __m256i vs = _mm256_set1_epi32((int)ns);
+    const __m256i z  = _mm256_setzero_si256();
+    for (; l + 8 <= l1; l += 8) {
+        const uint32_t a0 = (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(
+                    _mm256_cmpeq_epi64(_mm256_and_si256(_mm256_loadu_si256(
+                                (const __m256i *)(ri->vm + l)), vv), z)));
+        const uint32_t a1 = (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(
+                    _mm256_cmpeq_epi64(_mm256_and_si256(_mm256_loadu_si256(
+                                (const __m256i *)(ri->vm + l + 4)), vv), z)));
+        const uint32_t c = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(
+                    _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_loadu_si256(
+                                (const __m256i *)(ri->sdm + l)), vs), z)));
+        bits |= (uint64_t)((a0 | (a1 << 4)) & c) << (l - l0);
+    }
+#elif defined(__aarch64__)
+    const uint64x2_t vv = vdupq_n_u64(nv);
+    const uint32x4_t vs = vdupq_n_u32(ns);
+    const uint64x2_t z2 = vdupq_n_u64(0);
+    const uint32x4_t z4 = vdupq_n_u32(0);
+    static const uint32_t wt[4] = {1, 2, 4, 8};
+    const uint32x4_t w  = vld1q_u32(wt);
+    for (; l + 4 <= l1; l += 4) {
+        const uint32x4_t a = vcombine_u32(
+                vmovn_u64(vceqq_u64(vandq_u64(vld1q_u64(ri->vm + l), vv), z2)),
+                vmovn_u64(vceqq_u64(vandq_u64(vld1q_u64(ri->vm + l + 2), vv), z2)));
+        const uint32x4_t c = vceqq_u32(
+                vandq_u32(vld1q_u32(ri->sdm + l), vs), z4);
+        bits |= (uint64_t)vaddvq_u32(vandq_u32(vandq_u32(a, c), w)) << (l - l0);
+    }
 #endif
     for (; l < l1; ++l) {
         bits |= (uint64_t)(((ri->vm[l] & nv) | (ri->sdm[l] & ns)) == 0)

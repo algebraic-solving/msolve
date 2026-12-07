@@ -217,6 +217,69 @@ static inline void ml_add_row2(
         _mm512_storeu_si512((void *)y1, t1);
         _mm512_storeu_si512((void *)y2, t2);
     }
+#elif defined HAVE_AVX2
+    /* as ml_add_row() for both rows, the entries of the pivot row are
+     * read once; see there for the comparison */
+    const __m256i sg  = _mm256_set1_epi64x((long long)((uint64_t)1 << 63));
+    const __m256i one = _mm256_set1_epi64x(1);
+    const __m256i b0  = _mm256_loadu_si256((const __m256i *)big);
+    const __m256i b1  = _mm256_loadu_si256((const __m256i *)(big + 4));
+    const __m256i c0  = _mm256_xor_si256(_mm256_sub_epi64(b0, one), sg);
+    const __m256i c1  = _mm256_xor_si256(_mm256_sub_epi64(b1, one), sg);
+    const __m256i p00 = _mm256_loadu_si256((const __m256i *)m1);
+    const __m256i p01 = _mm256_loadu_si256((const __m256i *)(m1 + 4));
+    const __m256i p10 = _mm256_loadu_si256((const __m256i *)m2);
+    const __m256i p11 = _mm256_loadu_si256((const __m256i *)(m2 + 4));
+    for (j = 1; j < pl; ++j) {
+        __m256i *y1 = (__m256i *)(dr1 + (unsigned long)pr[j] * ML);
+        __m256i *y2 = (__m256i *)(dr2 + (unsigned long)pr[j] * ML);
+        const uint32_t *c = pc + (unsigned long)j * ML;
+        const __m256i v0 = _mm256_cvtepu32_epi64(_mm_loadu_si128((const __m128i *)c));
+        const __m256i v1 = _mm256_cvtepu32_epi64(_mm_loadu_si128((const __m128i *)(c + 4)));
+        __m256i t00 = _mm256_add_epi64(_mm256_loadu_si256(y1), _mm256_mul_epu32(p00, v0));
+        __m256i t01 = _mm256_add_epi64(_mm256_loadu_si256(y1 + 1), _mm256_mul_epu32(p01, v1));
+        __m256i t10 = _mm256_add_epi64(_mm256_loadu_si256(y2), _mm256_mul_epu32(p10, v0));
+        __m256i t11 = _mm256_add_epi64(_mm256_loadu_si256(y2 + 1), _mm256_mul_epu32(p11, v1));
+        t00 = _mm256_sub_epi64(t00, _mm256_and_si256(_mm256_cmpgt_epi64(
+                        _mm256_xor_si256(t00, sg), c0), b0));
+        t01 = _mm256_sub_epi64(t01, _mm256_and_si256(_mm256_cmpgt_epi64(
+                        _mm256_xor_si256(t01, sg), c1), b1));
+        t10 = _mm256_sub_epi64(t10, _mm256_and_si256(_mm256_cmpgt_epi64(
+                        _mm256_xor_si256(t10, sg), c0), b0));
+        t11 = _mm256_sub_epi64(t11, _mm256_and_si256(_mm256_cmpgt_epi64(
+                        _mm256_xor_si256(t11, sg), c1), b1));
+        _mm256_storeu_si256(y1, t00);
+        _mm256_storeu_si256(y1 + 1, t01);
+        _mm256_storeu_si256(y2, t10);
+        _mm256_storeu_si256(y2 + 1, t11);
+    }
+#elif defined __aarch64__
+    /* as ml_add_row() with the 32-bit products of both multipliers for
+     * the entries of the pivot row read once */
+    len_t l;
+    uint32x2_t mv1[ML/2], mv2[ML/2];
+    uint64x2_t bv[ML/2];
+    for (l = 0; l < ML/2; ++l) {
+        mv1[l] = vmovn_u64(vld1q_u64(m1 + 2*l));
+        mv2[l] = vmovn_u64(vld1q_u64(m2 + 2*l));
+        bv[l]  = vld1q_u64(big + 2*l);
+    }
+    for (j = 1; j < pl; ++j) {
+        uint64_t *y1 = dr1 + (unsigned long)pr[j] * ML;
+        uint64_t *y2 = dr2 + (unsigned long)pr[j] * ML;
+        const uint32_t *c = pc + (unsigned long)j * ML;
+        for (l = 0; l < ML/2; ++l) {
+            const uint32x2_t cv = vld1_u32(c + 2*l);
+            uint64x2_t t1 = vaddq_u64(vld1q_u64(y1 + 2*l),
+                    vmull_u32(mv1[l], cv));
+            uint64x2_t t2 = vaddq_u64(vld1q_u64(y2 + 2*l),
+                    vmull_u32(mv2[l], cv));
+            t1 = vsubq_u64(t1, vandq_u64(vcgeq_u64(t1, bv[l]), bv[l]));
+            t2 = vsubq_u64(t2, vandq_u64(vcgeq_u64(t2, bv[l]), bv[l]));
+            vst1q_u64(y1 + 2*l, t1);
+            vst1q_u64(y2 + 2*l, t2);
+        }
+    }
 #else
     ml_add_row(dr1, pr, pc, pl, m1, big);
     ml_add_row(dr2, pr, pc, pl, m2, big);

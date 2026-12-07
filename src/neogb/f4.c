@@ -1189,6 +1189,27 @@ static void process_redundant_elements(
                         << (j - j0);
                 }
 #endif
+#if defined(__AVX2__) && !defined(__AVX512F__)
+                const __m256i vn2 = _mm256_set1_epi32((int)ns);
+                const __m256i z2  = _mm256_setzero_si256();
+                for (; j + 8 <= j1; j += 8) {
+                    bits |= (uint64_t)(uint32_t)_mm256_movemask_ps(
+                            _mm256_castsi256_ps(_mm256_cmpeq_epi32(
+                                    _mm256_and_si256(_mm256_loadu_si256(
+                                            (const __m256i *)(bs->lm + j)),
+                                        vn2), z2))) << (j - j0);
+                }
+#elif defined(__aarch64__)
+                const uint32x4_t vn = vdupq_n_u32(ns);
+                const uint32x4_t z4 = vdupq_n_u32(0);
+                static const uint32_t wt[4] = {1, 2, 4, 8};
+                const uint32x4_t w  = vld1q_u32(wt);
+                for (; j + 4 <= j1; j += 4) {
+                    const uint32x4_t c = vceqq_u32(
+                            vandq_u32(vld1q_u32(bs->lm + j), vn), z4);
+                    bits |= (uint64_t)vaddvq_u32(vandq_u32(c, w)) << (j - j0);
+                }
+#endif
                 for (; j < j1; ++j) {
                     bits |= (uint64_t)((bs->lm[j] & ns) == 0) << (j - j0);
                 }

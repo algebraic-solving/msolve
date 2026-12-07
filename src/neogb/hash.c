@@ -507,7 +507,33 @@ static inline uint64_t exp_variable_mask(
         m |= (uint64_t)nz << ((i - 1) & 63);
     }
 #else
-    for (i = 1; i < evl; ++i) {
+    i = 1;
+#if defined(__AVX2__) && !defined(EXP32)
+    /* eight exponents at a time: the lanes which are zero, packed to bytes */
+    const __m128i zv = _mm_setzero_si128();
+    for (; i + 8 <= evl; i += 8) {
+        const __m128i v = _mm_loadu_si128((const __m128i *)(e + i));
+        uint32_t bits = ~(uint32_t)_mm_movemask_epi8(_mm_packs_epi16(
+                    _mm_cmpeq_epi16(v, zv), zv)) & 0xFFu;
+        if (ebl >= i && ebl < i + 8) {
+            bits &= ~(1u << (ebl - i));
+        }
+        m |= (uint64_t)bits << ((i - 1) & 63);
+    }
+#elif defined(__aarch64__) && !defined(EXP32)
+    /* eight exponents at a time, the bit of each lane by the weights */
+    static const uint16_t wt[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+    const uint16x8_t w = vld1q_u16(wt);
+    for (; i + 8 <= evl; i += 8) {
+        const uint16x8_t v = vld1q_u16(e + i);
+        uint32_t bits = vaddvq_u16(vandq_u16(vtstq_u16(v, v), w));
+        if (ebl >= i && ebl < i + 8) {
+            bits &= ~(1u << (ebl - i));
+        }
+        m |= (uint64_t)bits << ((i - 1) & 63);
+    }
+#endif
+    for (; i < evl; ++i) {
         if (e[i] != 0 && i != ebl) {
             m |= (uint64_t)1 << ((i - 1) & 63);
         }
@@ -541,6 +567,23 @@ static inline int exp_is_multiple(
     }
     return 1;
 #else
+#if defined(__AVX2__) && !defined(EXP32)
+    /* e[k] >= f[k] where the minimum of the two is f[k] */
+    for (; k + 16 <= evl; k += 16) {
+        const __m256i fv = _mm256_loadu_si256((const __m256i *)(f + k));
+        const __m256i mn = _mm256_min_epu16(
+                _mm256_loadu_si256((const __m256i *)(e + k)), fv);
+        if (_mm256_movemask_epi8(_mm256_cmpeq_epi16(mn, fv)) != -1) {
+            return 0;
+        }
+    }
+#elif defined(__aarch64__) && !defined(EXP32)
+    for (; k + 8 <= evl; k += 8) {
+        if (vmaxvq_u16(vcltq_u16(vld1q_u16(e + k), vld1q_u16(f + k))) != 0) {
+            return 0;
+        }
+    }
+#endif
     for (; k < evl; ++k) {
         if (e[k] < f[k]) {
             return 0;
@@ -578,7 +621,34 @@ static inline sdm_t generate_short_divmask(
       return res;
     }
 #endif
-    for (i = 0; i < ndv; ++i) {
+    i = 0;
+#if defined(__AVX2__) && !defined(EXP32)
+    if (ht->ebl == 0) {
+      /* the variables are the exponents a[1], ..., a[ndv]: eight at a
+       * time, 8 divides 32 */
+      for (; i + 8 <= ndv; i += 8) {
+        const __m256i av = _mm256_cvtepu16_epi32(
+                _mm_loadu_si128((const __m128i *)(a + 1 + i)));
+        const __m256i dv8 = _mm256_loadu_si256((const __m256i *)(ht->dm + i));
+        const __m256i ge = _mm256_cmpeq_epi32(_mm256_max_epu32(av, dv8), av);
+        res |= (int32_t)((uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(ge))
+                << (i & 31));
+      }
+    }
+#elif defined(__aarch64__) && !defined(EXP32)
+    if (ht->ebl == 0) {
+      /* the variables are the exponents a[1], ..., a[ndv]: four at a
+       * time, the bits of the lanes by the weights, 4 divides 32 */
+      static const uint32_t wt[4] = {1, 2, 4, 8};
+      const uint32x4_t w = vld1q_u32(wt);
+      for (; i + 4 <= ndv; i += 4) {
+        const uint32x4_t av = vmovl_u16(vld1_u16(a + 1 + i));
+        const uint32x4_t c  = vcgeq_u32(av, vld1q_u32(ht->dm + i));
+        res |= (int32_t)(vaddvq_u32(vandq_u32(c, w)) << (i & 31));
+      }
+    }
+#endif
+    for (; i < ndv; ++i) {
       if ((sdm_t)a[dv[i]] >= ht->dm[i]) {
         res |= (uint32_t)(1u) << (i % (CHAR_BIT * sizeof(sdm_t)));
       }

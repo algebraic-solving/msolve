@@ -3154,8 +3154,7 @@ int msolve_trace_qq(mpz_param_t *mpz_paramp,
   /* choose next_prime of some random number between 1<<30 and 1303905301 */
   /* (roughly, there are ~ 10**7 such primes) */
   prime = next_prime(rand() % (1303905301 - (1 << 30) + 1) + (1 << 30));
-  while (gens->field_char == 0 && (is_lucky_prime_ui(prime, bs_qq) || is_member(prime, (*binit_primes))
-                                   || coefficients_collide_ui(prime, bs_qq))) {
+  while (gens->field_char == 0 && (is_lucky_prime_ui(prime, bs_qq) || is_member(prime, (*binit_primes)))) {
     prime = next_prime(rand() % (1303905301 - (1 << 30) + 1) + (1 << 30));
   }
   primeinit = prime;
@@ -6920,8 +6919,7 @@ restart:
 
             uint32_t prime = next_prime(1<<30);
             prime = next_prime(rand() % (1303905301 - (1<<30) + 1) + (1<<30));
-            while(is_lucky_prime_ui(prime, bs_qq)
-                  || coefficients_collide_ui(prime, bs_qq)){
+            while(is_lucky_prime_ui(prime, bs_qq)){
                 prime = next_prime(rand() % (1303905301 - (1<<30) + 1) + (1<<30));
             }
 
@@ -7105,8 +7103,7 @@ restart:
 
             uint32_t prime = next_prime(1<<30);
             prime = next_prime(rand() % (1303905301 - (1<<30) + 1) + (1<<30));
-            while(is_lucky_prime_ui(prime, bs_qq)
-                  || coefficients_collide_ui(prime, bs_qq)){
+            while(is_lucky_prime_ui(prime, bs_qq)){
                 prime = next_prime(rand() % (1303905301 - (1<<30) + 1) + (1<<30));
             }
 

@@ -9,8 +9,7 @@ source test/diff/diff_source.sh
 # --random-seed 7: modulo these primes the input is kat8-qq-truncate. When
 # the first prime is one of them, the trace learned from it fails modulo
 # the other primes, which are seen as bad, while the primes of P agree
-# with it. The constant -3 is not a coefficient of the input, so that this
-# first prime is not rejected by coefficients_collide_ui().
+# with it.
 # Without -L, the bad primes end up outnumbering the good ones and the
 # computation restarts with another first prime. With -L 1, the matrix
 # lifted from the primes of P gave images which agreed with the trace, so

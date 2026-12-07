@@ -2879,8 +2879,7 @@ restart:
   uint64_t primeinit = 0;
 
   prime = gb_random_prime(pbits);
-  while(fc == 0 && (gb_is_unlucky_prime(prime, bs)
-                    || coefficients_collide_ui((uint32_t)prime, bs))){
+  while(fc == 0 && gb_is_unlucky_prime(prime, bs)){
     prime = gb_random_prime(pbits);
   }
 

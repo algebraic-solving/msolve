@@ -264,18 +264,25 @@ static inline deg_t pair_degree(
 
 /* bit i - b0 is set for each i = b0, ..., b1-1, b1 - b0 <= 64, where the
  * variable mask vm[i] meets bvm and k < mk[i], and where the variables of
- * vm[i] outside of bvm, whose complement is nbvm, are not at least two
- * with one of them among the variables ones: a kept pair whose lcm is the
- * lead monomial times a variable of ones divides the lcm of such a pair
- * properly */
+ * the monomial outside of the new lead monomial are not at least two with
+ * one of them among the variables ones: a kept pair whose lcm is the lead
+ * monomial times a variable of ones divides the lcm of such a pair
+ * properly. The variables are given exactly in two words, the variables
+ * below 64 in lo[i] and the others in hi[i], the complements of the ones of
+ * the new lead monomial are nlo and nhi, the variables ones are onl and
+ * onh */
 static inline uint64_t pair_candidates(
         const uint64_t * const vm,
         const len_t * const mk,
+        const uint64_t * const lo,
+        const uint64_t * const hi,
         const len_t b0,
         const len_t b1,
         const uint64_t bvm,
-        const uint64_t nbvm,
-        const uint64_t ones,
+        const uint64_t nlo,
+        const uint64_t nhi,
+        const uint64_t onl,
+        const uint64_t onh,
         const len_t k
         )
 {
@@ -283,24 +290,37 @@ static inline uint64_t pair_candidates(
     uint64_t bits = 0;
 #if defined(__AVX512F__) && defined(__AVX512VL__)
     const __m512i vb = _mm512_set1_epi64((long long)bvm);
-    const __m512i vn = _mm512_set1_epi64((long long)nbvm);
-    const __m512i vo = _mm512_set1_epi64((long long)ones);
+    const __m512i vnl = _mm512_set1_epi64((long long)nlo);
+    const __m512i vnh = _mm512_set1_epi64((long long)nhi);
+    const __m512i vol = _mm512_set1_epi64((long long)onl);
+    const __m512i voh = _mm512_set1_epi64((long long)onh);
     const __m256i vk = _mm256_set1_epi32((int)k);
     const __m512i one = _mm512_set1_epi64(1);
     for (; i + 8 <= b1; i += 8) {
         const __m512i v   = _mm512_loadu_si512((const void *)(vm + i));
         const __m256i m   = _mm256_loadu_si256((const __m256i *)(mk + i));
-        const __m512i t   = _mm512_and_si512(v, vn);
+        const __m512i tl  = _mm512_and_si512(
+                _mm512_loadu_si512((const void *)(lo + i)), vnl);
+        const __m512i th  = _mm512_and_si512(
+                _mm512_loadu_si512((const void *)(hi + i)), vnh);
         const __mmask8 a  = _mm512_test_epi64_mask(v, vb);
         const __mmask8 c  = _mm256_cmpgt_epu32_mask(m, vk);
-        const __mmask8 d  = _mm512_test_epi64_mask(t, vo)
-            & _mm512_test_epi64_mask(t, _mm512_sub_epi64(t, one));
+        const __mmask8 nl = _mm512_test_epi64_mask(tl, tl);
+        const __mmask8 nh = _mm512_test_epi64_mask(th, th);
+        const __mmask8 d  = (_mm512_test_epi64_mask(tl, vol)
+                | _mm512_test_epi64_mask(th, voh))
+            & (_mm512_test_epi64_mask(tl, _mm512_sub_epi64(tl, one))
+                | _mm512_test_epi64_mask(th, _mm512_sub_epi64(th, one))
+                | (nl & nh));
         bits |= (uint64_t)(a & c & ~d) << (i - b0);
     }
 #endif
     for (; i < b1; ++i) {
-        const uint64_t t = vm[i] & nbvm;
-        const int d = (t & ones) != 0 && (t & (t - 1)) != 0;
+        const uint64_t tl = lo[i] & nlo;
+        const uint64_t th = hi[i] & nhi;
+        const int d = ((tl & onl) != 0 || (th & onh) != 0)
+            && ((tl & (tl - 1)) != 0 || (th & (th - 1)) != 0
+                    || (tl != 0 && th != 0));
         bits |= (uint64_t)((vm[i] & bvm) != 0 && k < mk[i] && !d) << (i - b0);
     }
     return bits;
@@ -580,25 +600,41 @@ static void remove_pairs_by_new_elements(
                 const uint64_t w0  = tb >> 6;
                 uint64_t w;
                 len_t v;
+                const uint64_t * const p0 = planes + nv[0] + w0;
+#pragma omp simd
                 for (w = 0; w < nwt; ++w) {
-                    acc[w] = planes[nv[0] + w0 + w];
+                    acc[w] = p0[w];
                 }
                 for (v = 1; v < nnv; ++v) {
                     const uint64_t * const pl = planes + nv[v] + w0;
+#pragma omp simd
                     for (w = 0; w < nwt; ++w) {
                         acc[w] &= pl[w];
                     }
                 }
             }
-            uint64_t b0;
-            for (b0 = tb; b0 < ke; b0 += 64) {
+            /* the words of the tile that have a pair */
+            uint64_t wl[GM_TILE / 64];
+            uint64_t nwl = 0, wz;
+            if (nnv > 0) {
+                const uint64_t nwt = (ke - tb + 63) / 64;
+                uint64_t w;
+                for (w = 0; w < nwt; ++w) {
+                    wl[nwl] = w;
+                    nwl += acc[w] != 0;
+                }
+            } else {
+                nwl = (ke - tb + 63) / 64;
+                for (wz = 0; wz < nwl; ++wz) {
+                    wl[wz] = wz;
+                }
+            }
+            for (wz = 0; wz < nwl; ++wz) {
+                const uint64_t b0 = tb + 64 * wl[wz];
                 const uint64_t b1 = ke - b0 < 64 ? ke : b0 + 64;
                 uint64_t i, bits;
                 if (nnv > 0) {
-                    bits = acc[(b0 - tb) >> 6];
-                    if (bits == 0) {
-                        continue;
-                    }
+                    bits = acc[wl[wz]];
                     if (b1 - b0 < 64) {
                         bits &= ((uint64_t)1 << (b1 - b0)) - 1;
                     }
@@ -885,6 +921,9 @@ static void insert_and_update_spairs(
     const len_t ncd = nlv + npivs;
     uint64_t *cvm = (uint64_t *)malloc((uint64_t)ncd * sizeof(uint64_t));
     sdm_t *csdm   = (sdm_t *)malloc((uint64_t)ncd * sizeof(sdm_t));
+    /* the variables of the lead monomials exactly, below 64 and above */
+    uint64_t *clo = (uint64_t *)calloc((uint64_t)ncd + 8, sizeof(uint64_t));
+    uint64_t *chi = (uint64_t *)calloc((uint64_t)ncd + 8, sizeof(uint64_t));
     deg_t *ctd    = (deg_t *)malloc((uint64_t)ncd * sizeof(deg_t));
     exp_t *cev    = (exp_t *)malloc((uint64_t)ncd * evl * sizeof(exp_t));
     /* the pair of the k-th new element and the candidate at position i is
@@ -905,7 +944,7 @@ static void insert_and_update_spairs(
     }
     const len_t nb8 = 64 * ((evl + 63) / 64);
     /* the variable masks hold one bit for each variable */
-    const int exact_vm = evl <= 64;
+    const int exact_vm = evl <= 128;
     uint8_t *cev8   = NULL;
     if (emax < 256 && st->nev == 0) {
         cev8 = (uint8_t *)calloc((uint64_t)ncd * nb8, sizeof(uint8_t));
@@ -925,6 +964,18 @@ static void insert_and_update_spairs(
         csdm[i] = bht->hd[lm].sdm;
         ctd[i]  = total_degree(bht->ev[lm], bht);
         memcpy(cev + (uint64_t)i * evl, bht->ev[lm], (uint64_t)evl * sizeof(exp_t));
+        if (exact_vm) {
+            const exp_t * const e = bht->ev[lm];
+            for (len_t v = 1; v < evl; ++v) {
+                if (e[v] != 0 && v != bht->ebl) {
+                    if (v < 64) {
+                        clo[i] |= (uint64_t)1 << v;
+                    } else {
+                        chi[i] |= (uint64_t)1 << (v - 64);
+                    }
+                }
+            }
+        }
     }
 
     /* Generate the new pairs of each new element and apply the
@@ -942,7 +993,8 @@ static void insert_and_update_spairs(
     /* the variables of the kept pairs of one variable and the number of
      * the pairs which are formed for each new element, the pairs of an
      * element are stored from off[k] on */
-    uint64_t *onesk = (uint64_t *)calloc((uint64_t)npivs + 1, sizeof(uint64_t));
+    uint64_t *onlk = (uint64_t *)calloc((uint64_t)npivs + 1, sizeof(uint64_t));
+    uint64_t *onhk = (uint64_t *)calloc((uint64_t)npivs + 1, sizeof(uint64_t));
     len_t *cntk     = (len_t *)calloc((uint64_t)npivs + 1, sizeof(len_t));
 #pragma omp parallel for num_threads(nthrds) private(k) schedule(dynamic, 16)
     for (k = 0; k < npivs; ++k) {
@@ -953,7 +1005,8 @@ static void insert_and_update_spairs(
         const uint8_t * const eb8 = cev8 != NULL
             ? cev8 + (uint64_t)nc * nb8 : NULL;
         len_t c0;
-        uint64_t ones = 0;
+        uint64_t onl = 0, onh = 0;
+        const uint64_t blo = clo[nc], bhi = chi[nc];
         /* the variables x such that the lcm of the lead monomial and the
          * one of an older element is the lead monomial times x: of the
          * pairs whose lcm has x and another variable outside of the lead
@@ -961,30 +1014,35 @@ static void insert_and_update_spairs(
          * theirs properly. Needs one bit for each variable. */
         if (exact_vm && st->nev == 0) {
             for (c0 = 0; c0 < nc; c0 += 64) {
-                uint64_t bits = pair_candidates(cvm, cmby, c0,
-                        nc - c0 < 64 ? nc : c0 + 64, bvm, 0, 0, k);
+                uint64_t bits = pair_candidates(cvm, cmby, clo, chi, c0,
+                        nc - c0 < 64 ? nc : c0 + 64, bvm, 0, 0, 0, 0, k);
                 while (bits != 0) {
                     const len_t j = c0 + (len_t)__builtin_ctzll(bits);
                     bits &= bits - 1;
-                    const uint64_t c = cvm[j] & ~bvm;
-                    if (c == 0 || (c & (c - 1)) != 0 || (c & ones) != 0) {
+                    const uint64_t cl = clo[j] & ~blo;
+                    const uint64_t ch = chi[j] & ~bhi;
+                    if (__builtin_popcountll(cl) + __builtin_popcountll(ch)
+                            != 1 || (cl & onl) != 0 || (ch & onh) != 0) {
                         continue;
                     }
                     const deg_t gdeg = eb8 != NULL
                         ? gcd_degree_8(cev8 + (uint64_t)j * nb8, eb8, nb8)
                         : gcd_degree(cev + (uint64_t)j * evl, eb, bht);
                     if (gdeg != 0 && ctd[j] + bdeg - gdeg == bdeg + 1) {
-                        ones |= c;
+                        onl |= cl;
+                        onh |= ch;
                     }
                 }
             }
         }
         len_t nf = 0;
         for (c0 = 0; c0 < nc; c0 += 64) {
-            nf += (len_t)__builtin_popcountll(pair_candidates(cvm, cmby, c0,
-                        nc - c0 < 64 ? nc : c0 + 64, bvm, ~bvm, ones, k));
+            nf += (len_t)__builtin_popcountll(pair_candidates(cvm, cmby,
+                        clo, chi, c0, nc - c0 < 64 ? nc : c0 + 64, bvm,
+                        ~blo, ~bhi, onl, onh, k));
         }
-        onesk[k] = ones;
+        onlk[k]  = onl;
+        onhk[k]  = onh;
         cntk[k]  = nf;
     }
     off[0] = 0;
@@ -1046,12 +1104,13 @@ static void insert_and_update_spairs(
             ? cev8 + (uint64_t)nc * nb8 : NULL;
         len_t nf = 0;
         len_t c0;
-        const uint64_t ones = onesk[k];
+        const uint64_t onl = onlk[k], onh = onhk[k];
+        const uint64_t blo = clo[nc], bhi = chi[nc];
         for (c0 = 0; c0 < nc; c0 += 64) {
         /* the pairs with redundant elements and the pairs of coprime lead
          * terms, i.e. of disjoint variable masks, are not formed */
-        uint64_t bits = pair_candidates(cvm, cmby, c0,
-                nc - c0 < 64 ? nc : c0 + 64, bvm, ~bvm, ones, k);
+        uint64_t bits = pair_candidates(cvm, cmby, clo, chi, c0,
+                nc - c0 < 64 ? nc : c0 + 64, bvm, ~blo, ~bhi, onl, onh, k);
         while (bits != 0) {
             /* the exponents of the lcm are only computed for the pairs
              * that are not removed by an lcm of lower degree, the short
@@ -1269,7 +1328,10 @@ static void insert_and_update_spairs(
     free(hstamp);
     free(cnt);
     }
-    free(onesk);
+    free(onlk);
+    free(onhk);
+    free(clo);
+    free(chi);
 
     /* Gebauer-Moeller: check old pairs, see
      * remove_pairs_by_new_elements() */

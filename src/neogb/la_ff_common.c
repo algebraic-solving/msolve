@@ -155,13 +155,25 @@ static inline uint64_t LA_FF(shoup_pinv)(
 
 /* Returns 1 if the entries of the interleaved rows are kept in [0,2p)
  * instead of [0,p), see LA_FF(reduce_dense_rows_by_known_pivots): this
- * needs 4p <= 2^32, i.e. p < 2^30. */
+ * needs 4p <= 2^32, i.e. p < 2^30, for the borrow of a difference to be
+ * told from the entries by taking the minimum with the sum. Returns 2 for
+ * the primes up to 2^31 if the borrow is found by an unsigned comparison
+ * of the entry and the product, which AVX-512, NEON and the scalar code
+ * have (AVX2 has not, there the comparison costs as much as the reduction
+ * of the products), the entries are in [0,2p) as for 1. */
 static inline int LA_FF(acc_lazy)(
         const uint64_t fc
         )
 {
 #if defined LA_ACC_REDUCED
-    return fc < ((uint64_t)1 << 30);
+    if (fc < ((uint64_t)1 << 30)) {
+        return 1;
+    }
+#if defined HAVE_AVX512_F || !defined HAVE_AVX2
+    return 2;
+#else
+    return 0;
+#endif
 #else
     (void)fc;
     return 0;
@@ -423,6 +435,14 @@ static inline void LA_FF(submul_interleaved_rows)(
             __m512i prodv     = _mm512_sub_epi32(
                     _mm512_mullo_epi32(mulv[r], cfv),
                     _mm512_mullo_epi32(qv, pv));
+            if (lazy == 2) {
+                /* the borrow of the difference by a comparison */
+                const __m512i t0  = _mm512_loadu_si512((void *)(t+16*r));
+                const __m512i tv  = _mm512_sub_epi32(t0, prodv);
+                _mm512_storeu_si512((void *)(t+16*r), _mm512_mask_add_epi32(
+                            tv, _mm512_cmplt_epu32_mask(t0, prodv), tv, ptv));
+                continue;
+            }
             if (!lazy) {
                 prodv = _mm512_min_epu32(prodv, _mm512_sub_epi32(prodv, pv));
             }
@@ -475,6 +495,13 @@ static inline void LA_FF(submul_interleaved_rows)(
             const uint32x4_t qv = vreinterpretq_u32_s32(vqdmulhq_s32(
                         mpv[r], vreinterpretq_s32_u32(cfv)));
             uint32x4_t prodv    = vmlsq_u32(vmulq_u32(mulv[r], cfv), qv, pv);
+            if (lazy == 2) {
+                /* the borrow of the difference by a comparison */
+                const uint32x4_t t0 = vld1q_u32(t+4*r);
+                vst1q_u32(t+4*r, vaddq_u32(vsubq_u32(t0, prodv),
+                            vandq_u32(vcltq_u32(t0, prodv), ptv)));
+                continue;
+            }
             if (!lazy) {
                 prodv = vminq_u32(prodv, vsubq_u32(prodv, pv));
             }
@@ -699,11 +726,12 @@ static inline void LA_FF(submul_interleaved_rows)(
  * LA_ACC_REDUCED they are kept in [0,p): with s = LA_MP_SHIFT,
  * m' = floor(m*2^s/p) and q = floor(m'*c/2^s) we get m*c - q*p in [0,2p),
  * see V. Shoup, NTL, which is reduced to [0,p) before it is subtracted.
- * If p < 2^30 (LA_FF(acc_lazy)), the entries are kept in [0,2p) instead:
+ * With LA_FF(acc_lazy) the entries are kept in [0,2p) instead:
  * m*c - q*p is subtracted without that reduction and a borrow is
- * corrected by adding 2p, this needs 4p <= 2^32. The multipliers are
- * reduced to [0,p) when their column is reached, as they are without
- * LA_ACC_REDUCED. */
+ * corrected by adding 2p, found as t < m*c where that is one comparison,
+ * else by the minimum of t - m*c and t - m*c + 2p, which needs 4p <= 2^32.
+ * The multipliers are reduced to [0,p) when their column is reached, as
+ * they are without LA_ACC_REDUCED. */
 static void LA_FF(reduce_dense_rows_by_known_pivots)(
         LA_ACC_T *dr,
         LA_CF_T **drs,
@@ -753,7 +781,9 @@ static void LA_FF(reduce_dense_rows_by_known_pivots)(
         const LA_CF_T * const cfs = mcf[piv[COEFFS]];
         const len_t len         = piv[LENGTH];
         const hm_t * const ds   = piv + OFFSET;
-        if (lazy) {
+        if (lazy == 2) {
+            LA_FF(submul_interleaved_rows)(dr, d, cfs, ds, len, fc, pinv, 2);
+        } else if (lazy) {
             LA_FF(submul_interleaved_rows)(dr, d, cfs, ds, len, fc, pinv, 1);
         } else {
             LA_FF(submul_interleaved_rows)(dr, d, cfs, ds, len, fc, pinv, 0);
@@ -1353,7 +1383,10 @@ static len_t LA_FF(probabilistic_reduce_block)(
                         } while (c == 0);
                         mc[j] = (LA_ACC_T)c;
                     }
-                    if (lazy) {
+                    if (lazy == 2) {
+                        LA_FF(submul_interleaved_rows)(
+                                dm, mc, cfs, ds, len, fc, pinv, 2);
+                    } else if (lazy) {
                         LA_FF(submul_interleaved_rows)(
                                 dm, mc, cfs, ds, len, fc, pinv, 1);
                     } else {

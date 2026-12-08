@@ -2339,6 +2339,8 @@ static void sg_band_reduce16(
 #endif
 /* the least rows of a band reduced in one with 32-bit entries */
 #define SG_BAND32_MIN (SG_BAND32 > SG_BAND ? SG_BAND + 1 : 2)
+/* the rows to be reduced per thread of a chunk, see sg_round() */
+#define SG_CHUNK 4
 
 /* As sg_band_reduce() for up to SG_BAND32 rows over a prime field below
  * 2^31 with 32-bit entries, a pivot row is applied to all rows of the band
@@ -2751,6 +2753,138 @@ static int sg_reduce_by_reducers(
     free(ppos);
     free(tbr);
     return 1;
+}
+
+/* The buffers of the threads of sg_prereduce_rows(): a dense row, zero
+ * between the calls, and the columns and values of the remainder. */
+typedef struct sg_pre_t sg_pre_t;
+struct sg_pre_t
+{
+    int nthr;
+    uint64_t **dr;
+    hm_t **ncol;
+    cf32_t **nval;
+};
+
+static void sg_pre_init(
+        sg_pre_t *pb,
+        const int nthrds
+        )
+{
+    int t;
+    pb->nthr = nthrds;
+    pb->dr   = (uint64_t **)calloc((unsigned long)nthrds, sizeof(uint64_t *));
+    pb->ncol = (hm_t **)calloc((unsigned long)nthrds, sizeof(hm_t *));
+    pb->nval = (cf32_t **)calloc((unsigned long)nthrds, sizeof(cf32_t *));
+    (void)t;
+}
+
+static void sg_pre_free(
+        sg_pre_t *pb
+        )
+{
+    int t;
+    for (t = 0; t < pb->nthr; ++t) {
+        free(pb->dr[t]);
+        free(pb->ncol[t]);
+        free(pb->nval[t]);
+    }
+    free(pb->dr);
+    free(pb->ncol);
+    free(pb->nval);
+}
+
+/* Reduces the rows rows[list[0]], ..., rows[list[nt-1]] in parallel, each
+ * on a dense row of a thread, by the pivots pivr[k], pivv[k] (the lead
+ * column k, the first term of a pivot row has the coefficient 1), which
+ * all lie before the rows in the order of the round. A row is reduced to its
+ * remainder modulo the pivots, which is unique: the pivots have different
+ * lead columns, and the remainder has no entry in one of them. The pivots
+ * found later, which the rows after them in the order of the round have to
+ * be reduced by as well, are applied by the reduction one row after the
+ * other. A row is reduced from its remainder if it has one, which the new
+ * one replaces. Returns the multiply-adds. */
+static uint64_t sg_prereduce_rows(
+        sg_row_t *rows,
+        const len_t * const list,
+        const len_t nt,
+        hm_t * const * const pivr,
+        cf32_t * const * const pivv,
+        const len_t nc,
+        const uint64_t p,
+        const uint64_t big,
+        const int small,
+        uint8_t *used,
+        const uint64_t limit,
+        sg_pre_t *pb,
+        const int nthrds
+        )
+{
+    const uint64_t bm = barrett_multiplier(p);
+    volatile uint64_t done = 0;
+#pragma omp parallel num_threads(nthrds)
+    {
+    const int tn = omp_get_thread_num();
+    if (pb->dr[tn] == NULL) {
+        pb->dr[tn]   = (uint64_t *)calloc((unsigned long)nc, sizeof(uint64_t));
+        pb->ncol[tn] = (hm_t *)malloc((unsigned long)(nc + 1) * sizeof(hm_t));
+        pb->nval[tn] = (cf32_t *)malloc((unsigned long)(nc + 1) * sizeof(cf32_t));
+    }
+    uint64_t * const dr  = pb->dr[tn];
+    hm_t * const ncol    = pb->ncol[tn];
+    cf32_t * const nval  = pb->nval[tn];
+    len_t t, j, k;
+#pragma omp for schedule(dynamic, 1)
+    for (t = 0; t < nt; ++t) {
+        if (done > limit) {
+            continue;
+        }
+        sg_row_t * const row = rows + list[t];
+        const hm_t * const rh   = row->pr != NULL ? row->pr : row->r;
+        const cf32_t * const rc = row->pr != NULL ? row->pv : row->cf;
+        const len_t len = rh[LENGTH];
+        const hm_t lr   = len > 0 ? rh[OFFSET] : nc;
+        for (j = 0; j < len; ++j) {
+            dr[rh[OFFSET+j]] = rc[j];
+        }
+        len_t nl = 0;
+        uint64_t subs = 0;
+        for (k = lr; k < nc; ++k) {
+            if (dr[k] == 0) {
+                continue;
+            }
+            const uint64_t v = sg_mod(dr[k], p, bm);
+            dr[k] = 0;
+            if (v == 0) {
+                continue;
+            }
+            if (pivr[k] == NULL) {
+                ncol[nl] = k;
+                nval[nl++] = (cf32_t)v;
+                continue;
+            }
+            const len_t pl = pivr[k][LENGTH];
+            sg_sub_row(dr, pivr[k] + OFFSET, pivv[k], pl, p - v, big, small, NULL);
+            if (used != NULL) {
+                used[k] = 1;
+            }
+            subs += pl;
+        }
+        hm_t *h   = (hm_t *)malloc((unsigned long)(nl + OFFSET) * sizeof(hm_t));
+        cf32_t *c = (cf32_t *)malloc((unsigned long)(nl + 1) * sizeof(cf32_t));
+        memcpy(h + OFFSET, ncol, (unsigned long)nl * sizeof(hm_t));
+        memcpy(c, nval, (unsigned long)nl * sizeof(cf32_t));
+        h[LENGTH]  = nl;
+        h[PRELOOP] = nl % UNROLL;
+        free(row->pr);
+        free(row->pv);
+        row->pr = h;
+        row->pv = c;
+#pragma omp atomic
+        done += subs;
+    }
+    }
+    return done;
 }
 
 /* one round: returns the number of new elements, -1 if the basis holds a
@@ -3188,10 +3322,44 @@ static int64_t sg_round(
     const int byred = !w64
         && sg_reduce_by_reducers(rows, nr, nc, p, big, small, gx, used, wmax,
                 &sg->nsubs, md->nthrds);
+    /* the rows to be reduced are reduced in chunks by the pivots found
+     * before the chunk, in parallel, see sg_prereduce_rows(): the reduction
+     * one row after the other is left to apply the pivots of the chunk */
+    const int chunkpar = md->nthrds > 1 && gx == NULL && !w64 && p > 2
+        && p < ((uint64_t)1 << 31) && !tests;
+    const len_t chunk_rows = (len_t)(SG_CHUNK * md->nthrds);
+    len_t *clist = chunkpar
+        ? (len_t *)malloc((unsigned long)chunk_rows * sizeof(len_t)) : NULL;
+    sg_pre_t pre;
+    int pre_ready = 0;
+    len_t chunk_end = 0;
     for (i = 0; i < nr; ++i) {
         if (sg->nsubs > wmax) {
             stopped = 1;
             break;
+        }
+        if (chunkpar && i >= chunk_end) {
+            len_t nlst = 0, l = i;
+            while (l < nr && nlst < chunk_rows) {
+                const sg_row_t * const x = rows + l;
+                if (x->r != NULL && x->reducer == 0
+                        && (x->pr == NULL || x->pr[LENGTH] > 0)
+                        && (bres_n == NULL || bres_n[l] == SG_NONE)) {
+                    clist[nlst++] = l;
+                }
+                ++l;
+            }
+            chunk_end = l;
+            if (nlst >= 2 * (len_t)md->nthrds) {
+                if (!pre_ready) {
+                    sg_pre_init(&pre, md->nthrds);
+                    pre_ready = 1;
+                }
+                sg->nsubs += sg_prereduce_rows(rows, clist, nlst, pc, pcf, nc,
+                        p, big, small, used,
+                        wmax > sg->nsubs ? wmax - sg->nsubs : 0, &pre,
+                        md->nthrds);
+            }
         }
         sg_row_t *row = rows + i;
         hm_t *r = row->r;
@@ -3255,7 +3423,8 @@ static int64_t sg_round(
                     break;
                 }
                 if (x->pr != NULL && x->pr[LENGTH] == 0) {
-                    break;
+                    /* it reduces to zero by itself */
+                    continue;
                 }
                 if (x->ix == rows[l-1].ix && x->sm == rows[l-1].sm) {
                     continue;
@@ -3542,6 +3711,10 @@ static int64_t sg_round(
         row->r = NULL;
     }
 
+    if (pre_ready) {
+        sg_pre_free(&pre);
+    }
+    free(clist);
     if (stopped) {
         /* the run hands over, the new elements are not used */
         for (i = 0; i < nn; ++i) {

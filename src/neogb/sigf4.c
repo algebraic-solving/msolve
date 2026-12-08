@@ -65,6 +65,14 @@
 #define SG_EARLY        2     /* gap between signature and lead degree */
 #define SG_GAP          4
 #define SG_EARLY_ROUND  25    /* least new elements of the early round */
+/* with up to SG_EARLY_THREADS threads a round has to make this many new
+ * elements to be the early round: the few zero reductions of a small round
+ * do not show those of the later rounds, where F4 has many more than the
+ * signature-based run (eco-n, rab-eco-n), and the rounds of the signature-
+ * based F4 have less parallelism than its linear algebra, which pays
+ * for more threads */
+#define SG_EARLY_ROUND_FEW 100
+#define SG_EARLY_THREADS   4
 /* the early round hands over for fewer zero reductions than this
  * percentage of its new elements, see sg_hand_over() */
 #define SG_EARLY_ZERO        25
@@ -3687,14 +3695,16 @@ static int sg_hand_over(
         /* the signature-based F4 is not to hand over */
         return 0;
     }
-    if (nn > 0 && sg->early_done == 0 && gap >= SG_EARLY) {
+    const len_t early_min = md->nthrds <= SG_EARLY_THREADS
+        ? SG_EARLY_ROUND_FEW : SG_EARLY_ROUND;
+    if (nn >= early_min && sg->early_done == 0 && gap >= SG_EARLY) {
         sg->early_done = 1;
         /* when a trace is learned, the signature-based run hands over
          * for more zero reductions: the time of a run handing over late
          * is lost, while F4 applies its trace about as fast */
         const uint64_t ez = md->trace_level == LEARN_TRACER
             ? SG_EARLY_ZERO_LEARN : SG_EARLY_ZERO;
-        if (nn >= SG_EARLY_ROUND && (100 * (uint64_t)sg->nzero < ez * nn
+        if (nn >= early_min && (100 * (uint64_t)sg->nzero < ez * nn
                     || 10 * sg->ndiv > 6 * nn)) {
             why = "early round";
         }

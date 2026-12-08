@@ -117,6 +117,12 @@
 #endif
 #endif
 
+/* Fewest rows to be reduced for which the rows are reduced in groups with one
+ * thread, and fewest rows of a group which is reduced as such (the cost of a
+ * group does not depend on its number of rows). */
+#define LA_GRP_MIN_ROWS 4
+#define LA_GRP_MIN_FILL 4
+
 /* Number of rows reduced together by the known pivots when reducing nrl
  * rows with nthrds threads. The rows of a group are interleaved with
  * LA_NR rows, so a group with fewer rows costs as much as a full one.
@@ -131,6 +137,17 @@ static inline len_t LA_FF(rows_per_group)(
         const int32_t nthrds
         )
 {
+    /* With one thread there is no balancing to do: a group pays from a few
+     * rows on, since the rows of a group share most of their pivots (the
+     * trace of a computation over the rationals applied at a prime has
+     * matrices of a few dozen rows to be reduced by tens of thousands of
+     * pivots) and a pivot is applied to the whole group with one vector
+     * operation per term, while the rows on their own take one scattered
+     * update per term and row. The last group of a matrix is reduced as
+     * a group only if it has LA_GRP_MIN_FILL rows, see the callers. */
+    if (nthrds <= 1) {
+        return (uint64_t)nrl >= LA_GRP_MIN_ROWS ? LA_NR : 0;
+    }
 #if defined LA_ACC_MONT && LA_NR > 16
     return (uint64_t)nrl >= 2 * (uint64_t)nthrds * 16 ? LA_NR : 0;
 #else
@@ -1909,7 +1926,7 @@ static void LA_FF(exact_sparse_reduced_echelon_form)(
         len_t grp[LA_NR];
         len_t ng        = 0;
         LA_ACC_T *dm    = NULL;
-        if (multi_rows) {
+        if (multi_rows && (nthrds > 1 || ge - gs >= LA_GRP_MIN_FILL)) {
             sc  = ncols;
             for (i = gs; i < ge; ++i) {
                 const hm_t * const r = upivs[i];

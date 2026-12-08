@@ -29,10 +29,10 @@ ps_t *initialize_pairset(
         void
         )
 {
-    ps_t *ps  = (ps_t *)malloc(sizeof(ps_t));
+    ps_t *ps  = (ps_t *)gb_malloc(sizeof(ps_t));
     ps->ld  = 0;
     ps->sz  = 192;
-    ps->p = (spair_t *)calloc((unsigned long)ps->sz, sizeof(spair_t));
+    ps->p = (spair_t *)gb_calloc((unsigned long)ps->sz, sizeof(spair_t));
     return ps;
 }
 
@@ -43,7 +43,7 @@ static inline void check_enlarge_pairset(
 {
     if (ps->ld+added >= ps->sz) {
         ps->sz  = ps->sz*2 > ps->ld+added ? ps->sz*2 : ps->ld+added;
-        ps->p   = realloc(ps->p, (unsigned long)ps->sz * sizeof(spair_t));
+        ps->p   = gb_realloc(ps->p, (unsigned long)ps->sz * sizeof(spair_t));
         memset(ps->p+ps->ld, 0,
                 (unsigned long)(ps->sz-ps->ld) * sizeof(spair_t));
     }
@@ -513,9 +513,9 @@ static void insert_and_update_spairs(
 
     /* data of the new elements: the maximal degree up to the k-th one
      * and if it marks old elements as redundant */
-    hm_t *nch     = (hm_t *)malloc((uint64_t)npivs * sizeof(hm_t));
-    deg_t *ndeg   = (deg_t *)malloc((uint64_t)npivs * sizeof(deg_t));
-    int *marks    = (int *)malloc((uint64_t)npivs * sizeof(int));
+    hm_t *nch     = (hm_t *)gb_malloc((uint64_t)npivs * sizeof(hm_t));
+    deg_t *ndeg   = (deg_t *)gb_malloc((uint64_t)npivs * sizeof(deg_t));
+    int *marks    = (int *)gb_malloc((uint64_t)npivs * sizeof(int));
     for (k = 0; k < npivs; ++k) {
         nch[k]    = bs->hm[bl+k][OFFSET];
         ndeg[k]   = bs->hm[bl+k][DEG];
@@ -525,7 +525,7 @@ static void insert_and_update_spairs(
 
     /* 1 + the index of the new element marking an old one as redundant
      * first, 0 if it is already redundant, npivs + 1 if it stays */
-    len_t *mby  = (len_t *)malloc((uint64_t)bl * sizeof(len_t));
+    len_t *mby  = (len_t *)gb_malloc((uint64_t)bl * sizeof(len_t));
 #pragma omp parallel for num_threads(nthrds) private(i)
     for (i = 0; i < bl; ++i) {
         mby[i] = bs->red[i] != 0 ? 0 : npivs + 1;
@@ -555,7 +555,7 @@ static void insert_and_update_spairs(
      * after the other: the input generators or the new elements of a
      * round whose lead monomials have different degrees. nby is as mby
      * for the new elements. */
-    len_t *nby  = (len_t *)malloc((uint64_t)npivs * sizeof(len_t));
+    len_t *nby  = (len_t *)gb_malloc((uint64_t)npivs * sizeof(len_t));
 #pragma omp parallel for num_threads(nthrds) private(k) \
     reduction(+:nred) schedule(dynamic, 64)
     for (k = 0; k < npivs; ++k) {
@@ -587,7 +587,7 @@ static void insert_and_update_spairs(
     for (i = 0; i < bl; ++i) {
         nlv += mby[i] != 0;
     }
-    len_t *cand = (len_t *)malloc((uint64_t)(nlv + npivs) * sizeof(len_t));
+    len_t *cand = (len_t *)gb_malloc((uint64_t)(nlv + npivs) * sizeof(len_t));
     nlv = 0;
     for (i = 0; i < bl; ++i) {
         if (mby[i] != 0) {
@@ -598,7 +598,7 @@ static void insert_and_update_spairs(
         cand[nlv+k] = bl + k;
     }
     /* position of the pairs of the k-th new element */
-    uint64_t *off = (uint64_t *)malloc((uint64_t)(npivs+1) * sizeof(uint64_t));
+    uint64_t *off = (uint64_t *)gb_malloc((uint64_t)(npivs+1) * sizeof(uint64_t));
     off[0] = 0;
     for (k = 0; k < npivs; ++k) {
         off[k+1]  = off[k] + nlv + k;
@@ -606,7 +606,7 @@ static void insert_and_update_spairs(
     const uint64_t np = off[npivs];
 
     /* variable masks of the lead monomials */
-    uint64_t *vm  = (uint64_t *)malloc((uint64_t)(bl + npivs) * sizeof(uint64_t));
+    uint64_t *vm  = (uint64_t *)gb_malloc((uint64_t)(bl + npivs) * sizeof(uint64_t));
 #pragma omp parallel for num_threads(nthrds) private(i)
     for (i = 0; i < bl + npivs; ++i) {
         vm[i] = variable_mask(bht->ev[bs->hm[i][OFFSET]], bht);
@@ -615,15 +615,15 @@ static void insert_and_update_spairs(
     /* the data of the lead monomials of the candidates side by side, the
      * candidate loop below reads them for each new element */
     const len_t ncd = nlv + npivs;
-    uint64_t *cvm = (uint64_t *)malloc((uint64_t)ncd * sizeof(uint64_t));
-    sdm_t *csdm   = (sdm_t *)malloc((uint64_t)ncd * sizeof(sdm_t));
-    deg_t *ctd    = (deg_t *)malloc((uint64_t)ncd * sizeof(deg_t));
-    exp_t *cev    = (exp_t *)malloc((uint64_t)ncd * evl * sizeof(exp_t));
+    uint64_t *cvm = (uint64_t *)gb_malloc((uint64_t)ncd * sizeof(uint64_t));
+    sdm_t *csdm   = (sdm_t *)gb_malloc((uint64_t)ncd * sizeof(sdm_t));
+    deg_t *ctd    = (deg_t *)gb_malloc((uint64_t)ncd * sizeof(deg_t));
+    exp_t *cev    = (exp_t *)gb_malloc((uint64_t)ncd * evl * sizeof(exp_t));
     /* the pair of the k-th new element and the candidate at position i is
      * useless iff k >= cmby[i] */
-    len_t *cmby   = (len_t *)malloc((uint64_t)ncd * sizeof(len_t));
+    len_t *cmby   = (len_t *)gb_malloc((uint64_t)ncd * sizeof(len_t));
     /* the number of the remaining new pairs of the k-th new element */
-    len_t *nkp    = (len_t *)calloc((uint64_t)npivs, sizeof(len_t));
+    len_t *nkp    = (len_t *)gb_calloc((uint64_t)npivs, sizeof(len_t));
     /* where all exponents of the variables are below 256 they are also
      * stored in bytes for gcd_degree_8(), the degree lanes being zero */
     exp_t emax = 0;
@@ -638,7 +638,7 @@ static void insert_and_update_spairs(
     const len_t nb8 = 64 * ((evl + 63) / 64);
     uint8_t *cev8   = NULL;
     if (emax < 256 && st->nev == 0) {
-        cev8 = (uint8_t *)calloc((uint64_t)ncd * nb8, sizeof(uint8_t));
+        cev8 = (uint8_t *)gb_calloc((uint64_t)ncd * nb8, sizeof(uint8_t));
     }
 #pragma omp parallel for num_threads(nthrds) private(i)
     for (i = 0; i < ncd; ++i) {
@@ -669,27 +669,27 @@ static void insert_and_update_spairs(
      * of the hash table. Only the pairs which are not removed by the
      * redundancy of their older element or by the product criterion are
      * formed, cps holds the position of their older element in cand. */
-    spair_t *pp = (spair_t *)malloc((np + 1) * sizeof(spair_t));
+    spair_t *pp = (spair_t *)gb_malloc((np + 1) * sizeof(spair_t));
     const len_t nmax  = nlv + npivs;
 #pragma omp parallel num_threads(nthrds) private(i, k)
     {
-    exp_t *e      = (exp_t *)calloc((uint64_t)nmax * evl + 8, sizeof(exp_t));
-    exp_t **ev    = (exp_t **)malloc((uint64_t)nmax * sizeof(exp_t *));
-    hd_t *hd      = (hd_t *)calloc((uint64_t)nmax, sizeof(hd_t));
-    len_t *srt    = (len_t *)malloc((uint64_t)nmax * sizeof(len_t));
-    sdm_t *dsdm   = (sdm_t *)malloc((uint64_t)nmax * sizeof(sdm_t));
+    exp_t *e      = (exp_t *)gb_calloc((uint64_t)nmax * evl + 8, sizeof(exp_t));
+    exp_t **ev    = (exp_t **)gb_malloc((uint64_t)nmax * sizeof(exp_t *));
+    hd_t *hd      = (hd_t *)gb_calloc((uint64_t)nmax, sizeof(hd_t));
+    len_t *srt    = (len_t *)gb_malloc((uint64_t)nmax * sizeof(len_t));
+    sdm_t *dsdm   = (sdm_t *)gb_malloc((uint64_t)nmax * sizeof(sdm_t));
     /* the lcm of the pair of a remaining older element g and the new
      * element n divides the lcm of the pair of h and n iff g has at most
      * the exponents of h in the variables where its exponent is larger than
      * the one of n, these exponents are stored in dx and dp in the range
      * given by doff, the mask of these variables in dm */
-    uint64_t *dm  = (uint64_t *)malloc((uint64_t)nmax * sizeof(uint64_t));
-    len_t *doff   = (len_t *)malloc((uint64_t)(nmax + 1) * sizeof(len_t));
+    uint64_t *dm  = (uint64_t *)gb_malloc((uint64_t)nmax * sizeof(uint64_t));
+    len_t *doff   = (len_t *)gb_malloc((uint64_t)(nmax + 1) * sizeof(len_t));
     len_t dxsz    = nmax;
-    exp_t *dx     = (exp_t *)malloc((uint64_t)dxsz * sizeof(exp_t));
-    len_t *dp     = (len_t *)malloc((uint64_t)dxsz * sizeof(len_t));
-    spair_t *sp   = (spair_t *)malloc((uint64_t)nmax * sizeof(spair_t));
-    len_t *cps    = (len_t *)malloc((uint64_t)nmax * sizeof(len_t));
+    exp_t *dx     = (exp_t *)gb_malloc((uint64_t)dxsz * sizeof(exp_t));
+    len_t *dp     = (len_t *)gb_malloc((uint64_t)dxsz * sizeof(len_t));
+    spair_t *sp   = (spair_t *)gb_malloc((uint64_t)nmax * sizeof(spair_t));
+    len_t *cps    = (len_t *)gb_malloc((uint64_t)nmax * sizeof(len_t));
     len_t *cnt    = NULL;
     deg_t ccap    = 0;
     ht_t lht      = *bht;
@@ -757,7 +757,7 @@ static void insert_and_update_spairs(
          * their lcms, cnt[d] is the end of the bucket of degree d */
         if (dmax + 2 > ccap) {
             ccap  = dmax + 2;
-            cnt   = realloc(cnt, (uint64_t)ccap * sizeof(len_t));
+            cnt   = gb_realloc(cnt, (uint64_t)ccap * sizeof(len_t));
         }
         memset(cnt, 0, (uint64_t)(dmax + 2) * sizeof(len_t));
         /* pairs with coprime lead terms are removed by the product
@@ -857,8 +857,8 @@ static void insert_and_update_spairs(
                 const exp_t * const ex  = cev + (uint64_t)cps[x] * evl;
                 if (doff[nd] + evl > dxsz) {
                     dxsz  = 2 * dxsz > doff[nd] + evl ? 2 * dxsz : doff[nd] + evl;
-                    dx    = realloc(dx, (uint64_t)dxsz * sizeof(exp_t));
-                    dp    = realloc(dp, (uint64_t)dxsz * sizeof(len_t));
+                    dx    = gb_realloc(dx, (uint64_t)dxsz * sizeof(exp_t));
+                    dp    = gb_realloc(dp, (uint64_t)dxsz * sizeof(len_t));
                 }
                 len_t u   = doff[nd];
                 dm[nd]    = 0;
@@ -910,7 +910,7 @@ static void insert_and_update_spairs(
     /* the complements of the divmasks of the old pairs' lcms side by side:
      * the scan over the old pairs for each new element reads them first
      * and not the hash table at each lcm */
-    sdm_t *pnm  = (sdm_t *)malloc((unsigned long)(pl + 1) * sizeof(sdm_t));
+    sdm_t *pnm  = (sdm_t *)gb_malloc((unsigned long)(pl + 1) * sizeof(sdm_t));
 #pragma omp parallel for num_threads(nthrds) private(i) \
         schedule(static, 4096)
     for (i = 0; i < pl; ++i) {
@@ -935,12 +935,12 @@ static void insert_and_update_spairs(
     }
     /* remove the useless new pairs, soff[k] is the number of remaining
      * pairs of the first k new elements */
-    uint64_t *soff  = (uint64_t *)malloc((uint64_t)(npivs+1) * sizeof(uint64_t));
+    uint64_t *soff  = (uint64_t *)gb_malloc((uint64_t)(npivs+1) * sizeof(uint64_t));
     uint64_t nrem   = 0;
     for (k = 0; k < npivs; ++k) {
         nrem  += nkp[k];
     }
-    spair_t *pq     = (spair_t *)malloc((nrem + nfp) * sizeof(spair_t));
+    spair_t *pq     = (spair_t *)gb_malloc((nrem + nfp) * sizeof(spair_t));
     /* the lcms of the remaining pairs are inserted in bht */
     while (bht->esz - bht->eld < nrem + nfp) {
         enlarge_hash_table(bht);
@@ -967,7 +967,7 @@ static void insert_and_update_spairs(
 
     /* Gebauer-Moeller: the old pair check of the later new elements for
      * the pairs of the earlier ones, the lcms are compared as above */
-    sdm_t *qnm  = (sdm_t *)malloc((unsigned long)(soff[npivs] + 1) * sizeof(sdm_t));
+    sdm_t *qnm  = (sdm_t *)gb_malloc((unsigned long)(soff[npivs] + 1) * sizeof(sdm_t));
 #pragma omp parallel for num_threads(nthrds) private(j) \
         schedule(static, 4096)
     for (j = 0; j < soff[npivs]; ++j) {
@@ -1275,21 +1275,21 @@ static void update_basis_zz(
     const len_t evl = bht->evl;
     const len_t ebl = bht->ebl;
     const len_t mx  = bs->ld + npivs;
-    zz_cand_t *cd   = (zz_cand_t *)malloc((uint64_t)mx * sizeof(zz_cand_t));
-    exp_t *eb       = (exp_t *)malloc((uint64_t)evl * sizeof(exp_t));
-    exp_t *kx       = (exp_t *)malloc((uint64_t)mx * evl * sizeof(exp_t));
-    len_t *kv       = (len_t *)malloc((uint64_t)mx * evl * sizeof(len_t));
-    len_t *koff     = (len_t *)malloc((uint64_t)(mx+1) * sizeof(len_t));
-    uint64_t *km    = (uint64_t *)malloc((uint64_t)mx * sizeof(uint64_t));
-    sdm_t *ksdm     = (sdm_t *)malloc((uint64_t)mx * sizeof(sdm_t));
-    bl_t *kc        = (bl_t *)malloc((uint64_t)mx * sizeof(bl_t));
-    zz_cand_t *cs   = (zz_cand_t *)malloc((uint64_t)mx * sizeof(zz_cand_t));
+    zz_cand_t *cd   = (zz_cand_t *)gb_malloc((uint64_t)mx * sizeof(zz_cand_t));
+    exp_t *eb       = (exp_t *)gb_malloc((uint64_t)evl * sizeof(exp_t));
+    exp_t *kx       = (exp_t *)gb_malloc((uint64_t)mx * evl * sizeof(exp_t));
+    len_t *kv       = (len_t *)gb_malloc((uint64_t)mx * evl * sizeof(len_t));
+    len_t *koff     = (len_t *)gb_malloc((uint64_t)(mx+1) * sizeof(len_t));
+    uint64_t *km    = (uint64_t *)gb_malloc((uint64_t)mx * sizeof(uint64_t));
+    sdm_t *ksdm     = (sdm_t *)gb_malloc((uint64_t)mx * sizeof(sdm_t));
+    bl_t *kc        = (bl_t *)gb_malloc((uint64_t)mx * sizeof(bl_t));
+    zz_cand_t *cs   = (zz_cand_t *)gb_malloc((uint64_t)mx * sizeof(zz_cand_t));
     len_t *cnt      = NULL;
     len_t scnt      = 0;
     /* variable masks of the lead monomials and if the lead coefficients
      * are +-1 */
-    uint64_t *vm    = (uint64_t *)malloc((uint64_t)mx * sizeof(uint64_t));
-    int8_t *un      = (int8_t *)malloc((uint64_t)mx * sizeof(int8_t));
+    uint64_t *vm    = (uint64_t *)gb_malloc((uint64_t)mx * sizeof(uint64_t));
+    int8_t *un      = (int8_t *)gb_malloc((uint64_t)mx * sizeof(int8_t));
     for (i = 0; i < mx; ++i) {
         vm[i] = variable_mask(bht->ev[bs->hm[i][OFFSET]], bht);
         un[i] = mpz_cmpabs_ui(*zz_lc(bs, i), 1) == 0;
@@ -1297,12 +1297,12 @@ static void update_basis_zz(
     /* rw[i] = n+1 if a row of the matrix of the new element n is a
      * multiple of i with the lead monomial of n */
     bl_t *rw = st->zz_roff != NULL
-        ? (bl_t *)calloc((uint64_t)mx, sizeof(bl_t)) : NULL;
+        ? (bl_t *)gb_calloc((uint64_t)mx, sizeof(bl_t)) : NULL;
     /* hn[i] = n+1 if the pair (i, n) of the new element n is kept or
      * handled by the product criterion or the matrix of n, rn[i] = n+1 if
      * n makes i redundant */
-    bl_t *hn = (bl_t *)calloc((uint64_t)mx, sizeof(bl_t));
-    bl_t *rn = (bl_t *)calloc((uint64_t)mx, sizeof(bl_t));
+    bl_t *hn = (bl_t *)gb_calloc((uint64_t)mx, sizeof(bl_t));
+    bl_t *rn = (bl_t *)gb_calloc((uint64_t)mx, sizeof(bl_t));
     len_t l;
     for (k = 0; k < npivs; ++k) {
         const bl_t n    = bs->ld;
@@ -1411,7 +1411,7 @@ static void update_basis_zz(
         const len_t nkey = 2 * (len_t)dmax + 2;
         if (nkey + 1 > scnt) {
             scnt = nkey + 1;
-            cnt  = realloc(cnt, (uint64_t)scnt * sizeof(len_t));
+            cnt  = gb_realloc(cnt, (uint64_t)scnt * sizeof(len_t));
         }
         memset(cnt, 0, (uint64_t)(nkey + 1) * sizeof(len_t));
         for (l = 0; l < nc; ++l) {

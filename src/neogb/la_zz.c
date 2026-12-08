@@ -187,9 +187,9 @@ static void zz_dense_init(
 {
     len_t i;
 
-    d->d64 = (int64_t *)calloc((unsigned long)nc, sizeof(int64_t));
-    d->dz  = (mpz_t *)malloc((unsigned long)nc * sizeof(mpz_t));
-    d->dp  = (mpz_t *)malloc((unsigned long)nc * sizeof(mpz_t));
+    d->d64 = (int64_t *)gb_calloc((unsigned long)nc, sizeof(int64_t));
+    d->dz  = (mpz_t *)gb_malloc((unsigned long)nc * sizeof(mpz_t));
+    d->dp  = (mpz_t *)gb_malloc((unsigned long)nc * sizeof(mpz_t));
     for (i = 0; i < nc; ++i) {
         mpz_init(d->dz[i]);
         mpz_init(d->dp[i]);
@@ -211,9 +211,9 @@ static void zz_dense_init(
     d->pend = NULL;
     d->nh   = 0;
     d->nrem = 0;
-    d->hp   = (hm_t *)malloc((unsigned long)nc * sizeof(hm_t));
-    d->mk   = (uint8_t *)calloc((unsigned long)nc, sizeof(uint8_t));
-    d->rem  = (hm_t *)malloc((unsigned long)nc * sizeof(hm_t));
+    d->hp   = (hm_t *)gb_malloc((unsigned long)nc * sizeof(hm_t));
+    d->mk   = (uint8_t *)gb_calloc((unsigned long)nc, sizeof(uint8_t));
+    d->rem  = (hm_t *)gb_malloc((unsigned long)nc * sizeof(hm_t));
 }
 
 static void zz_row_free(
@@ -329,7 +329,7 @@ static void zz_retire(
     }
     if (d->nret == d->sret) {
         d->sret = d->sret == 0 ? 16 : 2 * d->sret;
-        d->ret  = realloc(d->ret, (unsigned long)d->sret * sizeof(zz_row_t *));
+        d->ret  = gb_realloc(d->ret, (unsigned long)d->sret * sizeof(zz_row_t *));
     }
     d->ret[d->nret++] = p;
 }
@@ -365,7 +365,7 @@ static void zz_set_c32(
             return;
         }
     }
-    r->c32 = (int32_t *)malloc((unsigned long)len * sizeof(int32_t));
+    r->c32 = (int32_t *)gb_malloc((unsigned long)len * sizeof(int32_t));
     r->mx  = 0;
     for (j = 0; j < len; ++j) {
         r->c32[j] = (int32_t)mpz_get_si(cf[j]);
@@ -644,8 +644,8 @@ static zz_row_t *zz_new_row(
             }
         }
     }
-    zz_row_t *r = (zz_row_t *)malloc(sizeof(zz_row_t));
-    r->row = (hm_t *)malloc((unsigned long)(len+OFFSET) * sizeof(hm_t));
+    zz_row_t *r = (zz_row_t *)gb_malloc(sizeof(zz_row_t));
+    r->row = (hm_t *)gb_malloc((unsigned long)(len+OFFSET) * sizeof(hm_t));
     r->own = 1;
     r->gen = 0;
     r->mx  = 0;
@@ -653,9 +653,9 @@ static zz_row_t *zz_new_row(
     r->cf  = NULL;
     const int neg = big != 0 ? mpz_sgn(dz[lc]) < 0 : d64[lc] < 0;
     if (fits != 0) {
-        r->c32 = (int32_t *)malloc((unsigned long)len * sizeof(int32_t));
+        r->c32 = (int32_t *)gb_malloc((unsigned long)len * sizeof(int32_t));
     } else {
-        r->cf  = (mpz_t *)malloc((unsigned long)len * sizeof(mpz_t));
+        r->cf  = (mpz_t *)gb_malloc((unsigned long)len * sizeof(mpz_t));
     }
     len = 0;
     for (i = lc; i < nc; ++i) {
@@ -713,8 +713,8 @@ static zz_row_t *zz_new_row_sparse(
     for (i = 0; i < len; ++i) {
         fits &= d64[rem[i]] >= -INT32_MAX && d64[rem[i]] <= INT32_MAX;
     }
-    zz_row_t *r = (zz_row_t *)malloc(sizeof(zz_row_t));
-    r->row = (hm_t *)malloc((unsigned long)(len+OFFSET) * sizeof(hm_t));
+    zz_row_t *r = (zz_row_t *)gb_malloc(sizeof(zz_row_t));
+    r->row = (hm_t *)gb_malloc((unsigned long)(len+OFFSET) * sizeof(hm_t));
     r->own = 1;
     r->gen = 0;
     r->mx  = 0;
@@ -722,9 +722,9 @@ static zz_row_t *zz_new_row_sparse(
     r->cf  = NULL;
     const int neg = d64[rem[0]] < 0;
     if (fits != 0) {
-        r->c32 = (int32_t *)malloc((unsigned long)len * sizeof(int32_t));
+        r->c32 = (int32_t *)gb_malloc((unsigned long)len * sizeof(int32_t));
     } else {
-        r->cf  = (mpz_t *)malloc((unsigned long)len * sizeof(mpz_t));
+        r->cf  = (mpz_t *)gb_malloc((unsigned long)len * sizeof(mpz_t));
     }
     for (i = 0; i < len; ++i) {
         const int64_t e = neg != 0 ? -d64[rem[i]] : d64[rem[i]];
@@ -1078,8 +1078,8 @@ static len_t zz_collect_new_pivots(
         np += pivs[i] != NULL && pivs[i]->own != 0;
     }
     free(mat->cf_qq);
-    mat->cf_qq = (mpz_t **)calloc((unsigned long)nc, sizeof(mpz_t *));
-    mat->tr    = realloc(mat->tr, (unsigned long)np * sizeof(hm_t *));
+    mat->cf_qq = (mpz_t **)gb_calloc((unsigned long)nc, sizeof(mpz_t *));
+    mat->tr    = gb_realloc(mat->tr, (unsigned long)np * sizeof(hm_t *));
     k = 0;
     for (i = 0; i < nc; ++i) {
         const len_t c = inc != 0 ? i : nc-1-i;
@@ -1089,7 +1089,7 @@ static len_t zz_collect_new_pivots(
         }
         if (p->c32 != NULL) {
             const len_t len = p->row[LENGTH];
-            p->cf = (mpz_t *)malloc((unsigned long)len * sizeof(mpz_t));
+            p->cf = (mpz_t *)gb_malloc((unsigned long)len * sizeof(mpz_t));
             for (j = 0; j < len; ++j) {
                 mpz_init_set_si(p->cf[j], p->c32[j]);
             }
@@ -1202,9 +1202,9 @@ static len_t zz_reduce_rows(
     len_t i;
     len_t nzero = 0;
 
-    zz_row_t **red = (zz_row_t **)malloc((unsigned long)nr * sizeof(zz_row_t *));
-    uint8_t *pend = (uint8_t *)calloc((unsigned long)nc, sizeof(uint8_t));
-    len_t *lst    = (len_t *)malloc((unsigned long)nc * sizeof(len_t));
+    zz_row_t **red = (zz_row_t **)gb_malloc((unsigned long)nr * sizeof(zz_row_t *));
+    uint8_t *pend = (uint8_t *)gb_calloc((unsigned long)nc, sizeof(uint8_t));
+    len_t *lst    = (len_t *)gb_malloc((unsigned long)nc * sizeof(len_t));
     const len_t cs = 8 * (len_t)nthrds;
     for (len_t c0 = 0; c0 < nr; c0 += cs) {
         const len_t c1 = c0 + cs < nr ? c0 + cs : nr;
@@ -1271,7 +1271,7 @@ static zz_dense_t *zz_init_dense_rows(
 {
     int i;
 
-    zz_dense_t *ds = (zz_dense_t *)malloc(
+    zz_dense_t *ds = (zz_dense_t *)gb_malloc(
             (unsigned long)(2 * nthrds) * sizeof(zz_dense_t));
     for (i = 0; i < 2 * nthrds; ++i) {
         zz_dense_init(ds + i, nc);
@@ -1315,9 +1315,9 @@ static len_t exact_sparse_reduced_echelon_form_zz(
     const int nthrds  = st->nthrds > 0 ? st->nthrds : 1;
     st->nthrds        = nthrds;
 
-    zz_row_t **pivs = (zz_row_t **)calloc((unsigned long)ncols,
+    zz_row_t **pivs = (zz_row_t **)gb_calloc((unsigned long)ncols,
             sizeof(zz_row_t *));
-    zz_row_t *kn    = (zz_row_t *)calloc((unsigned long)nru, sizeof(zz_row_t));
+    zz_row_t *kn    = (zz_row_t *)gb_calloc((unsigned long)nru, sizeof(zz_row_t));
     for (i = 0; i < nru; ++i) {
         kn[i].row = mat->rr[i];
         kn[i].cf  = bs->cf_qq[mat->rr[i][COEFFS]];
@@ -1325,7 +1325,7 @@ static len_t exact_sparse_reduced_echelon_form_zz(
         pivs[mat->rr[i][OFFSET]] = kn + i;
     }
     uint64_t gen    = 0;
-    uint64_t *cgen  = (uint64_t *)calloc((unsigned long)ncols, sizeof(uint64_t));
+    uint64_t *cgen  = (uint64_t *)gb_calloc((unsigned long)ncols, sizeof(uint64_t));
     zz_dense_t *ds  = zz_init_dense_rows(&gen, cgen, ncols, nthrds);
 
     /* average length of the known pivots */
@@ -1403,10 +1403,10 @@ static void interreduce_matrix_rows_zz(
         fprintf(VERBSTREAM, "                        ");
     }
 
-    zz_row_t **pivs = (zz_row_t **)calloc((unsigned long)ncols,
+    zz_row_t **pivs = (zz_row_t **)gb_calloc((unsigned long)ncols,
             sizeof(zz_row_t *));
     uint64_t gen    = 0;
-    uint64_t *cgen  = (uint64_t *)calloc((unsigned long)ncols, sizeof(uint64_t));
+    uint64_t *cgen  = (uint64_t *)gb_calloc((unsigned long)ncols, sizeof(uint64_t));
     zz_dense_t *ds  = zz_init_dense_rows(&gen, cgen, ncols, nthrds);
     /* average length of the rows */
     uint64_t apl = 1;

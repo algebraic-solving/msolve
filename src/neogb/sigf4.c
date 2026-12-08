@@ -1510,6 +1510,18 @@ static sg_row_t sg_multiple(
     return row;
 }
 
+/* x mod p for 0 <= x < 2^64 with bm = barrett_multiplier(p): the reductions
+ * of dense rows take the remainder of each entry where it is read, a
+ * division there costs as much as the multiply-adds of a short pivot row */
+static inline uint64_t sg_mod(
+        const uint64_t x,
+        const uint64_t p,
+        const uint64_t bm
+        )
+{
+    return barrett_reduce(x, p, bm);
+}
+
 /* subtracts mul times the pivot row (pr, pf) of length pl but its lead
  * entry from the dense row dr. For p < 2^16 each product is below 2^32, so
  * the entries stay below 2^63 for less than 2^31 subtractions, otherwise
@@ -1527,18 +1539,67 @@ static inline void sg_sub_row(
         const gf2x_t * const gx
         )
 {
-    len_t j;
+    len_t j = 1;
     if (gx != NULL) {
         const uint8_t * const mr = gx->mul[mul];
         for (j = 1; j < pl; ++j) {
             dr[pr[j]] ^= mr[pf[j]];
         }
-    } else if (small) {
-        for (j = 1; j < pl; ++j) {
+        return;
+    }
+    /* the multiplier and the coefficients are below 2^32, the columns of a
+     * pivot row are distinct */
+#if defined(__AVX512F__)
+    {
+        const __m512i mv = _mm512_set1_epi64((long long)mul);
+        const __m512i bv = _mm512_set1_epi64((long long)big);
+        for (; j + 8 <= pl; j += 8) {
+            const __m256i ix = _mm256_loadu_si256((const __m256i *)(pr + j));
+            __m512i y = _mm512_add_epi64(
+                    _mm512_i32gather_epi64(ix, (const void *)dr, 8),
+                    _mm512_mul_epu32(mv, _mm512_cvtepu32_epi64(
+                            _mm256_loadu_si256((const __m256i *)(pf + j)))));
+            if (!small) {
+                y = _mm512_mask_sub_epi64(y, _mm512_cmpge_epu64_mask(y, bv),
+                        y, bv);
+            }
+            _mm512_i32scatter_epi64((void *)dr, ix, y, 8);
+        }
+    }
+#elif defined(__AVX2__)
+    {
+        const __m256i mv = _mm256_set1_epi64x((long long)mul);
+        const __m256i sg = _mm256_set1_epi64x((long long)((uint64_t)1 << 63));
+        const __m256i bv = _mm256_set1_epi64x((long long)big);
+        /* AVX2 compares 64-bit integers only as signed ones, with the sign
+         * bits flipped t >= big becomes t > big - 1 */
+        const __m256i cv = _mm256_xor_si256(_mm256_sub_epi64(bv,
+                    _mm256_set1_epi64x(1)), sg);
+        for (; j + 4 <= pl; j += 4) {
+            const __m128i ix = _mm_loadu_si128((const __m128i *)(pr + j));
+            __m256i y = _mm256_add_epi64(
+                    _mm256_i32gather_epi64((const long long *)dr, ix, 8),
+                    _mm256_mul_epu32(mv, _mm256_cvtepu32_epi64(
+                            _mm_loadu_si128((const __m128i *)(pf + j)))));
+            if (!small) {
+                y = _mm256_sub_epi64(y, _mm256_and_si256(_mm256_cmpgt_epi64(
+                                _mm256_xor_si256(y, sg), cv), bv));
+            }
+            uint64_t t[4];
+            _mm256_storeu_si256((__m256i *)t, y);
+            dr[pr[j]]   = t[0];
+            dr[pr[j+1]] = t[1];
+            dr[pr[j+2]] = t[2];
+            dr[pr[j+3]] = t[3];
+        }
+    }
+#endif
+    if (small) {
+        for (; j < pl; ++j) {
             dr[pr[j]] += mul * pf[j];
         }
     } else {
-        for (j = 1; j < pl; ++j) {
+        for (; j < pl; ++j) {
             const uint64_t t = dr[pr[j]] + mul * pf[j];
             dr[pr[j]] = t >= big ? t - big : t;
         }
@@ -1624,6 +1685,7 @@ static int sg_zero_test(
         uint64_t *nsubs
         )
 {
+    const uint64_t bm = barrett_multiplier(p);
     len_t i, j, k, t;
     for (t = 0; t < s; ++t) {
         len_t from = nc;
@@ -1648,7 +1710,7 @@ static int sg_zero_test(
             if (dr[k] == 0) {
                 continue;
             }
-            const uint64_t v = dr[k] % p;
+            const uint64_t v = sg_mod(dr[k], p, bm);
             dr[k] = 0;
             if (v == 0) {
                 continue;
@@ -1872,6 +1934,7 @@ static void sg_band_reduce(
         uint64_t *nsubs
         )
 {
+    const uint64_t bm = barrett_multiplier(p);
     len_t b, a, j, k;
     hm_t from = nc;
     len_t lead[SG_BAND];
@@ -1908,7 +1971,7 @@ static void sg_band_reduce(
             uint32_t m[SG_BAND];
             len_t nz = 0, one = 0;
             for (b = 0; b < SG_BAND; ++b) {
-                const uint64_t v = x[b] % p;
+                const uint64_t v = sg_mod(x[b], p, bm);
                 m[b] = (uint32_t)(v == 0 ? 0 : sg_neg(v, p, gx));
                 x[b] = 0;
                 if (v != 0) {
@@ -1928,7 +1991,7 @@ static void sg_band_reduce(
         /* a column without pivot: the entries of the rows in turn */
         len_t owner = nb;
         for (b = 0; b < nb; ++b) {
-            uint64_t v = x[b] % p;
+            uint64_t v = sg_mod(x[b], p, bm);
             x[b] = 0;
             for (a = 0; a < b; ++a) {
                 if (rel[b][a] != 0 && e[a] != 0) {
@@ -2254,6 +2317,149 @@ static void sg_band_reduce16(
 }
 #endif
 
+/* Bands with 32-bit entries over the prime fields below 2^31 (and above 2
+ * where no band of 16 bits is used): the dense rows of SG_BAND32 rows are
+ * interleaved as in the linear algebra of F4, so a column of the band is
+ * a cache line with AVX-512 and half of one else, where a band of 64-bit
+ * entries has twice the bytes for the rows. The rows of a pivot row are
+ * subtracted by the kernel of the F4 linear algebra, which keeps the
+ * entries in [0,p) or [0,2p) with Shoup's method. */
+#if defined HAVE_AVX512_F
+#define SG_BAND32 16
+#else
+#define SG_BAND32 8
+#endif
+/* the least rows of a band reduced in one with 32-bit entries */
+#define SG_BAND32_MIN (SG_BAND32 > SG_BAND ? SG_BAND + 1 : 2)
+
+/* As sg_band_reduce() for up to SG_BAND32 rows over a prime field below
+ * 2^31 with 32-bit entries, a pivot row is applied to all rows of the band
+ * by one vector operation for each of its terms. */
+static void sg_band_reduce32(
+        const len_t * const g,
+        const len_t nb,
+        const sg_row_t * const rows,
+        hm_t **pc,
+        cf32_t **pcf,
+        uint32_t *bd,
+        const len_t nc,
+        const uint64_t p,
+        uint8_t *used,
+        hm_t **ncol,
+        cf32_t **nval,
+        len_t *nnl,
+        uint64_t *nsubs
+        )
+{
+    len_t b, a, j, k;
+    hm_t from = nc;
+    len_t lead[SG_BAND32];
+    uint64_t inv[SG_BAND32], e[SG_BAND32];
+    /* rel[b][a]: the multiple of row a to be subtracted from row b */
+    uint64_t rel[SG_BAND32][SG_BAND32];
+    memset(rel, 0, sizeof(rel));
+    const uint64_t bm   = barrett_multiplier(p);
+    const uint64_t pinv = shoup_pinv_ff_32(p);
+    const int lazy      = acc_lazy_ff_32(p);
+    /* what a borrow is corrected by */
+    const uint32_t pt   = (uint32_t)(lazy ? 2 * p : p);
+    for (b = 0; b < nb; ++b) {
+        const sg_row_t * const row = rows + g[b];
+        const hm_t * const rh   = row->pr != NULL ? row->pr : row->r;
+        const cf32_t * const rc = row->pr != NULL ? row->pv : row->cf;
+        const hm_t * const r = rh + OFFSET;
+        const len_t len = rh[LENGTH];
+        for (j = 0; j < len; ++j) {
+            bd[(unsigned long)r[j] * SG_BAND32 + b] = (uint32_t)rc[j];
+        }
+        if (r[0] < from) {
+            from = r[0];
+        }
+        lead[b] = nc;
+        nnl[b]  = 0;
+    }
+    for (k = from; k < nc; ++k) {
+        uint32_t * const x = bd + (unsigned long)k * SG_BAND32;
+        uint32_t any = 0;
+        for (b = 0; b < SG_BAND32; ++b) {
+            any |= x[b];
+        }
+        if (any == 0) {
+            continue;
+        }
+        if (pc[k] != NULL) {
+            uint32_t mlt[SG_BAND32];
+            len_t nz = 0, one = 0;
+            for (b = 0; b < SG_BAND32; ++b) {
+                /* the entries are in [0,2p) */
+                const uint32_t v = x[b] >= p ? (uint32_t)(x[b] - p) : x[b];
+                mlt[b] = v;
+                x[b]   = 0;
+                if (v != 0) {
+                    ++nz;
+                    one = b;
+                }
+            }
+            if (nz == 0) {
+                continue;
+            }
+            const hm_t * const pr   = pc[k] + OFFSET;
+            const cf32_t * const pf = pcf[k];
+            const len_t pl          = pc[k][LENGTH];
+            if (nz == 1) {
+                /* one row: scalar operations on its lane */
+                for (j = 1; j < pl; ++j) {
+                    uint32_t * const t = bd + (unsigned long)pr[j] * SG_BAND32 + one;
+                    const uint32_t d = (uint32_t)sg_mod((uint64_t)mlt[one] * pf[j], p, bm);
+                    *t = *t >= d ? *t - d : (uint32_t)(*t + pt - d);
+                }
+                *nsubs += pl;
+            } else {
+                if (lazy == 2) {
+                    submul_interleaved_rows_ff_32(bd, mlt, pf + 1, pr + 1, pl - 1,
+                            p, pinv, 2);
+                } else if (lazy) {
+                    submul_interleaved_rows_ff_32(bd, mlt, pf + 1, pr + 1, pl - 1,
+                            p, pinv, 1);
+                } else {
+                    submul_interleaved_rows_ff_32(bd, mlt, pf + 1, pr + 1, pl - 1,
+                            p, pinv, 0);
+                }
+                *nsubs += (uint64_t)pl * nz;
+            }
+            if (used != NULL) {
+                used[k] = 1;
+            }
+            continue;
+        }
+        /* a column without pivot: the entries of the rows in turn */
+        len_t owner = nb;
+        for (b = 0; b < nb; ++b) {
+            uint64_t v = x[b] >= p ? x[b] - p : x[b];
+            for (a = 0; a < b; ++a) {
+                if (rel[b][a] != 0 && e[a] != 0) {
+                    const uint64_t d = sg_mod(rel[b][a] * e[a], p, bm);
+                    v = v >= d ? v - d : v + p - d;
+                }
+            }
+            if (v != 0 && owner < b) {
+                rel[b][owner] = sg_mod(v * inv[owner], p, bm);
+                v = 0;
+            } else if (v != 0 && lead[b] == nc) {
+                lead[b]  = k;
+                owner    = b;
+                inv[b]   = mod_p_inverse_32((int64_t)v, (int64_t)p);
+            }
+            e[b] = v;
+            if (v != 0) {
+                ncol[b][nnl[b]]   = k;
+                nval[b][nnl[b]++] = (cf32_t)v;
+            }
+        }
+        memset(x, 0, SG_BAND32 * sizeof(uint32_t));
+    }
+}
+
 /* the least number of rows to be reduced in a round for which they are
  * reduced by the reducer rows in parallel first, see
  * sg_reduce_by_reducers() */
@@ -2285,6 +2491,7 @@ static int sg_reduce_by_reducers(
         const int nthrds
         )
 {
+    const uint64_t bm = barrett_multiplier(p);
     len_t i, nt = 0;
     for (i = 0; i < nr; ++i) {
         nt += rows[i].reducer == 0;
@@ -2311,10 +2518,133 @@ static int sg_reduce_by_reducers(
         }
     }
     volatile uint64_t done = *nsubs;
+    /* over the primes below 2^31 the rows are reduced in bands with
+     * 32-bit entries, see sg_band_reduce32() */
+    const int use32 = gx == NULL && p > 2 && p < ((uint64_t)1 << 31);
+    if (use32) {
+        const len_t ng32  = (nt + SG_BAND32 - 1) / SG_BAND32;
+        const uint64_t pinv = shoup_pinv_ff_32(p);
+        const int lazy      = acc_lazy_ff_32(p);
+        const uint32_t pt   = (uint32_t)(lazy ? 2 * p : p);
+#pragma omp parallel num_threads(nthrds)
+        {
+        const size_t bsz = (size_t)(nc + 1) * SG_BAND * sizeof(uint64_t);
+        uint32_t *bd = (uint32_t *)sg_alloc_band(bsz);
+        hm_t *ncol[SG_BAND32];
+        cf32_t *nval[SG_BAND32];
+        len_t b;
+        for (b = 0; b < SG_BAND32; ++b) {
+            ncol[b] = (hm_t *)malloc((unsigned long)(nc + 1) * sizeof(hm_t));
+            nval[b] = (cf32_t *)malloc((unsigned long)(nc + 1) * sizeof(cf32_t));
+        }
+        len_t t, j, k;
+#pragma omp for schedule(dynamic, 1)
+        for (t = 0; t < ng32; ++t) {
+            if (done > wmax) {
+                continue;
+            }
+            const len_t g0 = t * SG_BAND32;
+            const len_t nb = nt - g0 < SG_BAND32 ? nt - g0 : SG_BAND32;
+            len_t ri[SG_BAND32], nl[SG_BAND32];
+            hm_t from = nc;
+            for (b = 0; b < nb; ++b) {
+                ri[b] = tbr[g0+b];
+                const sg_row_t * const row = rows + ri[b];
+                const hm_t * const r = row->r + OFFSET;
+                const len_t len = row->r[LENGTH];
+                for (j = 0; j < len; ++j) {
+                    bd[(unsigned long)r[j] * SG_BAND32 + b] = (uint32_t)row->cf[j];
+                }
+                if (len > 0 && r[0] < from) {
+                    from = r[0];
+                }
+                nl[b] = 0;
+            }
+            uint64_t subs = 0;
+            for (k = from; k < nc; ++k) {
+                uint32_t * const x = bd + (unsigned long)k * SG_BAND32;
+                uint32_t any = 0;
+                for (b = 0; b < SG_BAND32; ++b) {
+                    any |= x[b];
+                }
+                if (any == 0) {
+                    continue;
+                }
+                uint32_t mlt[SG_BAND32];
+                len_t nz = 0, one = 0;
+                for (b = 0; b < SG_BAND32; ++b) {
+                    /* the entries are in [0,2p) */
+                    const uint32_t v = x[b] >= p ? (uint32_t)(x[b] - p) : x[b];
+                    x[b]   = 0;
+                    mlt[b] = 0;
+                    if (v == 0) {
+                        continue;
+                    }
+                    if (pr[k] == NULL || ppos[k] > ri[b]) {
+                        ncol[b][nl[b]]   = k;
+                        nval[b][nl[b]++] = (cf32_t)v;
+                        continue;
+                    }
+                    mlt[b] = v;
+                    ++nz;
+                    one = b;
+                }
+                if (nz == 0) {
+                    continue;
+                }
+                const hm_t * const pk   = pr[k] + OFFSET;
+                const cf32_t * const pf = pv[k];
+                const len_t pl          = pr[k][LENGTH];
+                if (nz == 1) {
+                    for (j = 1; j < pl; ++j) {
+                        uint32_t * const y = bd + (unsigned long)pk[j] * SG_BAND32 + one;
+                        const uint32_t d = (uint32_t)sg_mod((uint64_t)mlt[one] * pf[j], p, bm);
+                        *y = *y >= d ? *y - d : (uint32_t)(*y + pt - d);
+                    }
+                    subs += pl;
+                } else {
+                    if (lazy == 2) {
+                        submul_interleaved_rows_ff_32(bd, mlt, pf + 1, pk + 1, pl - 1,
+                                p, pinv, 2);
+                    } else if (lazy) {
+                        submul_interleaved_rows_ff_32(bd, mlt, pf + 1, pk + 1, pl - 1,
+                                p, pinv, 1);
+                    } else {
+                        submul_interleaved_rows_ff_32(bd, mlt, pf + 1, pk + 1, pl - 1,
+                                p, pinv, 0);
+                    }
+                    subs += (uint64_t)pl * nz;
+                }
+                if (used != NULL) {
+                    used[k] = 1;
+                }
+            }
+            for (b = 0; b < nb; ++b) {
+                sg_row_t *row = rows + ri[b];
+                hm_t *h    = (hm_t *)malloc((unsigned long)(nl[b] + OFFSET) * sizeof(hm_t));
+                cf32_t *c  = (cf32_t *)malloc((unsigned long)(nl[b] + 1) * sizeof(cf32_t));
+                memcpy(h + OFFSET, ncol[b], (unsigned long)nl[b] * sizeof(hm_t));
+                memcpy(c, nval[b], (unsigned long)nl[b] * sizeof(cf32_t));
+                h[LENGTH]  = nl[b];
+                h[PRELOOP] = nl[b] % UNROLL;
+                row->pr = h;
+                row->pv = c;
+            }
+#pragma omp atomic
+            done += subs;
+        }
+        free(bd);
+        for (b = 0; b < SG_BAND32; ++b) {
+            free(ncol[b]);
+            free(nval[b]);
+        }
+        }
+    }
     /* the rows are reduced in bands of SG_BAND consecutive rows as in
      * sg_band_reduce(), so that a pivot row is read once for the band;
      * a pivot after a row of the band is not applied to it */
     const len_t ng = (nt + SG_BAND - 1) / SG_BAND;
+    if (!use32) {
 #pragma omp parallel num_threads(nthrds)
     {
         const size_t bsz = (size_t)(nc + 1) * SG_BAND * sizeof(uint64_t);
@@ -2362,7 +2692,7 @@ static int sg_reduce_by_reducers(
                 uint32_t m[SG_BAND];
                 len_t nz = 0, one = 0;
                 for (b = 0; b < SG_BAND; ++b) {
-                    const uint64_t v = x[b] % p;
+                    const uint64_t v = sg_mod(x[b], p, bm);
                     x[b] = 0;
                     m[b] = 0;
                     if (v == 0) {
@@ -2406,6 +2736,7 @@ static int sg_reduce_by_reducers(
             free(nval[b]);
         }
     }
+    }
     *nsubs = done;
     free(pr);
     free(pv);
@@ -2427,6 +2758,7 @@ static int64_t sg_round(
     ht_t *rst       = sg->rst;
     const len_t evl = bht->evl;
     const uint64_t p = sg->fc;
+    const uint64_t bm = barrett_multiplier(p);
 
     const double t0 = realtime();
     const double ct0 = cputime();
@@ -2798,7 +3130,11 @@ static int64_t sg_round(
 #else
     const int wide = 0;
 #endif
-    const len_t bmax = wide ? 32 : SG_BAND;
+    /* over the other odd prime fields below 2^31 the bands have SG_BAND32
+     * rows with 32-bit entries */
+    const int wide32 = band_rows && !wide && gx == NULL && !w64 && p > 2
+        && p < ((uint64_t)1 << 31);
+    const len_t bmax = wide ? 32 : (wide32 ? SG_BAND32 : SG_BAND);
     len_t *bres_n   = NULL;
     hm_t **bres_c   = NULL;
     cf32_t **bres_v = NULL;
@@ -2841,7 +3177,7 @@ static int64_t sg_round(
      * recorded rows setting pivots */
     uint8_t *used = rd != NULL ? (uint8_t *)calloc((unsigned long)nc + 1, sizeof(uint8_t)) : NULL;
     len_t *kcol   = rd != NULL ? (len_t *)malloc((unsigned long)(nr + 1) * sizeof(len_t)) : NULL;
-    const int byred = md->nthrds > 1 && !w64
+    const int byred = !w64
         && sg_reduce_by_reducers(rows, nr, nc, p, big, small, gx, used, wmax,
                 &sg->nsubs, md->nthrds);
     for (i = 0; i < nr; ++i) {
@@ -2938,6 +3274,24 @@ static int64_t sg_round(
             if (wide && !wb && nb > SG_BAND) {
                 nb = SG_BAND;
             }
+            /* the band with 32-bit entries pays off for many rows, and
+             * where the pivot rows have more terms than the columns
+             * without pivot cost the rows to reduce each other */
+            int w32 = wide32 && nb >= SG_BAND32_MIN;
+            if (w32) {
+                uint64_t np = 0, work = 0;
+                for (len_t c = lr; c < nc; ++c) {
+                    if (pc[c] == NULL) {
+                        np++;
+                    } else {
+                        work += pc[c][LENGTH];
+                    }
+                }
+                w32 = work > 100 * np;
+            }
+            if (wide32 && !w32 && nb > SG_BAND) {
+                nb = SG_BAND;
+            }
             if (nb > 1) {
                 if (bres_n == NULL) {
                     bres_n = (len_t *)malloc((unsigned long)nr * sizeof(len_t));
@@ -2957,6 +3311,10 @@ static int64_t sg_round(
                     bc[l] = (hm_t *)malloc((unsigned long)(nc + 1) * sizeof(hm_t));
                     bv[l] = (cf32_t *)malloc((unsigned long)(nc + 1) * SG_CFSZ(w64));
                 }
+                if (w32) {
+                    sg_band_reduce32(g, nb, rows, pc, pcf, (uint32_t *)bd, nc,
+                            p, used, bc, bv, bn, &sg->nsubs);
+                } else
 #if defined(__AVX512BW__)
                 if (wb) {
                     sg_band_reduce16(g, nb, rows, pc, pcf, (uint16_t *)bd, nc,
@@ -3006,7 +3364,7 @@ static int64_t sg_round(
                 }
                 k = w * 64 + (len_t)__builtin_ctzll(mk[w]);
                 mk[w] &= mk[w] - 1;
-                const uint64_t v = dr[k] % p;
+                const uint64_t v = sg_mod(dr[k], p, bm);
                 dr[k] = 0;
                 if (v == 0) {
                     continue;
@@ -3041,7 +3399,7 @@ static int64_t sg_round(
                 if (dr[k] == 0) {
                     continue;
                 }
-                const uint64_t v = dr[k] % p;
+                const uint64_t v = sg_mod(dr[k], p, bm);
                 dr[k] = 0;
                 if (v == 0) {
                     continue;

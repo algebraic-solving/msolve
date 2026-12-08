@@ -636,6 +636,44 @@ static inline uint64_t sg_mask(
     return m;
 }
 
+/* The bit j of the result is set for the masks m[j], j < n <= 64, with
+ * m[j] & nm == 0, i.e. the syzygies whose variables are in the ones of the
+ * signature. */
+static inline uint64_t sg_mask_pass(
+        const uint64_t * const m,
+        const len_t n,
+        const uint64_t nm
+        )
+{
+    len_t j = 0;
+    uint64_t bits = 0;
+#if defined(__AVX512F__)
+    const __m512i nv = _mm512_set1_epi64((long long)nm);
+    for (; j + 8 <= n; j += 8) {
+        bits |= (uint64_t)_mm512_testn_epi64_mask(
+                _mm512_loadu_si512((const void *)(m + j)), nv) << j;
+    }
+#elif defined(__AVX2__)
+    const __m256i nv = _mm256_set1_epi64x((long long)nm);
+    const __m256i zero = _mm256_setzero_si256();
+    for (; j + 4 <= n; j += 4) {
+        const __m256i c = _mm256_cmpeq_epi64(_mm256_and_si256(
+                    _mm256_loadu_si256((const __m256i *)(m + j)), nv), zero);
+        bits |= (uint64_t)(unsigned)_mm256_movemask_pd(_mm256_castsi256_pd(c)) << j;
+    }
+#elif defined(__aarch64__)
+    const uint64x2_t nv = vdupq_n_u64(nm);
+    for (; j + 2 <= n; j += 2) {
+        const uint64x2_t c = vceqzq_u64(vandq_u64(vld1q_u64(m + j), nv));
+        bits |= ((vgetq_lane_u64(c, 0) & 1) | ((vgetq_lane_u64(c, 1) & 1) << 1)) << j;
+    }
+#endif
+    for (; j < n; ++j) {
+        bits |= (uint64_t)((m[j] & nm) == 0) << j;
+    }
+    return bits;
+}
+
 /* is the signature with index ix and packed module monomial w divisible
  * by a syzygy signature? */
 static inline int sg_is_syzygy(
@@ -656,10 +694,12 @@ static inline int sg_is_syzygy(
     if (!(s->m[h] & nm) && sg_divides_packed(s->w + (unsigned long)h * nw, w, nw)) {
         return 1;
     }
-    for (i = 0; i < s->ld; ++i) {
-        if (s->m[i] & nm) {
-            continue;
-        }
+    len_t i0;
+    for (i0 = 0; i0 < s->ld; i0 += 64) {
+        uint64_t bits = sg_mask_pass(s->m + i0, s->ld - i0 < 64 ? s->ld - i0 : 64, nm);
+        while (bits != 0) {
+        i = i0 + (len_t)__builtin_ctzll(bits);
+        bits &= bits - 1;
         if (sg_divides_packed(s->w + (unsigned long)i * nw, w, nw)) {
             /* the syzygies dividing often move to the front */
             const len_t f = i / 2;
@@ -678,6 +718,7 @@ static inline int sg_is_syzygy(
             ((sg_t *)sg)->syzhit[ix] = f;
             return 1;
         }
+        }
     }
     return 0;
 }
@@ -693,10 +734,15 @@ static inline int sg_is_syzygy_ro(
     const len_t nw  = sg->nw;
     const sg_syz_t * const s = sg->syz + ix;
     const uint64_t nm = ~sg_mask(w, sg->bht->nv);
-    for (i = 0; i < s->ld; ++i) {
-        if (!(s->m[i] & nm)
-                && sg_divides_packed(s->w + (unsigned long)i * nw, w, nw)) {
-            return 1;
+    len_t i0;
+    for (i0 = 0; i0 < s->ld; i0 += 64) {
+        uint64_t bits = sg_mask_pass(s->m + i0, s->ld - i0 < 64 ? s->ld - i0 : 64, nm);
+        while (bits != 0) {
+            i = i0 + (len_t)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            if (sg_divides_packed(s->w + (unsigned long)i * nw, w, nw)) {
+                return 1;
+            }
         }
     }
     return 0;

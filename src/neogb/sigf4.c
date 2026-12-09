@@ -494,6 +494,7 @@ struct sg_t
     /* handover state */
     int early_done;
     int gap_done;
+    len_t probe_pld;    /* pending signatures at the last probe of the pairs of F4 */
     const gf2x_t *gx;   /* the tables of GF(16) resp. GF(256), NULL over
                          * prime fields */
     /* statistics */
@@ -4062,6 +4063,180 @@ static uint64_t **sg_keep_pairs(
     return keep;
 }
 
+/* The number of S-pairs F4 would still have to reduce for the elements
+ * found so far, which is the S-pair list its update leaves: the pairs
+ * which survive the criteria of Gebauer and Moeller on the lead terms,
+ * whose signature is of a degree above the one up to which all signatures
+ * were reduced. The pending signatures of the run are a list in which F4's
+ * chain criterion on the lcms is not applied, so that their number is
+ * larger than that of the pairs of F4 where it removes many, and a run
+ * with many more pending signatures than F4 would have pairs works on
+ * larger matrices than F4 does at the same elements. The update runs on a
+ * copy of the hash table and elements which have a lead term and a degree
+ * only; 0 if there are too many elements. */
+static uint64_t sg_f4_pairs(
+        sg_t *sg,
+        const md_t * const md,
+        const deg_t done,
+        uint64_t *nsel,
+        uint64_t *nlcm,
+        uint64_t *nall
+        )
+{
+    *nsel = 0;
+    *nlcm = 0;
+    *nall = 0;
+    len_t i;
+    const len_t n = sg->ld;
+    if (n < 2 || n > SG_KEEP_MAX || sg->wide) {
+        return 0;
+    }
+    ht_t *pht = copy_hash_table(sg->bht);
+    bs_t *bs0 = (bs_t *)calloc(1, sizeof(bs_t));
+    bs0->ht   = pht;
+    bs0->sz   = n;
+    bs0->hm   = (hm_t **)malloc((unsigned long)n * sizeof(hm_t *));
+    bs0->red  = (int8_t *)calloc((unsigned long)n, sizeof(int8_t));
+    bs0->lmps = (bl_t *)malloc((unsigned long)n * sizeof(bl_t));
+    bs0->lm   = (sdm_t *)malloc((unsigned long)n * sizeof(sdm_t));
+    for (i = 0; i < n; ++i) {
+        hm_t *row = (hm_t *)calloc(OFFSET + 1, sizeof(hm_t));
+        row[OFFSET]  = sg->e[i].p[OFFSET];
+        row[LENGTH]  = 1;
+        row[DEG]     = sg->e[i].p[DEG];
+        row[COEFFS]  = i;
+        bs0->hm[i]   = row;
+    }
+    md_t tmp = *md;
+    tmp.num_redundant = 0;
+    tmp.num_gb_crit   = 0;
+    ps_t *ps = initialize_pairset();
+    insert_and_update_spairs(ps, bs0, pht, &tmp, n);
+    uint64_t kept = 0;
+    deg_t dmin = 0;
+    for (i = 0; i < ps->ld; ++i) {
+        if (ps->p[i].gen1 < n && ps->p[i].gen2 < n
+                && sg_pair_degree(sg, ps->p[i].gen1, ps->p[i].gen2) > done) {
+            if (kept == 0 || ps->p[i].deg < dmin) {
+                dmin = ps->p[i].deg;
+            }
+            kept++;
+        }
+    }
+    /* the next round of F4: the pairs of least degree, one row for each
+     * of their lcms */
+    if (kept > 0) {
+        /* the lcms of the pairs are made when they are selected, the
+         * distinct ones are the monomials of hash tables of their own: those
+         * of the pairs of least degree, the rows of the next round of F4,
+         * and those of all pairs, the rows of F4 until the pairs are done */
+        ht_t *lht = initialize_secondary_hash_table(pht, md);
+        ht_t *aht = initialize_secondary_hash_table(pht, md);
+        exp_t *ebuf = (exp_t *)malloc((unsigned long)(pht->evl + 2) * sizeof(exp_t));
+        for (i = 0; i < ps->ld; ++i) {
+            if (!(ps->p[i].gen1 < n && ps->p[i].gen2 < n
+                    && sg_pair_degree(sg, ps->p[i].gen1, ps->p[i].gen2) > done)) {
+                continue;
+            }
+            const hm_t la = sg->e[ps->p[i].gen1].p[OFFSET];
+            const hm_t lb = sg->e[ps->p[i].gen2].p[OFFSET];
+            lcm_exponents(ebuf, pht->ev[la], pht->ev[lb], pht);
+            if (aht->esz - aht->eld < 2) {
+                enlarge_hash_table(aht);
+            }
+            hi_t before = aht->eld;
+            insert_in_hash_table(ebuf, aht);
+            (*nall) += aht->eld > before;
+            if (ps->p[i].deg == dmin) {
+                (*nsel)++;
+                if (lht->esz - lht->eld < 2) {
+                    enlarge_hash_table(lht);
+                }
+                before = lht->eld;
+                insert_in_hash_table(ebuf, lht);
+                (*nlcm) += lht->eld > before;
+            }
+        }
+        free(ebuf);
+        free_hash_table(&lht);
+        free_hash_table(&aht);
+    }
+    free_pairset(&ps);
+    for (i = 0; i < n; ++i) {
+        free(bs0->hm[i]);
+    }
+    free(bs0->hm);
+    free(bs0->red);
+    free(bs0->lmps);
+    free(bs0->lm);
+    free(bs0);
+    free_hash_table(&pht);
+    return kept;
+}
+
+/* should the run hand over to F4: from SG_PROBE_PLD pending signatures
+ * on, if there are at least SG_PROBE_RATIO times as many pending
+ * signatures as pairs F4 would have for the same elements, see
+ * sg_f4_pairs(). Where there are fewer, the criteria of the signature-based
+ * run remove more than those of F4 and the run goes on. The test is made
+ * after each round once there are that many pending signatures. Over
+ * GF(16) and GF(256) the signature-based F4 is run by default with this
+ * test (see sig_f4_applicable()), as on the inputs where it does not pay
+ * it has grown to many pending signatures when F4 was faster. The
+ * environment variable NEOGB_SIG_PROBE gives the ratio from which the run
+ * hands over instead, 0 turns the test off, a negative value only prints
+ * the figures of the test, NEOGB_SIG_PROBE_MIN the least pending
+ * signatures. */
+#define SG_PROBE_PLD   30000
+#define SG_PROBE_RATIO 1.0
+static int sg_probe_gate(
+        sg_t *sg,
+        const md_t * const md
+        )
+{
+    double q = SG_PROBE_RATIO;
+    len_t pmin = SG_PROBE_PLD;
+    const char *e = getenv("NEOGB_SIG_PROBE");
+    if (e != NULL) {
+        q = atof(e);
+        if (q < 0.0) {
+            pmin = 100;
+        }
+    }
+    e = getenv("NEOGB_SIG_PROBE_MIN");
+    if (e != NULL) {
+        pmin = (len_t)atol(e);
+    }
+    if (q == 0.0 || (q > 0.0 && md->sig_f4 == 2) || sg->pld < pmin
+            || (q < 0.0 && sg->pld < 2 * sg->probe_pld)) {
+        return 0;
+    }
+    sg->probe_pld = sg->pld;
+    len_t a;
+    /* the degree up to which all signatures were reduced */
+    deg_t done = 0;
+    for (a = 0; a < sg->pld; ++a) {
+        if (a == 0 || sg->ps[a].deg - 1 < done) {
+            done = sg->ps[a].deg - 1;
+        }
+    }
+    const double rt = realtime();
+    uint64_t nsel, nlcm, nall;
+    const uint64_t k = sg_f4_pairs(sg, md, done, &nsel, &nlcm, &nall);
+    if (k == 0) {
+        return 0;
+    }
+    const double ratio = (double)sg->pld / (double)k;
+    if (md->info_level > 1) {
+        fprintf(VERBSTREAM, "probe: n=%u pld=%u K=%lu nall=%lu | ssel=%lu fsel=%lu nlcm=%lu | "
+                "ratio %.2f (%.3f s)\n", (unsigned)sg->ld, (unsigned)sg->pld,
+                (unsigned long)k, (unsigned long)nall, (unsigned long)0,
+                (unsigned long)nsel, (unsigned long)nlcm, ratio,
+                realtime() - rt);
+    }
+    return q > 0.0 && ratio >= q;
+}
+
 static void sg_free(
         sg_t *sg
         )
@@ -4118,11 +4293,10 @@ static int sig_f4_applicable(
         const md_t * const md
         )
 {
-    /* over GF(16) resp. GF(256) F4 is about as fast in the mean, and
-     * much faster on some inputs, the signature-based F4 is only run on
-     * request there */
-    return (md->sig_f4 > 0 || (md->sig_f4 < 0 && md->trace_level == NO_TRACER
-                && !is_gf2_ext(md->fc)))
+    /* over GF(16) resp. GF(256) it is run by default with the test of
+     * sg_probe_gate(), which hands over to F4 where the run has more
+     * pending signatures than F4 pairs */
+    return (md->sig_f4 > 0 || (md->sig_f4 < 0 && md->trace_level == NO_TRACER))
         && md->trace_level != APPLY_TRACER
         && md->fc > 2 && md->fc < ((uint64_t)1 << 62)
         && (md->fc < ((uint64_t)1 << 31)
@@ -4404,6 +4578,14 @@ static int sig_f4(
                 fprintf(VERBSTREAM, "\nsignature-based F4 hands over to F4 (degree)\n\n");
             }
             ok = 0;
+            break;
+        }
+        if (sg_probe_gate(&sg, md)) {
+            if (md->info_level > 0) {
+                fprintf(VERBSTREAM, "\nsignature-based F4 hands over to F4 (pairs of F4)\n\n");
+            }
+            ok = 0;
+            handed = 1;
             break;
         }
     }

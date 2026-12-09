@@ -606,9 +606,11 @@ static void hensel_mon_init(hensel_sys_t *hs) {
   for (long m = 0; m < mt->nmon; m++) {
     maxd = MAX(maxd, mt->deg[m]);
   }
-  char *need = malloc(mt->nmon);
+  /* nmon is never negative; saying so silences -Walloc-size-larger-than */
+  const size_t nneed = mt->nmon > 0 ? (size_t)mt->nmon : 0;
+  char *need = malloc(MAX(nneed, 1));
   for (long w = 0; w < 2; w++) {
-    memset(need, 0, mt->nmon);
+    memset(need, 0, nneed);
     const long np = w == 0 ? nv : nv * nv;
     const hensel_poly_t *Q = w == 0 ? hs->sys : hs->jac;
     for (long i = 0; i < np; i++) {

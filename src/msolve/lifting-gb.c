@@ -3084,9 +3084,11 @@ restart:
     int *bbad = (int *)calloc(bmax, sizeof(int));
     double *bstf4 = (double *)calloc(bmax, sizeof(double));
     int bpos = nb;
+#ifdef __GLIBC__
     /* number of polynomials lifted when the free memory was last returned
        to the system (see below) */
     int32_t trimmed = 0;
+#endif
     while(apply){
 
       if(bpos == bcnt){
@@ -3493,7 +3495,7 @@ restart:
       }
       if(dlift->lstart != lstart){
         if(info_level){
-          fprintf(VERBSTREAM, "<%.2f%%>", 100* (float)MIN((dlift->lstart + 1), (*modgbsp)->ld)/(*modgbsp)->ld);
+          fprintf(VERBSTREAM, "<%.2f%%>", 100* (float)dlift->lstart/(*modgbsp)->ld);
 	      fflush(VERBSTREAM);
         }
         lstart = dlift->lstart;

@@ -112,13 +112,13 @@ void print_fglm_data(
 
 
 void display_nmod_poly(FILE *file, nmod_poly_t pol){
-  fprintf(file, "[%ld,\n", pol->length-1);
+  fprintf(file, "[%lld,\n", (long long)(pol->length-1));
   if(pol->length != 0){
     fprintf(file, "[");
     for(long i = 0; i < pol->length - 1 ; i++){
-      fprintf(file, "%lu, ", pol->coeffs[i]);
+      fprintf(file, "%llu, ", (unsigned long long)pol->coeffs[i]);
     }
-    fprintf(file, "%lu]", pol->coeffs[pol->length - 1]);
+    fprintf(file, "%llu]", (unsigned long long)pol->coeffs[pol->length - 1]);
   }
   else{
     fprintf(file, "[0]");
@@ -128,7 +128,7 @@ void display_nmod_poly(FILE *file, nmod_poly_t pol){
 
 
 void display_fglm_param(FILE * file, param_t *param){
-  fprintf(file, "%ld,\n", param->charac);
+  fprintf(file, "%llu,\n", (unsigned long long)param->charac);
   fprintf(file, "%d,\n", param->nvars);
 
   display_nmod_poly(file, param->elim);
@@ -144,7 +144,7 @@ void display_fglm_param(FILE * file, param_t *param){
 }
 
 void display_fglm_param_maple(FILE * file, param_t *param){
-  fprintf(file, "[%ld, \n", param->charac);
+  fprintf(file, "[%llu, \n", (unsigned long long)param->charac);
   fprintf(file, "%d, \n", param->nvars);
 
   display_nmod_poly(file, param->elim);
@@ -175,8 +175,8 @@ static inline void mirror_points(nmod_berlekamp_massey_t B, szmat_t length){
 
 static inline void mirror_poly_solve(nmod_poly_t out, nmod_poly_t in, szmat_t length){
 
-  long i;
-  long m = MIN(in->length, length);
+  slong i;
+  slong m = MIN(in->length, length);
   if(out->alloc < length){
     nmod_poly_fit_length(out, length);
   }
@@ -194,7 +194,7 @@ static inline void mirror_poly_solve(nmod_poly_t out, nmod_poly_t in, szmat_t le
 static inline void mirror_poly_inplace(nmod_poly_t in){
   CF_t tmp;
   szmat_t mid = in->length / 2;
-  for(long i = 0; i < mid; i++){
+  for(slong i = 0; i < mid; i++){
     tmp = in->coeffs[i];
     in->coeffs[i] = in->coeffs[in->length - i - 1];
     in->coeffs[in->length - i - 1] = tmp;
@@ -263,7 +263,7 @@ static int invert_hankel_matrix(fglm_bms_data_t *data_bms, szmat_t dim){
 
         nmod_poly_zero(data_bms->BMS->rt);
         nmod_poly_set_coeff_ui(data_bms->BMS->rt, 0, 1);
-        for (long i = 0; i < 2*dim; i++){
+        for (slong i = 0; i < 2*dim; i++){
             nmod_poly_set_coeff_ui(data_bms->BMS->rt, 2*dim - (i+1),
                                  data_bms->BMS->points->coeffs[i]);
         }
@@ -280,7 +280,7 @@ static int invert_hankel_matrix(fglm_bms_data_t *data_bms, szmat_t dim){
             /* rt has been used as scratch space by nmod_em_gcd_preinstantiated */
             nmod_poly_zero(data_bms->BMS->rt);
             nmod_poly_set_coeff_ui(data_bms->BMS->rt, 0, 1);
-            for (long i = 0; i < 2*dim; i++){
+            for (slong i = 0; i < 2*dim; i++){
                 nmod_poly_set_coeff_ui(data_bms->BMS->rt, i+1,
                                        data_bms->BMS->points->coeffs[i]);
             }
@@ -313,7 +313,7 @@ static int invert_hankel_matrix(fglm_bms_data_t *data_bms, szmat_t dim){
 
             nmod_poly_zero(data_bms->BMS->rt);
             nmod_poly_set_coeff_ui(data_bms->BMS->rt, 0, 1);
-            for (long i = 0; i < 2*dim; i++){
+            for (slong i = 0; i < 2*dim; i++){
                 nmod_poly_set_coeff_ui(data_bms->BMS->rt, 2*dim - (i+1),
                                        data_bms->BMS->points->coeffs[i]);
             }
@@ -330,7 +330,7 @@ static int invert_hankel_matrix(fglm_bms_data_t *data_bms, szmat_t dim){
                 nmod_poly_scalar_mul_nmod(data_bms->Z1, data_bms->BMS->V1, inv);
 
                 nmod_poly_zero(data_bms->BMS->rt);
-                for (long i = 0; i < 2*dim; i++){
+                for (slong i = 0; i < 2*dim; i++){
                     nmod_poly_set_coeff_ui(data_bms->BMS->rt, i+1,
                                            data_bms->BMS->points->coeffs[i]);
                 }
@@ -486,6 +486,7 @@ static inline void sparse_mat_fglm_mult_vec(CF_t *res, sp_matfglm_t *mat,
   _avx2_matrix_vector_product(vres, mat->dense_mat, vec, mat->dst,
                               ncols, nrows, mod, pow2_precomp, st);
 #else
+  (void)st;
   non_avx_matrix_vector_product(vres, mat->dense_mat, vec,
 				ncols, nrows, prime);
 #endif
@@ -541,6 +542,7 @@ static inline void sparse_mat_fglm_colon_mult_vec(CF_t *res, sp_matfglmcol_t *ma
   _avx2_matrix_vector_product(vres, mat->dense_mat, vec, mat->dst,
                               ncols, nrows, mod, pow2_precomp, st);
 #else
+  (void)st;
   non_avx_matrix_vector_product(vres, mat->dense_mat, vec,
 				ncols, nrows, prime);
 #endif
@@ -1097,7 +1099,7 @@ static inline int invert_table_polynomial (param_t *param,
   nmod_poly_fit_length(data_bms->BMS->R0, length);
   nmod_poly_fit_length(data_bms->BMS->R0, length);
 
-  for (long i = 0; i < length; i++){
+  for (slong i = 0; i < length; i++){
 
     if (lambda == 0) {
       nmod_poly_set_coeff_ui (data_bms->BMS->R0,i,
@@ -1137,7 +1139,7 @@ static inline void divide_table_polynomials (param_t *param,
   nmod_poly_fit_length(data_bms->BMS->R0, length);
   nmod_poly_zero(data_bms->BMS->R1);
 
-  for (long i = 0; i < length; i++){
+  for (slong i = 0; i < length; i++){
     if (lambda == 0) {
       nmod_poly_set_coeff_ui (data_bms->BMS->R0,i,
 			      data->res[(length-i-1)*block_size+ncoord]);
@@ -1171,7 +1173,7 @@ static inline void divide_table_polynomials_colon (param_t *param,
   nmod_poly_zero (data_bms->BMS->R0);
   nmod_poly_fit_length(data_bms->BMS->R0, length);
 
-  for (long i = 0; i < length; i++){
+  for (slong i = 0; i < length; i++){
     if (lambda == 0) {
       nmod_poly_set_coeff_ui (data_bms->BMS->R0,i,
 			      data->res[(length-i-1)*block_size+ncoord]);
@@ -1607,7 +1609,7 @@ param_t *nmod_fglm_compute_trace_data(sp_matfglm_t *matrix, mod_t prime,
     fprintf(VERBSTREAM, "1 new           ");
     fprintf(VERBSTREAM, "%15.2f | %-13.2f\n",rt_fglm,crt_fglm);
   }
-  if (param->degelimpol < (long)dmin) {
+  if (param->degelimpol < dmin) {
       if (nrestart < 10) {
           if (info_level > 1) {
               fprintf(VERBSTREAM, "elimination polynomial of degree %ld < %u, "
@@ -1920,7 +1922,7 @@ int nmod_fglm_compute_apply_trace_data(sp_matfglm_t *matrix,
   }
   if(param->elim->length-1 != deg_init){
     if(info_level){
-      fprintf(VERBSTREAM, "Warning: Degree of elim poly = %ld\n", param->elim->length-1);
+      fprintf(VERBSTREAM, "Warning: Degree of elim poly = %lld\n", (long long)(param->elim->length-1));
     }
     return 1;
   }
@@ -2016,12 +2018,12 @@ guess_sequence_colon(sp_matfglmcol_t *matrix, fglm_data_t * data,
     data->vvec = tmp;
     /* data->res[i*block_size] = data->vecinit[0]; */
     acc = 0;
-    for (long k = 1; k < block_size/*2*(nvars-1)*/; k++) {
+    for (slong k = 1; k < block_size/*2*(nvars-1)*/; k++) {
       accparam[k-1] = 0;
     }
     for(szmat_t j = 0; j < matrix->ncols; j++){
       acc = (acc + (((uint64_t)leftvec[j]) * data->vecinit[j])) % prime;
-      for (long k = 1; k < block_size /*2*(nvars-1)*/; k++) {
+      for (slong k = 1; k < block_size /*2*(nvars-1)*/; k++) {
 	accparam[k-1] = (accparam[k-1] + (((uint64_t)leftvecparam[k-1][j]) * data->vecinit[j])) % prime;
       }
     }
@@ -2044,14 +2046,14 @@ guess_sequence_colon(sp_matfglmcol_t *matrix, fglm_data_t * data,
       /* printf ("guessing min poly\n"); */
       guess_minpoly_colon(param, data, data_bms, dimquot, tentative_degree,
                           lineqs, nvars, dim_ptr);
-      if (*dim_ptr < tentative_degree) {
+      if ((slong)*dim_ptr < tentative_degree) {
 	/* printf ("degree ok!\n"); */
 	free (data_backup);
 	break;
       } else {
 	nmod_berlekamp_massey_set_prime (data_bms->BMS,prime);
 	memcpy (data->pts,data_backup,i * sizeof(CF_t));
-	tentative_degree = MIN (3 * (*dim_ptr),matrix->ncols);
+	tentative_degree = MIN (3 * (slong)(*dim_ptr), (slong)matrix->ncols);
 	/* printf ("tentative degree = %d\n",tentative_degree); */
       }
     }

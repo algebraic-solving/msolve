@@ -127,6 +127,7 @@ checkdiff       = \
 			  test/diff/diff_one-31.sh \
 			  test/diff/diff_one-8.sh \
 			  test/diff/diff_one-qq.sh \
+			  test/diff/diff_param-prime-limit.sh \
 			  test/diff/diff_quadratic-nonradical-qq.sh \
 			  test/diff/diff_radical-shape-31.sh \
 			  test/diff/diff_radical-shape-qq.sh \

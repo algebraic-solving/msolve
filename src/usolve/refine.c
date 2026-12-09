@@ -70,7 +70,7 @@ void refine_all_roots_naive(mpz_t *upol, unsigned long int deg,
   mpz_init(middle[0]);
 
   for(unsigned long int j = 0; j < nb; j++){
-    while((roots+j)->k < prec && (roots+j)->isexact == 0){
+    while((roots+j)->k < (long)prec && (roots+j)->isexact == 0){
       refine_root_naive(upol, deg, roots+j, middle);
     }
   }

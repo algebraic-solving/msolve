@@ -1699,7 +1699,7 @@ static inline hi_t find_in_hash_table(
     for (j = 0; j < ht->evl; ++j) {
         h +=  ht->rn[j] * a[j];
     }
-    return is_contained_in_hash_table(a, ht, h, &k) ? k : 0;
+    return is_contained_in_hash_table(a, ht, h, &k) == 1 ? k : 0;
 }
 
 /* Copies the elements src->hm[idx[0]], ..., src->hm[idx[n-1]] to the

@@ -88,7 +88,7 @@ void free_rrec_data(rrec_data_t recdata);
 
 static void mpz_upoly_init(mpz_upoly_t poly, deg_t alloc) {
   mpz_t *tmp = NULL;
-  if (alloc) {
+  if (alloc > 0) {
     tmp = (mpz_t *)(malloc(alloc * sizeof(mpz_t)));
     if (tmp == NULL) {
       fprintf(ERRSTREAM, "Unable to allocate in mpz_upoly_init\n");
@@ -106,7 +106,7 @@ static void mpz_upoly_init(mpz_upoly_t poly, deg_t alloc) {
 
 static void mpz_upoly_init2(mpz_upoly_t poly, deg_t alloc, bits_t nbits) {
   mpz_t *tmp = NULL;
-  if (alloc) {
+  if (alloc > 0) {
     tmp = (mpz_t *)(malloc(alloc * sizeof(mpz_t)));
     if (tmp == NULL) {
       fprintf(ERRSTREAM, "Unable to allocate in mpz_upoly_init\n");
@@ -1809,6 +1809,9 @@ static inline int rational_reconstruction_param(
   }
   if(trace_det->mat_lifted == 1){
       check_matrix(trace_det, mat, prime);
+      if(trace_det->mat_lifted == 2 && info_level){
+          fprintf(VERBSTREAM, "[L]");
+      }
   }
   mpz_mul_ui(prod_crt, modulus, prime);
   if(trace_det->w_checked == trace_det->nrows && trace_det->mat_lifted == 0){
@@ -2417,6 +2420,9 @@ static int32_t *initial_modular_step(
                            necessarily correct */
                         free_fglm_param(bparam[0]);
                         *bparam = *test_nmod_param;
+                        /* the failure of the first run came from
+                           unlucky random vectors */
+                        *success = 1;
                     } else {
                         if(boo == 0) {
                             /* both parametrizations might be incorrect */
@@ -6596,23 +6602,31 @@ restart:
             bcf = NULL;
             free(param);
             param = NULL;
-            if (genericity_handling > 0) {
-              if (change_variable_order_in_input_system(gens, info_level)) {
-                goto restart;
-              }
-              if (genericity_handling == 2) {
-                if (add_linear_form_to_input_system(gens, info_level)) {
+            if (gens->field_char >= FGLM_SPARSE_MAX_PRIME) {
+              /* sparse-FGLM rejects the prime: no change of
+                 coordinates can help */
+              fprintf(ERRSTREAM, "Error: not implemented yet (rational ");
+              fprintf(ERRSTREAM, "parametrizations need a characteristic ");
+              fprintf(ERRSTREAM, "< %u)\n", FGLM_SPARSE_MAX_PRIME);
+            } else {
+              if (genericity_handling > 0) {
+                if (change_variable_order_in_input_system(gens, info_level)) {
                   goto restart;
                 }
+                if (genericity_handling == 2) {
+                  if (add_linear_form_to_input_system(gens, info_level)) {
+                    goto restart;
+                  }
+                }
               }
+              fprintf(ERRSTREAM, "\n=====> Computation failed <=====\n");
+              fprintf(ERRSTREAM, "Try to add a random linear form with ");
+              fprintf(ERRSTREAM, "a new variable\n");
+              fprintf(ERRSTREAM, "(smallest w.r.t. DRL) to the input system. ");
+              fprintf(ERRSTREAM, "This will\n");
+              fprintf(ERRSTREAM, "be done automatically if you run msolve with option\n");
+              fprintf(ERRSTREAM, "\"-c2\" which is the default.\n");
             }
-            fprintf(ERRSTREAM, "\n=====> Computation failed <=====\n");
-            fprintf(ERRSTREAM, "Try to add a random linear form with ");
-            fprintf(ERRSTREAM, "a new variable\n");
-            fprintf(ERRSTREAM, "(smallest w.r.t. DRL) to the input system. ");
-            fprintf(ERRSTREAM, "This will\n");
-            fprintf(ERRSTREAM, "be done automatically if you run msolve with option\n");
-            fprintf(ERRSTREAM, "\"-c2\" which is the default.\n");
           }
           if(b == 2){
             free(bld);

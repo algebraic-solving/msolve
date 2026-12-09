@@ -47,6 +47,7 @@ checkdiff       = \
 			  test/diff/diff_trace-cache-compressed-qq.sh \
 			  test/diff/diff_multi-primes-qq.sh \
 			  test/diff/diff_multi-primes-support-qq.sh \
+			  test/diff/diff_multi-primes-elim-qq.sh \
 			  test/diff/diff_threads-qq.sh \
 			  test/diff/diff_guided-learning-qq.sh \
 			  test/diff/diff_zero-coefficients-p7.sh \
@@ -62,6 +63,7 @@ checkdiff       = \
 			  test/diff/diff_eco6-31.sh \
 			  test/diff/diff_eco6-qq.sh \
 			  test/diff/diff_elim-31.sh \
+			  test/diff/diff_elim-full-qq.sh \
 			  test/diff/diff_elim-qq.sh \
 			  test/diff/diff_elim-drl-31.sh \
 			  test/diff/diff_elim-drl-qq.sh \
@@ -91,6 +93,7 @@ checkdiff       = \
 			  test/diff/diff_kat7-30.sh \
 			  test/diff/diff_kat7-qq.sh \
 			  test/diff/diff_kat8-qq-truncate.sh \
+			  test/diff/diff_kat8-qq-trapped-1st-prime.sh \
 			  test/diff/diff_kat8-qq-trapped-L.sh \
 			  test/diff/diff_lexgb-longchain-31.sh \
 			  test/diff/diff_lexgb-lowerset-31.sh \

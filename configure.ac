@@ -302,6 +302,10 @@ AC_CONFIG_LINKS([
  output_files/elim-31.g2.e1.res:output_files/elim-31.g2.e1.res
  output_files/elim-31.g2.e2.res:output_files/elim-31.g2.e2.res
  test/diff/diff_elim-31.sh:test/diff/diff_elim-31.sh
+ input_files/elim-full-qq.ms:input_files/elim-full-qq.ms
+ output_files/elim-full-qq.g2.e1.res:output_files/elim-full-qq.g2.e1.res
+ output_files/elim-full-qq.g2.e2.res:output_files/elim-full-qq.g2.e2.res
+ test/diff/diff_elim-full-qq.sh:test/diff/diff_elim-full-qq.sh
  input_files/elim-qq.ms:input_files/elim-qq.ms
  output_files/elim-qq.g2.e1.res:output_files/elim-qq.g2.e1.res
  output_files/elim-qq.g2.e2.res:output_files/elim-qq.g2.e2.res
@@ -400,8 +404,11 @@ AC_CONFIG_LINKS([
  input_files/kat8-qq-truncate.ms:input_files/kat8-qq-truncate.ms
  output_files/kat8-qq-truncate.res:output_files/kat8-qq-truncate.res
  test/diff/diff_kat8-qq-truncate.sh:test/diff/diff_kat8-qq-truncate.sh
+ input_files/kat8-qq-trapped-1st-prime.ms:input_files/kat8-qq-trapped-1st-prime.ms
+ output_files/kat8-qq-trapped-1st-prime.P2.res:output_files/kat8-qq-trapped-1st-prime.P2.res
+ test/diff/diff_kat8-qq-trapped-1st-prime.sh:test/diff/diff_kat8-qq-trapped-1st-prime.sh
  input_files/kat8-qq-trapped-L.ms:input_files/kat8-qq-trapped-L.ms
- output_files/kat8-qq-trapped-L.res:output_files/kat8-qq-trapped-L.res
+ output_files/kat8-qq-trapped-L.P2.res:output_files/kat8-qq-trapped-L.P2.res
  test/diff/diff_kat8-qq-trapped-L.sh:test/diff/diff_kat8-qq-trapped-L.sh
  input_files/lexgb-longchain-31.ms:input_files/lexgb-longchain-31.ms
  output_files/lexgb-longchain-31.x2.res:output_files/lexgb-longchain-31.x2.res
@@ -597,6 +604,7 @@ AC_CONFIG_LINKS([
  test/diff/diff_kat7-qq-wide.sh:test/diff/diff_kat7-qq-wide.sh
  test/diff/diff_multi-primes-qq.sh:test/diff/diff_multi-primes-qq.sh
  test/diff/diff_multi-primes-support-qq.sh:test/diff/diff_multi-primes-support-qq.sh
+ test/diff/diff_multi-primes-elim-qq.sh:test/diff/diff_multi-primes-elim-qq.sh
  input_files/multi-primes-support-qq.ms:input_files/multi-primes-support-qq.ms
  output_files/multi-primes-support-qq.res:output_files/multi-primes-support-qq.res
  input_files/multi-primes-support2-qq.ms:input_files/multi-primes-support2-qq.ms

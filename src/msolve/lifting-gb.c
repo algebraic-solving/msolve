@@ -3543,17 +3543,18 @@ uint64_t export_results_from_groebner_qq(
         int32_t **bexp, /* basis exponent vectors */
         void **bcf,     /* coefficients of basis elements */
         void *(*mallocp) (size_t),
-        const int32_t elim_block_len,
         const int32_t print_gb, /* if this is 1, only leading monomials are exported */
         gb_modpoly_t gb
         )
 {
     int64_t nelts = gb->ld;
-    /* Over QQ, if eliminating, these variables are no longer included in */
-    /* gb->nv, thus we need to help us with adding elim_block_len */
-    /* correspondingly when exporting the basis. */
+    /* Over QQ, if only the basis of the elimination ideal is lifted, the
+     * eliminated variables are not included in the leading monomials
+     * gb->ldm, i.e. gb->nv < nve, see lifted_nvars(). They are the first
+     * nve - nv variables, the exported exponent vectors have nve entries. */
     int32_t nv    = gb->nv;
     int32_t nve   = gb->bht->nv;
+    const int32_t nelim = nve - nv;
 
     *bld  = nelts;
 
@@ -3614,7 +3615,7 @@ uint64_t export_results_from_groebner_qq(
         hm  = gb->hm[p]+OFFSET;
         int32_t l = gb->modpolys[p]->len;
         for(int32_t n = 0; n < nv; n++){
-            exp[term * nve + n + elim_block_len] = gb->ldm[p * nv + n];
+            exp[term * nve + n + nelim] = gb->ldm[p * nv + n];
         }
         mpz_set(cf_qq[term], gb->modpolys[p]->lm);
 
@@ -3836,6 +3837,20 @@ void print_msolve_gbtrace_qq(data_gens_ff_t *gens,
  * 3.  an array of all exponents of all generators in the order:
  *     first all exponents of generator 1, then all of generator 2, ...
  *
+ *  The exponent vectors of the returned basis have nr_vars entries.
+ *
+ *  For an elimination order (elim_block_len > 0):
+ *  elim_full_basis  0 - only the elements of the basis of the elimination
+ *                       ideal are lifted and returned,
+ *                   1 - the full Groebner basis w.r.t. the elimination
+ *                       order is lifted and returned (option
+ *                       --elim-full-basis);
+ *  elim_drl         whether the Groebner basis w.r.t. the degree reverse
+ *                   lexicographical order is computed first (option
+ *                   --elim-drl): 0 - never, 1 - always, 2 - if there are
+ *                   at least as many equations as variables and more than
+ *                   one variable is eliminated (default of the command line).
+ *
  *  RETURNs the length of the jl_basis array */
 int64_t export_groebner_qq(
                 void *(*mallocp) (size_t),
@@ -3862,16 +3877,20 @@ int64_t export_groebner_qq(
         const int32_t reduce_gb,
         const int32_t pbm_file,
         const int32_t truncate_lifting,
-        const int32_t info_level
+        const int32_t info_level,
+        const int32_t elim_full_basis,
+        const int32_t elim_drl
         )
 {
-    if (msolve_gb_lifting != 2) {
+    /* --elim-full-basis is only known to this lifting, as in
+     * print_msolve_gbtrace_qq */
+    if (msolve_gb_lifting != 2 && !elim_full_basis) {
         /* the lifting of lifting-gb-sig.c, see option --gb-lifting */
         return gl_export_groebner_qq(mallocp, bld, blen, bexp, bcf, lens,
                 exps, cfs, field_char, mon_order, elim_block_len, nr_vars,
                 nr_gens, ht_size, nr_threads, max_nr_pairs, reset_ht,
                 la_option, print_gb, reduce_gb, pbm_file, truncate_lifting,
-                info_level);
+                info_level, elim_drl);
     }
 
     /* timings */
@@ -3903,6 +3922,9 @@ int64_t export_groebner_qq(
         fprintf(ERRSTREAM, "Bad input data, stopped computation.\n");
         exit(1);
     }
+    /* as in groebner_qq */
+    md->elim_full_basis = elim_full_basis;
+    md->elim_drl = elim_drl;
 
     initialize_mstrace(msd, md, bs);
     int err = 0;
@@ -3915,6 +3937,7 @@ int64_t export_groebner_qq(
         fprintf(ERRSTREAM, "Problem with groebner_qq, stopped computation.\n");
         exit(1);
     }
+    free_elim_drl_data(md);
 
     /* timings */
     ct1 = cputime();
@@ -3925,7 +3948,7 @@ int64_t export_groebner_qq(
     get_and_print_final_statistics(VERBSTREAM, md, bs);
 
     int64_t nterms  = export_results_from_groebner_qq(bld, blen, bexp,
-                                                      bcf, mallocp, elim_block_len, print_gb, (*modgbsp));
+                                                      bcf, mallocp, print_gb, (*modgbsp));
 
     /* free and clean up */
     free_mstrace(msd, md);

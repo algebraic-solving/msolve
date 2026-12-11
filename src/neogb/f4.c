@@ -2214,11 +2214,22 @@ int64_t export_f4_64(
 
     int success = 0;
 
+    /* as the command line: the probabilistic linear algebra is not used
+     * for characteristics < 2^15, including GF(16) and GF(256) */
+    int32_t la = la_option;
+    if (field_char > 0 && field_char < ((uint64_t)1 << 15) && la > 2) {
+        if (info_level) {
+            fprintf(ERRSTREAM, "Warning: characteristic is too low for choosing \nprobabilistic linear algebra\n");
+            fprintf(ERRSTREAM, "\t linear algebra option set to 2\n");
+        }
+        la = 2;
+    }
+
     const int32_t use_signatures    =   0;
     success = initialize_gba_input_data(&bs, &bht, &md,
             lens, exps, cfs, field_char, mon_order, elim_block_len,
             nr_vars, nr_gens, 0 /* # normal forms */, ht_size,
-            nr_threads, max_nr_pairs, reset_ht, la_option, use_signatures,
+            nr_threads, max_nr_pairs, reset_ht, la, use_signatures,
             reduce_gb, pbm_file, 0 /*truncate_lifting*/, info_level);
 
     /* all input generators are invalid */

@@ -590,7 +590,7 @@ static sp_multimatfglm_t *lexgb_matrices_view(const fglm_trace_t *tr, CF_t *dm,
 
 /* Output in the format of print_lex_basis, with integer coefficients
  * (denominators cleared polynomial by polynomial) */
-static void lexgb_print_term(FILE *f, const mpz_t c, const int32_t *e,
+static void lexgb_print_term(strbuf_t *b, const mpz_t c, const int32_t *e,
                              const int nv, char **vnames, const int first){
   int one = 1;
   for(int i = 0; i < nv; i++) {
@@ -599,31 +599,61 @@ static void lexgb_print_term(FILE *f, const mpz_t c, const int32_t *e,
       }
   }
   if(mpz_sgn(c) > 0 && !first) {
-      fprintf(f, "+");
+      strbuf_put(b, "+", 1);
   }
   int star = 0;
   if(one || mpz_cmpabs_ui(c, 1) != 0){
-    mpz_out_str_10(f, c);
+    strbuf_coef(b, c);
     star = 1;
   } else if(mpz_sgn(c) < 0) {
-    fprintf(f, "-");
+    strbuf_put(b, "-", 1);
   }
   if(!one){
     for(int i = 0; i < nv; i++){
       if(!e[i]) continue;
-      if(star) fprintf(f, "*");
-      if(e[i] == 1) fprintf(f, "%s", vnames[i]);
-      else fprintf(f, "%s^%d", vnames[i], e[i]);
+      if(star) strbuf_put(b, "*", 1);
+      strbuf_puts(b, vnames[i]);
+      if(e[i] != 1){
+        char x[16];
+        strbuf_put(b, x, snprintf(x, sizeof(x), "^%d", e[i]));
+      }
       star = 1;
     }
   }
 }
 
+/* terms s_hi, .., s_lo of the j-th polynomial (lm * LM + sum cf_qq[k] s_k) */
+static void lexgb_format_terms(strbuf_t *b, const fglm_lex_staircase_t *lex,
+                               gb_modpoly_t modgbs, const int32_t j,
+                               char **vnames, const int64_t hi,
+                               const int64_t lo){
+  const int nv = lex->nvars;
+  const modpolys_struct *P = modgbs->modpolys[j];
+  for(int64_t k = hi; k >= lo; k--){
+    if(mpz_sgn(P->cf_qq[k]) == 0) continue;
+    lexgb_print_term(b, P->cf_qq[k], lex->S + (uint64_t)k * nv, nv,
+                     vnames, 0);
+  }
+}
+
+static void lexgb_write_leading_term(FILE *file,
+                                     const fglm_lex_staircase_t *lex,
+                                     gb_modpoly_t modgbs, const int32_t j,
+                                     char **vnames){
+  const int nv = lex->nvars;
+  strbuf_t b = {NULL, 0, 0};
+  lexgb_print_term(&b, modgbs->modpolys[j]->lm,
+                   lex->g_lm + (uint64_t)j * nv, nv, vnames, 1);
+  fwrite(b.s, 1, b.len, file);
+  free(b.s);
+}
+
 /* Lex Gb over Q; if lead_ideal_only, only its leading ideal is printed
  * (-x 1, modgbs may be NULL), in the format of -g 1 over Q */
 static void lexgb_print(FILE *file, const fglm_lex_staircase_t *lex,
-                        const gb_modpoly_t modgbs, char **vnames,
-                        const int lead_ideal_only){
+                        gb_modpoly_t modgbs, data_gens_ff_t *gens,
+                        const int lead_ideal_only, const int nthreads){
+  char **vnames = gens->vnames;
   const int nv = lex->nvars;
   if (lead_ideal_only) {
       fprintf(file, "#Leading ideal data\n");
@@ -669,19 +699,8 @@ static void lexgb_print(FILE *file, const fglm_lex_staircase_t *lex,
     return;
   }
   fprintf(file, "[");
-  for(int32_t j = 0; j < lex->ngens; j++){
-    const modpolys_struct *P = modgbs->modpolys[j];
-    /* lm * LM + sum cf_qq[k] s_k */
-    lexgb_print_term(file, P->lm, lex->g_lm + (uint64_t)j * nv, nv, vnames, 1);
-    for(szmat_t k = lex->g_ntail[j]; k-- > 0; ){
-      if(mpz_sgn(P->cf_qq[k]) == 0) continue;
-      lexgb_print_term(file, P->cf_qq[k], lex->S + (uint64_t)k * nv, nv, vnames, 0);
-    }
-    if (j < lex->ngens -1) {
-        fprintf(file, ",\n");
-    }
-  }
-  fprintf(file, "]:\n");
+  display_modpolys_by_chunks(file, modgbs, lex->ngens, nthreads, gens, lex,
+                             ",\n");
 }
 
 /* the time spent between open and close is counted as output time */
@@ -881,8 +900,8 @@ static int print_msolve_lexgb_qq(data_gens_ff_t *gens, msflags_t flags){
       } else {
         output_timer_t ot;
         FILE *f = lexgb_open_output(flags->files, &ot);
-        lexgb_print(f, &tr.lex, NULL, gens->vnames,
-                    flags->print_gb == 3);
+        lexgb_print(f, &tr.lex, NULL, gens,
+                    flags->print_gb == 3, flags->nr_threads);
         lexgb_close_output(f, flags->files, &ot);
       }
       free(res);
@@ -1160,8 +1179,8 @@ static int print_msolve_lexgb_qq(data_gens_ff_t *gens, msflags_t flags){
       } else {
         output_timer_t ot;
         FILE *f = lexgb_open_output(flags->files, &ot);
-        lexgb_print(f, &tr.lex, modgbs, gens->vnames,
-                    flags->print_gb == 3);
+        lexgb_print(f, &tr.lex, modgbs, gens,
+                    flags->print_gb == 3, flags->nr_threads);
         lexgb_close_output(f, flags->files, &ot);
       }
     } else if(info_level){

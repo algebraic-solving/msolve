@@ -36,8 +36,19 @@ md_t *copy_meta_data(
     md->application_nr_add  = 0;
     md->application_nr_red  = 0;
     md->zz_nonunit = 0;
+    md->sg_keep  = NULL;
+    md->sg_nkeep = 0;
     md->zz_roff = NULL;
     md->zz_rbi  = NULL;
+    md->rc      = NULL;
+    md->rdc_stamp = NULL;
+    md->rdc_red   = NULL;
+    md->rdc_sz    = 0;
+    md->vm      = NULL;
+    md->vmn     = 0;
+    md->lev8    = NULL;
+    md->ltd     = NULL;
+    md->lev8_off = 0;
 
     if (md->fc < (uint32_t)(1u) << 8) {
         md->ff_bits = 8;
@@ -54,6 +65,26 @@ md_t *copy_meta_data(
     return md;
 }
 
+static void free_row_cache(
+        md_t *md
+        )
+{
+    rc_t *rc = md->rc;
+    if (rc == NULL) {
+        return;
+    }
+    for (uint64_t i = 0; i < rc->nr; ++i) {
+        free(rc->ids[i]);
+    }
+    free(rc->slot);
+    free(rc->key);
+    free(rc->ids);
+    free(rc->bi);
+    free(rc->em);
+    free(rc);
+    md->rc = NULL;
+}
+
 void free_meta_data(
      md_t **mdp
      )
@@ -67,6 +98,16 @@ void free_meta_data(
     free(md->tcok);
     free(md->zz_roff);
     free(md->zz_rbi);
+    free_row_cache(md);
+    free(md->rdc_stamp);
+    free(md->rdc_red);
+    for (len_t i = 0; i < md->sg_nkeep && md->sg_keep != NULL; ++i) {
+        free(md->sg_keep[i]);
+    }
+    free(md->sg_keep);
+    free(md->vm);
+    free(md->lev8);
+    free(md->ltd);
 
     ht_t *ht = md->ht;
     if (ht != NULL) {

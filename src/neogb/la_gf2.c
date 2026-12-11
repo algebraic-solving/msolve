@@ -205,6 +205,24 @@ static inline cf8_t *gf2_ones(
     return cf;
 }
 
+/* whether the linear algebra stops, as its deadline is passed */
+static inline int gf2_stopped(
+        const mat_t * const mat
+        )
+{
+    if (mat->deadline == 0) {
+        return 0;
+    }
+    if (__atomic_load_n(&mat->work_stop, __ATOMIC_RELAXED)) {
+        return 1;
+    }
+    if (cputime() > mat->deadline) {
+        __atomic_store_n((int32_t *)&mat->work_stop, 1, __ATOMIC_RELAXED);
+        return 1;
+    }
+    return 0;
+}
+
 /* Reduces the bit vector dr by the pivots pivs starting at column sc.
  * The remainder is returned as sparse row, its coefficients are stored in
  * mat->cf_8[tmp_pos], NULL is returned if the remainder is zero.
@@ -367,7 +385,8 @@ static len_t reduce_dense_row_by_dense_pivots_gf2(
 static void interreduce_dense_matrix_gf2(
         uint64_t **dm,
         const len_t ncr,
-        const int32_t nthrds
+        const int32_t nthrds,
+        mat_t *mat
         )
 {
     len_t i, n = 0;
@@ -382,7 +401,7 @@ static void interreduce_dense_matrix_gf2(
         }
     }
     len_t e = n;
-    while (e > 1) {
+    while (e > 1 && !gf2_stopped(mat)) {
         const len_t s = e > bs ? e - bs : 0;
         /* interreduce the rows of the block */
         for (r = (int64_t)e-2; r >= (int64_t)s; --r) {
@@ -406,7 +425,7 @@ static void interreduce_dense_matrix_gf2(
                             nw - (c >> 6));
                 }
             }
-        }
+                }
         e = s;
     }
     free(pc);
@@ -498,7 +517,7 @@ static int interreduce_new_pivots_dense_gf2(
         free(row);
         pivs[ncl+i] = NULL;
     }
-    interreduce_dense_matrix_gf2(dm, ncr, nthrds);
+    interreduce_dense_matrix_gf2(dm, ncr, nthrds, mat);
 
     len_t npivs = 0;
     for (i = ncr; i > 0; --i) {
@@ -597,6 +616,14 @@ static void exact_sparse_reduced_echelon_form_gf2(
         const len_t gs  = g * gl;
         const len_t ge  = gs + gl < nrl ? gs + gl : nrl;
         const int tid   = omp_get_thread_num();
+        if (gf2_stopped(mat)) {
+            /* the rows are not reduced */
+            for (i = gs; i < ge; ++i) {
+                free(upivs[i]);
+                upivs[i] = NULL;
+            }
+            continue;
+        }
         len_t grp[GF2_NR];
         hm_t *rcs[GF2_NR];
         len_t rcl[GF2_NR];
@@ -759,6 +786,14 @@ static uint64_t **sparse_AB_CD_linear_algebra_gf2(
         uint64_t *drl = dr + (uint64_t)omp_get_thread_num() * tsz;
         const len_t f = i * gl;
         const len_t l = f + gl < nrl ? gl : nrl - f;
+        if (gf2_stopped(mat)) {
+            /* the rows are not reduced */
+            for (len_t r = 0; r < l; ++r) {
+                free(upivs[f+r]);
+                upivs[f+r] = NULL;
+            }
+            continue;
+        }
         if (gsz > 0) {
             hm_t *rcs[GF2_NR];
             len_t rcl[GF2_NR];
@@ -803,8 +838,8 @@ static uint64_t **sparse_AB_CD_linear_algebra_gf2(
                     c = gf2_next_bit(drl, c+1, ncl)) {
                 const hm_t * const piv = pivs[c];
                 gf2_flip_bits(drl, piv + OFFSET, piv[LENGTH]);
-            }
-            uint64_t *row = NULL;
+                    }
+                    uint64_t *row = NULL;
             for (len_t c = gf2_next_bit(drl, ncl, ncols); c < ncols;
                     c = gf2_next_bit(drl, c+1, ncols)) {
                 if (row == NULL) {
@@ -873,6 +908,10 @@ static uint64_t **exact_dense_linear_algebra_gf2(
     for (i = 0; i < ntr; ++i) {
         uint64_t *dr = tbr[i];
         len_t c = 0;
+        if (gf2_stopped(mat)) {
+            free(dr);
+            continue;
+        }
         do {
             c = reduce_dense_row_by_dense_pivots_gf2(dr, c, nps, ncr);
             if (c == ncr) {
@@ -881,7 +920,7 @@ static uint64_t **exact_dense_linear_algebra_gf2(
             }
             k = __sync_bool_compare_and_swap(&nps[c], NULL, dr);
         } while (!k);
-    }
+        }
     free(tbr);
 
     npivs = 0;
@@ -947,7 +986,7 @@ static void exact_sparse_linear_algebra_gf2(
         uint64_t **dm = sparse_AB_CD_linear_algebra_gf2(mat, st);
         if (mat->np > 0) {
             dm  = exact_dense_linear_algebra_gf2(dm, mat, st);
-            interreduce_dense_matrix_gf2(dm, mat->ncr, st->nthrds);
+            interreduce_dense_matrix_gf2(dm, mat->ncr, st->nthrds, mat);
         }
         convert_to_sparse_matrix_rows_gf2(mat, dm);
         if (dm) {

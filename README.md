@@ -89,7 +89,7 @@ is doing. Try this.
 
 `msolve` computes Groebner bases when the base field is either the field of rational numbers 
 or a prime field
-(characteristic should be less than 2^52; for characteristics of at least 2^31
+(characteristic should be less than 2^62; for characteristics of at least 2^31
 only Groebner bases can be computed), or GF(16) resp. GF(256), see below.
 It also computes Groebner bases in the boolean ring over GF(2), see below.
 
@@ -171,8 +171,8 @@ computed again). It is selected by the flag
 with `SIG` one of
 
 - `-1` the signature-based F4 is used for computations over prime fields
-  (over GF(16) and GF(256) only on request, see below), but not for
-  learning traces over the rationals;
+  and over GF(16) and GF(256) (with a further test for hand-over there, see
+  below), but not for learning traces over the rationals;
 - `0` never, plain F4 is used;
 - `1` also for learning the traces of computations over the rationals;
 - `2` as `1`, but without handing over to F4 (for testing);
@@ -202,11 +202,23 @@ on.
 
 ### Prime fields, GF(16) and GF(256)
 
-Over prime fields below 2^31 the signature-based F4 is on by default. Over
-the binary extension fields GF(16) and GF(256) F4 is about as fast on
-average and much faster on some inputs, so the signature-based F4 is only
-run there with `--signature-f4 1` or `2`. Over GF(2) and in the boolean ring
-it is not available.
+Over prime fields below 2^31 the signature-based F4 is on by default. It is
+also on by default over the binary extension fields GF(16) and GF(256), where
+it hands over to F4 with one more test: once at least 30000 signatures are
+pending, the run counts the S-pairs which F4's own criteria (Gebauer and
+Moeller) would leave for the elements found so far and which are of a degree
+above the one up to which all signatures are reduced. It hands over if there
+are at least as many pending signatures as such pairs, i.e. if the criteria
+of the signature-based run remove no more than those of F4. The figures are
+printed with `-v 2` as lines `probe: ...`. The environment variable
+`NEOGB_SIG_PROBE` sets the ratio from which the run hands over (0 turns the
+test off, a negative value only prints the figures) and
+`NEOGB_SIG_PROBE_MIN` the number of pending signatures from which it is made.
+On 156 inputs over GF(16) and GF(256) on which F4 takes at least 0.5 s with
+one thread, the computation took 0.90 times as long as F4 on average (0.90
+for the 88 inputs on which F4 takes 2 s or more, at most 1.46 times as long
+on any input) and used 0.88 times the memory, with the same bases. Over GF(2)
+and in the boolean ring it is not available.
 
 ### Groebner bases over the rationals
 

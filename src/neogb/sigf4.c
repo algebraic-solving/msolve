@@ -54,18 +54,30 @@
 #define SG_PAIR_WORK_DEN 2
 /* a round is stopped once its reductions take more than SG_WORK_GROWTH
  * times the multiply-adds of the round before and more than SG_WORK_MIN,
- * see sg_round(). Dense quadratic systems over GF(65521) grow by up to 22
- * times in their fifth degree, where F4 has many more zero reductions,
- * while the rounds handing over better grow by more than 27 times. */
-#define SG_WORK_GROWTH 24
+ * see sg_round(). F4 goes on from the elements found so far, so the work
+ * of a round which is finished is not lost, but rounds much larger than
+ * the one before are the ones where F4 is faster. Dense quadratic systems
+ * over GF(65521) grow by up to 22 times in their fifth degree, where F4
+ * has many more zero reductions, while the rounds handing over better grow
+ * by more than 27 times. */
+#define SG_WORK_GROWTH 400
 #define SG_WORK_MIN ((uint64_t)1 << 27)
 #define SG_EARLY        2     /* gap between signature and lead degree */
 #define SG_GAP          4
 #define SG_EARLY_ROUND  25    /* least new elements of the early round */
+/* with up to SG_EARLY_THREADS threads a round has to make this many new
+ * elements to be the early round: the few zero reductions of a small round
+ * do not show those of the later rounds, where F4 has many more than the
+ * signature-based run (eco-n, rab-eco-n), and the rounds of the signature-
+ * based F4 have less parallelism than its linear algebra, which pays
+ * for more threads */
+#define SG_EARLY_ROUND_FEW 100
+#define SG_EARLY_THREADS   4
 /* the early round hands over for fewer zero reductions than this
  * percentage of its new elements, see sg_hand_over() */
 #define SG_EARLY_ZERO        25
 #define SG_EARLY_ZERO_LEARN  40
+#define SG_LARGE        150   /* least new elements of a large round */
 #define SG_OUTGROWN_MIN 5     /* least new elements of a round tested */
 
 /* Packed monomials: the exponents of the variables in lanes of SG_LB bits,
@@ -467,16 +479,22 @@ struct sg_t
     sg_sig_t *ps;       /* pending signatures */
     len_t pld;
     len_t psz;
-    uint32_t fc;
+    uint64_t fc;
     ht_t *bht;
     ht_t *sht;
     /* the signatures of the rows of a round: most rows are reducer rows,
      * their signatures are not kept in bht */
     ht_t *rst;
+    /* the terms of the rows kept in md->rc, and their positions in sht in
+     * this round, see sig_cached_multiplied_polys() */
+    ht_t *cht;
+    hi_t *cmap;
+    hl_t cmsz;
     exp_t *e0, *e1, *e2, *e3; /* scratch exponent vectors */
     /* handover state */
     int early_done;
     int gap_done;
+    len_t probe_pld;    /* pending signatures at the last probe of the pairs of F4 */
     const gf2x_t *gx;   /* the tables of GF(16) resp. GF(256), NULL over
                          * prime fields */
     /* statistics */
@@ -619,6 +637,44 @@ static inline uint64_t sg_mask(
     return m;
 }
 
+/* The bit j of the result is set for the masks m[j], j < n <= 64, with
+ * m[j] & nm == 0, i.e. the syzygies whose variables are in the ones of the
+ * signature. */
+static inline uint64_t sg_mask_pass(
+        const uint64_t * const m,
+        const len_t n,
+        const uint64_t nm
+        )
+{
+    len_t j = 0;
+    uint64_t bits = 0;
+#if defined(__AVX512F__)
+    const __m512i nv = _mm512_set1_epi64((long long)nm);
+    for (; j + 8 <= n; j += 8) {
+        bits |= (uint64_t)_mm512_testn_epi64_mask(
+                _mm512_loadu_si512((const void *)(m + j)), nv) << j;
+    }
+#elif defined(__AVX2__)
+    const __m256i nv = _mm256_set1_epi64x((long long)nm);
+    const __m256i zero = _mm256_setzero_si256();
+    for (; j + 4 <= n; j += 4) {
+        const __m256i c = _mm256_cmpeq_epi64(_mm256_and_si256(
+                    _mm256_loadu_si256((const __m256i *)(m + j)), nv), zero);
+        bits |= (uint64_t)(unsigned)_mm256_movemask_pd(_mm256_castsi256_pd(c)) << j;
+    }
+#elif defined(__aarch64__)
+    const uint64x2_t nv = vdupq_n_u64(nm);
+    for (; j + 2 <= n; j += 2) {
+        const uint64x2_t c = vceqzq_u64(vandq_u64(vld1q_u64(m + j), nv));
+        bits |= ((vgetq_lane_u64(c, 0) & 1) | ((vgetq_lane_u64(c, 1) & 1) << 1)) << j;
+    }
+#endif
+    for (; j < n; ++j) {
+        bits |= (uint64_t)((m[j] & nm) == 0) << j;
+    }
+    return bits;
+}
+
 /* is the signature with index ix and packed module monomial w divisible
  * by a syzygy signature? */
 static inline int sg_is_syzygy(
@@ -639,10 +695,12 @@ static inline int sg_is_syzygy(
     if (!(s->m[h] & nm) && sg_divides_packed(s->w + (unsigned long)h * nw, w, nw)) {
         return 1;
     }
-    for (i = 0; i < s->ld; ++i) {
-        if (s->m[i] & nm) {
-            continue;
-        }
+    len_t i0;
+    for (i0 = 0; i0 < s->ld; i0 += 64) {
+        uint64_t bits = sg_mask_pass(s->m + i0, s->ld - i0 < 64 ? s->ld - i0 : 64, nm);
+        while (bits != 0) {
+        i = i0 + (len_t)__builtin_ctzll(bits);
+        bits &= bits - 1;
         if (sg_divides_packed(s->w + (unsigned long)i * nw, w, nw)) {
             /* the syzygies dividing often move to the front */
             const len_t f = i / 2;
@@ -661,6 +719,7 @@ static inline int sg_is_syzygy(
             ((sg_t *)sg)->syzhit[ix] = f;
             return 1;
         }
+        }
     }
     return 0;
 }
@@ -676,10 +735,15 @@ static inline int sg_is_syzygy_ro(
     const len_t nw  = sg->nw;
     const sg_syz_t * const s = sg->syz + ix;
     const uint64_t nm = ~sg_mask(w, sg->bht->nv);
-    for (i = 0; i < s->ld; ++i) {
-        if (!(s->m[i] & nm)
-                && sg_divides_packed(s->w + (unsigned long)i * nw, w, nw)) {
-            return 1;
+    len_t i0;
+    for (i0 = 0; i0 < s->ld; i0 += 64) {
+        uint64_t bits = sg_mask_pass(s->m + i0, s->ld - i0 < 64 ? s->ld - i0 : 64, nm);
+        while (bits != 0) {
+            i = i0 + (len_t)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            if (sg_divides_packed(s->w + (unsigned long)i * nw, w, nw)) {
+                return 1;
+            }
         }
     }
     return 0;
@@ -1353,6 +1417,7 @@ static void sg_reducer_index(
     ri->sdm = (sdm_t *)malloc((unsigned long)(n + 1) * sizeof(sdm_t));
     ri->vm  = (uint64_t *)malloc((unsigned long)(n + 1) * sizeof(uint64_t));
     ri->pos = (len_t *)malloc((unsigned long)(n + 1) * sizeof(len_t));
+    ri->rend = NULL;
     ri->ev  = (exp_t *)malloc((unsigned long)(n + 1) * evl * sizeof(exp_t));
     for (i = 0; i < n; ++i) {
         const hm_t lm = sg->e[ro[i]].p[OFFSET];
@@ -1500,6 +1565,18 @@ static sg_row_t sg_multiple(
     return row;
 }
 
+/* x mod p for 0 <= x < 2^64 with bm = barrett_multiplier(p): the reductions
+ * of dense rows take the remainder of each entry where it is read, a
+ * division there costs as much as the multiply-adds of a short pivot row */
+static inline uint64_t sg_mod(
+        const uint64_t x,
+        const uint64_t p,
+        const uint64_t bm
+        )
+{
+    return barrett_reduce(x, p, bm);
+}
+
 /* subtracts mul times the pivot row (pr, pf) of length pl but its lead
  * entry from the dense row dr. For p < 2^16 each product is below 2^32, so
  * the entries stay below 2^63 for less than 2^31 subtractions, otherwise
@@ -1517,18 +1594,67 @@ static inline void sg_sub_row(
         const gf2x_t * const gx
         )
 {
-    len_t j;
+    len_t j = 1;
     if (gx != NULL) {
         const uint8_t * const mr = gx->mul[mul];
         for (j = 1; j < pl; ++j) {
             dr[pr[j]] ^= mr[pf[j]];
         }
-    } else if (small) {
-        for (j = 1; j < pl; ++j) {
+        return;
+    }
+    /* the multiplier and the coefficients are below 2^32, the columns of a
+     * pivot row are distinct */
+#if defined(__AVX512F__)
+    {
+        const __m512i mv = _mm512_set1_epi64((long long)mul);
+        const __m512i bv = _mm512_set1_epi64((long long)big);
+        for (; j + 8 <= pl; j += 8) {
+            const __m256i ix = _mm256_loadu_si256((const __m256i *)(pr + j));
+            __m512i y = _mm512_add_epi64(
+                    _mm512_i32gather_epi64(ix, (const void *)dr, 8),
+                    _mm512_mul_epu32(mv, _mm512_cvtepu32_epi64(
+                            _mm256_loadu_si256((const __m256i *)(pf + j)))));
+            if (!small) {
+                y = _mm512_mask_sub_epi64(y, _mm512_cmpge_epu64_mask(y, bv),
+                        y, bv);
+            }
+            _mm512_i32scatter_epi64((void *)dr, ix, y, 8);
+        }
+    }
+#elif defined(__AVX2__)
+    {
+        const __m256i mv = _mm256_set1_epi64x((long long)mul);
+        const __m256i sg = _mm256_set1_epi64x((long long)((uint64_t)1 << 63));
+        const __m256i bv = _mm256_set1_epi64x((long long)big);
+        /* AVX2 compares 64-bit integers only as signed ones, with the sign
+         * bits flipped t >= big becomes t > big - 1 */
+        const __m256i cv = _mm256_xor_si256(_mm256_sub_epi64(bv,
+                    _mm256_set1_epi64x(1)), sg);
+        for (; j + 4 <= pl; j += 4) {
+            const __m128i ix = _mm_loadu_si128((const __m128i *)(pr + j));
+            __m256i y = _mm256_add_epi64(
+                    _mm256_i32gather_epi64((const long long *)dr, ix, 8),
+                    _mm256_mul_epu32(mv, _mm256_cvtepu32_epi64(
+                            _mm_loadu_si128((const __m128i *)(pf + j)))));
+            if (!small) {
+                y = _mm256_sub_epi64(y, _mm256_and_si256(_mm256_cmpgt_epi64(
+                                _mm256_xor_si256(y, sg), cv), bv));
+            }
+            uint64_t t[4];
+            _mm256_storeu_si256((__m256i *)t, y);
+            dr[pr[j]]   = t[0];
+            dr[pr[j+1]] = t[1];
+            dr[pr[j+2]] = t[2];
+            dr[pr[j+3]] = t[3];
+        }
+    }
+#endif
+    if (small) {
+        for (; j < pl; ++j) {
             dr[pr[j]] += mul * pf[j];
         }
     } else {
-        for (j = 1; j < pl; ++j) {
+        for (; j < pl; ++j) {
             const uint64_t t = dr[pr[j]] + mul * pf[j];
             dr[pr[j]] = t >= big ? t - big : t;
         }
@@ -1544,6 +1670,39 @@ static inline uint64_t sg_neg(
         )
 {
     return gx != NULL ? v : p - v;
+}
+
+/* Over prime fields of 2^31 <= p < 2^62 the coefficient arrays of the
+ * elements and rows hold cf64_t, the entries of the dense rows are kept
+ * in [0,p), products are reduced at once by Shoup's method. A pointer
+ * typed cf32_t holds such an array where w is set. */
+#define SG_CFSZ(w) ((w) ? sizeof(cf64_t) : sizeof(cf32_t))
+#define SG_CFGET(a, j, w) ((w) ? (uint64_t)((const cf64_t *)(a))[j] \
+        : (uint64_t)((const cf32_t *)(a))[j])
+#define SG_CFSET(a, j, v, w) do { if (w) { ((cf64_t *)(a))[j] = (cf64_t)(v); } \
+        else { ((cf32_t *)(a))[j] = (cf32_t)(v); } } while (0)
+
+/* sg_sub_row() for 2^31 <= p < 2^62: subtracts mul times the pivot row
+ * (pr, pf) but its lead entry from the dense row dr with entries in
+ * [0,p) */
+static inline void sg_sub_row_w(
+        uint64_t *dr,
+        const hm_t * const pr,
+        const cf32_t * const pfv,
+        const len_t pl,
+        const uint64_t mul,
+        const uint64_t p
+        )
+{
+    const cf64_t * const pf = (const cf64_t *)pfv;
+    const uint64_t mu = shoup_mu(p, mul);
+    for (len_t j = 1; j < pl; ++j) {
+        const uint64_t q = mulx_hi(mu, pf[j]);
+        uint64_t d = mul * pf[j] - q * p;
+        d = d >= p ? d - p : d;
+        const uint64_t e = dr[pr[j]];
+        dr[pr[j]] = e >= d ? e - d : e + p - d;
+    }
 }
 
 /* the least number s of random combinations with (p-1)^s >= 2^31: if s
@@ -1581,6 +1740,7 @@ static int sg_zero_test(
         uint64_t *nsubs
         )
 {
+    const uint64_t bm = barrett_multiplier(p);
     len_t i, j, k, t;
     for (t = 0; t < s; ++t) {
         len_t from = nc;
@@ -1605,7 +1765,7 @@ static int sg_zero_test(
             if (dr[k] == 0) {
                 continue;
             }
-            const uint64_t v = dr[k] % p;
+            const uint64_t v = sg_mod(dr[k], p, bm);
             dr[k] = 0;
             if (v == 0) {
                 continue;
@@ -1737,6 +1897,43 @@ static inline uint64_t sg_band_sub(
                         _mm512_mask_sub_epi64(t, o, t, bv));
             }
         }
+#elif defined(__AVX2__) && SG_BAND == 8
+        /* as above in two halves of four lanes; AVX2 compares 64-bit
+         * integers only as signed ones, with the sign bits flipped t >= big
+         * becomes t > big - 1 */
+        const __m256i m0 = _mm256_cvtepu32_epi64(
+                _mm_loadu_si128((const __m128i *)m));
+        const __m256i m1 = _mm256_cvtepu32_epi64(
+                _mm_loadu_si128((const __m128i *)(m + 4)));
+        if (small) {
+            for (j = 1; j < pl; ++j) {
+                __m256i * const y = (__m256i *)(bd + (unsigned long)pr[j] * SG_BAND);
+                const __m256i f   = _mm256_set1_epi64x((long long)pf[j]);
+                _mm256_storeu_si256(y, _mm256_add_epi64(_mm256_loadu_si256(y),
+                            _mm256_mul_epu32(m0, f)));
+                _mm256_storeu_si256(y + 1, _mm256_add_epi64(
+                            _mm256_loadu_si256(y + 1), _mm256_mul_epu32(m1, f)));
+            }
+        } else {
+            const __m256i sg = _mm256_set1_epi64x((long long)((uint64_t)1 << 63));
+            const __m256i bv = _mm256_set1_epi64x((long long)big);
+            const __m256i cv = _mm256_xor_si256(_mm256_sub_epi64(bv,
+                        _mm256_set1_epi64x(1)), sg);
+            for (j = 1; j < pl; ++j) {
+                __m256i * const y = (__m256i *)(bd + (unsigned long)pr[j] * SG_BAND);
+                const __m256i f   = _mm256_set1_epi64x((long long)pf[j]);
+                __m256i t0 = _mm256_add_epi64(_mm256_loadu_si256(y),
+                        _mm256_mul_epu32(m0, f));
+                __m256i t1 = _mm256_add_epi64(_mm256_loadu_si256(y + 1),
+                        _mm256_mul_epu32(m1, f));
+                t0 = _mm256_sub_epi64(t0, _mm256_and_si256(_mm256_cmpgt_epi64(
+                                _mm256_xor_si256(t0, sg), cv), bv));
+                t1 = _mm256_sub_epi64(t1, _mm256_and_si256(_mm256_cmpgt_epi64(
+                                _mm256_xor_si256(t1, sg), cv), bv));
+                _mm256_storeu_si256(y, t0);
+                _mm256_storeu_si256(y + 1, t1);
+            }
+        }
 #else
         len_t b;
         if (small) {
@@ -1792,6 +1989,7 @@ static void sg_band_reduce(
         uint64_t *nsubs
         )
 {
+    const uint64_t bm = barrett_multiplier(p);
     len_t b, a, j, k;
     hm_t from = nc;
     len_t lead[SG_BAND];
@@ -1828,7 +2026,7 @@ static void sg_band_reduce(
             uint32_t m[SG_BAND];
             len_t nz = 0, one = 0;
             for (b = 0; b < SG_BAND; ++b) {
-                const uint64_t v = x[b] % p;
+                const uint64_t v = sg_mod(x[b], p, bm);
                 m[b] = (uint32_t)(v == 0 ? 0 : sg_neg(v, p, gx));
                 x[b] = 0;
                 if (v != 0) {
@@ -1848,7 +2046,7 @@ static void sg_band_reduce(
         /* a column without pivot: the entries of the rows in turn */
         len_t owner = nb;
         for (b = 0; b < nb; ++b) {
-            uint64_t v = x[b] % p;
+            uint64_t v = sg_mod(x[b], p, bm);
             x[b] = 0;
             for (a = 0; a < b; ++a) {
                 if (rel[b][a] != 0 && e[a] != 0) {
@@ -1876,6 +2074,446 @@ static void sg_band_reduce(
         for (; b < SG_BAND; ++b) {
             x[b] = 0;
         }
+    }
+}
+
+#ifdef FF64_VL
+/* sg_band_reduce() for 2^31 <= p < 2^52: the entries of the dense rows
+ * are kept in [0,p), a pivot row is subtracted from the rows of the band
+ * with the vector arithmetic of la_ff_64.c, FF64_VL entries of a column at
+ * once. The coefficient arrays hold cf64_t. */
+static void sg_band_reduce_w(
+        const len_t * const g,
+        const len_t nb,
+        const sg_row_t * const rows,
+        hm_t **pc,
+        cf32_t **pcf,
+        uint64_t *bd,
+        const len_t nc,
+        const ff64_t * const f,
+        const ff64_vc_t * const vc,
+        uint8_t *used,
+        hm_t **ncol,
+        cf32_t **nval,
+        len_t *nnl,
+        uint64_t *nsubs
+        )
+{
+    len_t b, a, j, k, l;
+    const uint64_t p = f->p;
+    hm_t from = nc;
+    len_t lead[SG_BAND];
+    uint64_t inv[SG_BAND], rel[SG_BAND][SG_BAND], e[SG_BAND];
+    memset(rel, 0, sizeof(rel));
+    for (b = 0; b < nb; ++b) {
+        const sg_row_t * const row = rows + g[b];
+        const hm_t * const rh   = row->pr != NULL ? row->pr : row->r;
+        const cf64_t * const rc = (const cf64_t *)(row->pr != NULL ? row->pv : row->cf);
+        const hm_t * const r = rh + OFFSET;
+        const len_t len = rh[LENGTH];
+        for (j = 0; j < len; ++j) {
+            bd[(unsigned long)r[j] * SG_BAND + b] = rc[j];
+        }
+        if (r[0] < from) {
+            from = r[0];
+        }
+        lead[b] = nc;
+        nnl[b]  = 0;
+    }
+    for (k = from; k < nc; ++k) {
+        uint64_t * const x = bd + (unsigned long)k * SG_BAND;
+        uint64_t any = 0;
+        for (b = 0; b < SG_BAND; ++b) {
+            any |= x[b];
+        }
+        if (any == 0) {
+            continue;
+        }
+        if (pc[k] != NULL) {
+            /* the entries are the multipliers of the pivot row */
+            uint64_t m[SG_BAND];
+            len_t nz = 0, one = 0;
+            for (b = 0; b < SG_BAND; ++b) {
+                m[b] = x[b];
+                x[b] = 0;
+                if (m[b] != 0) {
+                    ++nz;
+                    one = b;
+                }
+            }
+            const hm_t * const pr   = pc[k] + OFFSET;
+            const cf64_t * const pf = (const cf64_t *)pcf[k];
+            const len_t pl          = pc[k][LENGTH];
+            if (nz == 1) {
+                const uint64_t mm = ff64_mont(m[one], f);
+                for (j = 1; j < pl; ++j) {
+                    uint64_t * const y = bd + (unsigned long)pr[j] * SG_BAND + one;
+                    *y = (uint64_t)ff64_submul((int64_t)*y, pf[j], mm, f);
+                }
+            } else {
+                ff64_m mv[SG_BAND / FF64_VL];
+                for (l = 0; l < SG_BAND / FF64_VL; ++l) {
+                    mv[l] = ff64_m_from(ff64_v_load(m + l * FF64_VL), vc);
+                }
+                for (j = 1; j < pl; ++j) {
+                    uint64_t * const y = bd + (unsigned long)pr[j] * SG_BAND;
+                    const ff64_v fv = ff64_v_set1(pf[j]);
+                    for (l = 0; l < SG_BAND / FF64_VL; ++l) {
+                        ff64_v_store(y + l * FF64_VL, ff64_v_submul(
+                                    ff64_v_load(y + l * FF64_VL), fv, mv[l], vc));
+                    }
+                }
+            }
+            *nsubs += (uint64_t)pl * nz;
+            if (used != NULL) {
+                used[k] = 1;
+            }
+            continue;
+        }
+        /* a column without pivot: the entries of the rows in turn */
+        len_t owner = nb;
+        for (b = 0; b < nb; ++b) {
+            uint64_t v = x[b];
+            x[b] = 0;
+            for (a = 0; a < b; ++a) {
+                if (rel[b][a] != 0 && e[a] != 0) {
+                    const uint64_t t = mul_mod_64(rel[b][a], e[a], p);
+                    v = v >= t ? v - t : v + p - t;
+                }
+            }
+            if (v != 0 && owner < b) {
+                rel[b][owner] = mul_mod_64(v, inv[owner], p);
+                v = 0;
+            } else if (v != 0 && lead[b] == nc) {
+                lead[b]  = k;
+                owner    = b;
+                inv[b]   = mod_p_inverse_64((int64_t)v, (int64_t)p);
+            }
+            e[b] = v;
+            if (v != 0) {
+                ncol[b][nnl[b]] = k;
+                SG_CFSET(nval[b], nnl[b], v, 1);
+                nnl[b]++;
+            }
+        }
+        for (; b < SG_BAND; ++b) {
+            x[b] = 0;
+        }
+    }
+}
+#endif
+
+/* the least rows of a band reduced in a wide one */
+#define SG_BAND16_MIN 16
+
+#if defined(__AVX512BW__)
+/* the rows of a wide band: over prime fields below 2^16 the dense rows of
+ * SG_BAND16 rows are interleaved with 16 bits, see sg_band_reduce16() */
+#define SG_BAND16 32
+
+/* Subtracts the multiples m[b] of the pivot row (pr, pf) of length pl from
+ * the interleaved dense rows of the wide band in bd, all entries stay in
+ * [0,p). The multipliers are given as m[b]*2^16 mod p, the products are
+ * Montgomery products, see la_ff_common.c. */
+static inline void sg_band16_sub(
+        uint16_t *bd,
+        const hm_t * const pr,
+        const cf32_t * const pf,
+        const len_t pl,
+        const uint16_t * const mm,
+        const uint16_t p,
+        const uint16_t pinv
+        )
+{
+    const __m512i pv  = _mm512_set1_epi16((int16_t)p);
+    const __m512i piv = _mm512_set1_epi16((int16_t)pinv);
+    const __m512i mulv = _mm512_loadu_si512((const void *)mm);
+    for (len_t j = 1; j < pl; ++j) {
+        uint16_t * const t = bd + (unsigned long)pr[j] * SG_BAND16;
+        const __m512i cfv = _mm512_set1_epi16((int16_t)pf[j]);
+        const __m512i hv  = _mm512_mulhi_epu16(mulv, cfv);
+        const __m512i bv  = _mm512_mulhi_epu16(_mm512_mullo_epi16(
+                    _mm512_mullo_epi16(mulv, cfv), piv), pv);
+        __m512i prodv = _mm512_sub_epi16(hv, bv);
+        prodv = _mm512_mask_add_epi16(prodv,
+                _mm512_cmplt_epu16_mask(hv, bv), prodv, pv);
+        const __m512i tv = _mm512_loadu_si512((const void *)t);
+        __m512i resv     = _mm512_sub_epi16(tv, prodv);
+        resv = _mm512_mask_add_epi16(resv,
+                _mm512_cmplt_epu16_mask(tv, prodv), resv, pv);
+        _mm512_storeu_si512((void *)t, resv);
+    }
+}
+
+/* As sg_band_reduce() for up to SG_BAND16 rows over a prime field below
+ * 2^16 with 16-bit entries, a pivot row is applied to 32 rows by one
+ * vector operation for each of its terms. */
+static void sg_band_reduce16(
+        const len_t * const g,
+        const len_t nb,
+        const sg_row_t * const rows,
+        hm_t **pc,
+        cf32_t **pcf,
+        uint16_t *bd,
+        const len_t nc,
+        const uint64_t p,
+        uint8_t *used,
+        hm_t **ncol,
+        cf32_t **nval,
+        len_t *nnl,
+        uint64_t *nsubs
+        )
+{
+    len_t b, a, j, k;
+    hm_t from = nc;
+    len_t lead[SG_BAND16];
+    uint64_t inv[SG_BAND16], e[SG_BAND16];
+    /* rel[b][a]: the multiple of row a to be subtracted from row b */
+    uint64_t (*rel)[SG_BAND16] = calloc(SG_BAND16, sizeof(*rel));
+    /* the Montgomery constants: pinv = p^(-1) mod 2^16 */
+    uint16_t pinv = (uint16_t)p;
+    for (b = 0; b < 4; ++b) {
+        pinv = (uint16_t)(pinv * (uint16_t)(2 - (uint16_t)p * pinv));
+    }
+    const uint32_t rp = (uint32_t)(((uint32_t)1 << 16) % p);
+    const uint32_t r2 = (uint32_t)(((uint64_t)rp * rp) % p);
+    for (b = 0; b < nb; ++b) {
+        const sg_row_t * const row = rows + g[b];
+        const hm_t * const rh   = row->pr != NULL ? row->pr : row->r;
+        const cf32_t * const rc = row->pr != NULL ? row->pv : row->cf;
+        const hm_t * const r = rh + OFFSET;
+        const len_t len = rh[LENGTH];
+        for (j = 0; j < len; ++j) {
+            bd[(unsigned long)r[j] * SG_BAND16 + b] = (uint16_t)rc[j];
+        }
+        if (r[0] < from) {
+            from = r[0];
+        }
+        lead[b] = nc;
+        nnl[b]  = 0;
+    }
+    const __m512i zero = _mm512_setzero_si512();
+    for (k = from; k < nc; ++k) {
+        uint16_t * const x = bd + (unsigned long)k * SG_BAND16;
+        if (_mm512_test_epi16_mask(_mm512_loadu_si512((const void *)x),
+                    _mm512_loadu_si512((const void *)x)) == 0) {
+            continue;
+        }
+        if (pc[k] != NULL) {
+            uint16_t mm[SG_BAND16];
+            len_t nz = 0;
+            for (b = 0; b < SG_BAND16; ++b) {
+                const uint32_t v = x[b];
+                nz += v != 0;
+                /* v * 2^16 mod p by a Montgomery product with 2^32 */
+                const uint32_t xx = v * r2;
+                const uint32_t u  = (uint16_t)((uint16_t)xx * pinv);
+                const uint32_t h  = xx >> 16;
+                const uint32_t bb = (u * (uint32_t)p) >> 16;
+                mm[b] = (uint16_t)(h >= bb ? h - bb : h + (uint32_t)p - bb);
+            }
+            if (nz == 1) {
+                /* one row: scalar operations on its lane */
+                len_t o = 0;
+                while (x[o] == 0) {
+                    ++o;
+                }
+                const uint32_t v = x[o];
+                x[o] = 0;
+                const hm_t * const pr = pc[k] + OFFSET;
+                const cf32_t * const pf = pcf[k];
+                const len_t pl = pc[k][LENGTH];
+                for (j = 1; j < pl; ++j) {
+                    uint16_t * const t = bd + (unsigned long)pr[j] * SG_BAND16 + o;
+                    const uint32_t d = (v * pf[j]) % (uint32_t)p;
+                    *t = (uint16_t)(*t >= d ? *t - d : *t + p - d);
+                }
+                *nsubs += pl;
+                if (used != NULL) {
+                    used[k] = 1;
+                }
+                continue;
+            }
+            _mm512_storeu_si512((void *)x, zero);
+            sg_band16_sub(bd, pc[k] + OFFSET, pcf[k], pc[k][LENGTH], mm,
+                    (uint16_t)p, pinv);
+            *nsubs += (uint64_t)pc[k][LENGTH] * nz;
+            if (used != NULL) {
+                used[k] = 1;
+            }
+            continue;
+        }
+        /* a column without pivot: the entries of the rows in turn */
+        len_t owner = nb;
+        for (b = 0; b < nb; ++b) {
+            uint64_t v = x[b];
+            for (a = 0; a < b; ++a) {
+                if (rel[b][a] != 0 && e[a] != 0) {
+                    v = (v + p - (rel[b][a] * e[a]) % p) % p;
+                }
+            }
+            if (v != 0 && owner < b) {
+                rel[b][owner] = (v * inv[owner]) % p;
+                v = 0;
+            } else if (v != 0 && lead[b] == nc) {
+                lead[b]  = k;
+                owner    = b;
+                inv[b]   = mod_p_inverse_32((int64_t)v, (int64_t)p);
+            }
+            e[b] = v;
+            if (v != 0) {
+                ncol[b][nnl[b]]   = k;
+                nval[b][nnl[b]++] = (cf32_t)v;
+            }
+        }
+        _mm512_storeu_si512((void *)x, zero);
+    }
+    free(rel);
+}
+#endif
+
+/* Bands with 32-bit entries over the prime fields below 2^31 (and above 2
+ * where no band of 16 bits is used): the dense rows of SG_BAND32 rows are
+ * interleaved as in the linear algebra of F4, so a column of the band is
+ * a cache line with AVX-512 and half of one else, where a band of 64-bit
+ * entries has twice the bytes for the rows. The rows of a pivot row are
+ * subtracted by the kernel of the F4 linear algebra, which keeps the
+ * entries in [0,p) or [0,2p) with Shoup's method. */
+#if defined HAVE_AVX512_F
+#define SG_BAND32 16
+#else
+#define SG_BAND32 8
+#endif
+/* the least rows of a band reduced in one with 32-bit entries */
+#define SG_BAND32_MIN (SG_BAND32 > SG_BAND ? SG_BAND + 1 : 2)
+/* the rows to be reduced per thread of a chunk, see sg_round() */
+#define SG_CHUNK 4
+
+/* As sg_band_reduce() for up to SG_BAND32 rows over a prime field below
+ * 2^31 with 32-bit entries, a pivot row is applied to all rows of the band
+ * by one vector operation for each of its terms. */
+static void sg_band_reduce32(
+        const len_t * const g,
+        const len_t nb,
+        const sg_row_t * const rows,
+        hm_t **pc,
+        cf32_t **pcf,
+        uint32_t *bd,
+        const len_t nc,
+        const uint64_t p,
+        uint8_t *used,
+        hm_t **ncol,
+        cf32_t **nval,
+        len_t *nnl,
+        uint64_t *nsubs
+        )
+{
+    len_t b, a, j, k;
+    hm_t from = nc;
+    len_t lead[SG_BAND32];
+    uint64_t inv[SG_BAND32], e[SG_BAND32];
+    /* rel[b][a]: the multiple of row a to be subtracted from row b */
+    uint64_t rel[SG_BAND32][SG_BAND32];
+    memset(rel, 0, sizeof(rel));
+    const uint64_t bm   = barrett_multiplier(p);
+    const uint64_t pinv = shoup_pinv_ff_32(p);
+    const int lazy      = acc_lazy_ff_32(p);
+    /* what a borrow is corrected by */
+    const uint32_t pt   = (uint32_t)(lazy ? 2 * p : p);
+    for (b = 0; b < nb; ++b) {
+        const sg_row_t * const row = rows + g[b];
+        const hm_t * const rh   = row->pr != NULL ? row->pr : row->r;
+        const cf32_t * const rc = row->pr != NULL ? row->pv : row->cf;
+        const hm_t * const r = rh + OFFSET;
+        const len_t len = rh[LENGTH];
+        for (j = 0; j < len; ++j) {
+            bd[(unsigned long)r[j] * SG_BAND32 + b] = (uint32_t)rc[j];
+        }
+        if (r[0] < from) {
+            from = r[0];
+        }
+        lead[b] = nc;
+        nnl[b]  = 0;
+    }
+    for (k = from; k < nc; ++k) {
+        uint32_t * const x = bd + (unsigned long)k * SG_BAND32;
+        uint32_t any = 0;
+        for (b = 0; b < SG_BAND32; ++b) {
+            any |= x[b];
+        }
+        if (any == 0) {
+            continue;
+        }
+        if (pc[k] != NULL) {
+            uint32_t mlt[SG_BAND32];
+            len_t nz = 0, one = 0;
+            for (b = 0; b < SG_BAND32; ++b) {
+                /* the entries are in [0,2p) */
+                const uint32_t v = x[b] >= p ? (uint32_t)(x[b] - p) : x[b];
+                mlt[b] = v;
+                x[b]   = 0;
+                if (v != 0) {
+                    ++nz;
+                    one = b;
+                }
+            }
+            if (nz == 0) {
+                continue;
+            }
+            const hm_t * const pr   = pc[k] + OFFSET;
+            const cf32_t * const pf = pcf[k];
+            const len_t pl          = pc[k][LENGTH];
+            if (nz == 1) {
+                /* one row: scalar operations on its lane */
+                for (j = 1; j < pl; ++j) {
+                    uint32_t * const t = bd + (unsigned long)pr[j] * SG_BAND32 + one;
+                    const uint32_t d = (uint32_t)sg_mod((uint64_t)mlt[one] * pf[j], p, bm);
+                    *t = *t >= d ? *t - d : (uint32_t)(*t + pt - d);
+                }
+                *nsubs += pl;
+            } else {
+                if (lazy == 2) {
+                    submul_interleaved_rows_ff_32(bd, mlt, pf + 1, pr + 1, pl - 1,
+                            p, pinv, 2);
+                } else if (lazy) {
+                    submul_interleaved_rows_ff_32(bd, mlt, pf + 1, pr + 1, pl - 1,
+                            p, pinv, 1);
+                } else {
+                    submul_interleaved_rows_ff_32(bd, mlt, pf + 1, pr + 1, pl - 1,
+                            p, pinv, 0);
+                }
+                *nsubs += (uint64_t)pl * nz;
+            }
+            if (used != NULL) {
+                used[k] = 1;
+            }
+            continue;
+        }
+        /* a column without pivot: the entries of the rows in turn */
+        len_t owner = nb;
+        for (b = 0; b < nb; ++b) {
+            uint64_t v = x[b] >= p ? x[b] - p : x[b];
+            for (a = 0; a < b; ++a) {
+                if (rel[b][a] != 0 && e[a] != 0) {
+                    const uint64_t d = sg_mod(rel[b][a] * e[a], p, bm);
+                    v = v >= d ? v - d : v + p - d;
+                }
+            }
+            if (v != 0 && owner < b) {
+                rel[b][owner] = sg_mod(v * inv[owner], p, bm);
+                v = 0;
+            } else if (v != 0 && lead[b] == nc) {
+                lead[b]  = k;
+                owner    = b;
+                inv[b]   = mod_p_inverse_32((int64_t)v, (int64_t)p);
+            }
+            e[b] = v;
+            if (v != 0) {
+                ncol[b][nnl[b]]   = k;
+                nval[b][nnl[b]++] = (cf32_t)v;
+            }
+        }
+        memset(x, 0, SG_BAND32 * sizeof(uint32_t));
     }
 }
 
@@ -1910,6 +2548,7 @@ static int sg_reduce_by_reducers(
         const int nthrds
         )
 {
+    const uint64_t bm = barrett_multiplier(p);
     len_t i, nt = 0;
     for (i = 0; i < nr; ++i) {
         nt += rows[i].reducer == 0;
@@ -1936,10 +2575,133 @@ static int sg_reduce_by_reducers(
         }
     }
     volatile uint64_t done = *nsubs;
+    /* over the primes below 2^31 the rows are reduced in bands with
+     * 32-bit entries, see sg_band_reduce32() */
+    const int use32 = gx == NULL && p > 2 && p < ((uint64_t)1 << 31);
+    if (use32) {
+        const len_t ng32  = (nt + SG_BAND32 - 1) / SG_BAND32;
+        const uint64_t pinv = shoup_pinv_ff_32(p);
+        const int lazy      = acc_lazy_ff_32(p);
+        const uint32_t pt   = (uint32_t)(lazy ? 2 * p : p);
+#pragma omp parallel num_threads(nthrds)
+        {
+        const size_t bsz = (size_t)(nc + 1) * SG_BAND * sizeof(uint64_t);
+        uint32_t *bd = (uint32_t *)sg_alloc_band(bsz);
+        hm_t *ncol[SG_BAND32];
+        cf32_t *nval[SG_BAND32];
+        len_t b;
+        for (b = 0; b < SG_BAND32; ++b) {
+            ncol[b] = (hm_t *)malloc((unsigned long)(nc + 1) * sizeof(hm_t));
+            nval[b] = (cf32_t *)malloc((unsigned long)(nc + 1) * sizeof(cf32_t));
+        }
+        len_t t, j, k;
+#pragma omp for schedule(dynamic, 1)
+        for (t = 0; t < ng32; ++t) {
+            if (done > wmax) {
+                continue;
+            }
+            const len_t g0 = t * SG_BAND32;
+            const len_t nb = nt - g0 < SG_BAND32 ? nt - g0 : SG_BAND32;
+            len_t ri[SG_BAND32], nl[SG_BAND32];
+            hm_t from = nc;
+            for (b = 0; b < nb; ++b) {
+                ri[b] = tbr[g0+b];
+                const sg_row_t * const row = rows + ri[b];
+                const hm_t * const r = row->r + OFFSET;
+                const len_t len = row->r[LENGTH];
+                for (j = 0; j < len; ++j) {
+                    bd[(unsigned long)r[j] * SG_BAND32 + b] = (uint32_t)row->cf[j];
+                }
+                if (len > 0 && r[0] < from) {
+                    from = r[0];
+                }
+                nl[b] = 0;
+            }
+            uint64_t subs = 0;
+            for (k = from; k < nc; ++k) {
+                uint32_t * const x = bd + (unsigned long)k * SG_BAND32;
+                uint32_t any = 0;
+                for (b = 0; b < SG_BAND32; ++b) {
+                    any |= x[b];
+                }
+                if (any == 0) {
+                    continue;
+                }
+                uint32_t mlt[SG_BAND32];
+                len_t nz = 0, one = 0;
+                for (b = 0; b < SG_BAND32; ++b) {
+                    /* the entries are in [0,2p) */
+                    const uint32_t v = x[b] >= p ? (uint32_t)(x[b] - p) : x[b];
+                    x[b]   = 0;
+                    mlt[b] = 0;
+                    if (v == 0) {
+                        continue;
+                    }
+                    if (pr[k] == NULL || ppos[k] > ri[b]) {
+                        ncol[b][nl[b]]   = k;
+                        nval[b][nl[b]++] = (cf32_t)v;
+                        continue;
+                    }
+                    mlt[b] = v;
+                    ++nz;
+                    one = b;
+                }
+                if (nz == 0) {
+                    continue;
+                }
+                const hm_t * const pk   = pr[k] + OFFSET;
+                const cf32_t * const pf = pv[k];
+                const len_t pl          = pr[k][LENGTH];
+                if (nz == 1) {
+                    for (j = 1; j < pl; ++j) {
+                        uint32_t * const y = bd + (unsigned long)pk[j] * SG_BAND32 + one;
+                        const uint32_t d = (uint32_t)sg_mod((uint64_t)mlt[one] * pf[j], p, bm);
+                        *y = *y >= d ? *y - d : (uint32_t)(*y + pt - d);
+                    }
+                    subs += pl;
+                } else {
+                    if (lazy == 2) {
+                        submul_interleaved_rows_ff_32(bd, mlt, pf + 1, pk + 1, pl - 1,
+                                p, pinv, 2);
+                    } else if (lazy) {
+                        submul_interleaved_rows_ff_32(bd, mlt, pf + 1, pk + 1, pl - 1,
+                                p, pinv, 1);
+                    } else {
+                        submul_interleaved_rows_ff_32(bd, mlt, pf + 1, pk + 1, pl - 1,
+                                p, pinv, 0);
+                    }
+                    subs += (uint64_t)pl * nz;
+                }
+                if (used != NULL) {
+                    used[k] = 1;
+                }
+            }
+            for (b = 0; b < nb; ++b) {
+                sg_row_t *row = rows + ri[b];
+                hm_t *h    = (hm_t *)malloc((unsigned long)(nl[b] + OFFSET) * sizeof(hm_t));
+                cf32_t *c  = (cf32_t *)malloc((unsigned long)(nl[b] + 1) * sizeof(cf32_t));
+                memcpy(h + OFFSET, ncol[b], (unsigned long)nl[b] * sizeof(hm_t));
+                memcpy(c, nval[b], (unsigned long)nl[b] * sizeof(cf32_t));
+                h[LENGTH]  = nl[b];
+                h[PRELOOP] = nl[b] % UNROLL;
+                row->pr = h;
+                row->pv = c;
+            }
+#pragma omp atomic
+            done += subs;
+        }
+        free(bd);
+        for (b = 0; b < SG_BAND32; ++b) {
+            free(ncol[b]);
+            free(nval[b]);
+        }
+        }
+    }
     /* the rows are reduced in bands of SG_BAND consecutive rows as in
      * sg_band_reduce(), so that a pivot row is read once for the band;
      * a pivot after a row of the band is not applied to it */
     const len_t ng = (nt + SG_BAND - 1) / SG_BAND;
+    if (!use32) {
 #pragma omp parallel num_threads(nthrds)
     {
         const size_t bsz = (size_t)(nc + 1) * SG_BAND * sizeof(uint64_t);
@@ -1987,7 +2749,7 @@ static int sg_reduce_by_reducers(
                 uint32_t m[SG_BAND];
                 len_t nz = 0, one = 0;
                 for (b = 0; b < SG_BAND; ++b) {
-                    const uint64_t v = x[b] % p;
+                    const uint64_t v = sg_mod(x[b], p, bm);
                     x[b] = 0;
                     m[b] = 0;
                     if (v == 0) {
@@ -2031,12 +2793,145 @@ static int sg_reduce_by_reducers(
             free(nval[b]);
         }
     }
+    }
     *nsubs = done;
     free(pr);
     free(pv);
     free(ppos);
     free(tbr);
     return 1;
+}
+
+/* The buffers of the threads of sg_prereduce_rows(): a dense row, zero
+ * between the calls, and the columns and values of the remainder. */
+typedef struct sg_pre_t sg_pre_t;
+struct sg_pre_t
+{
+    int nthr;
+    uint64_t **dr;
+    hm_t **ncol;
+    cf32_t **nval;
+};
+
+static void sg_pre_init(
+        sg_pre_t *pb,
+        const int nthrds
+        )
+{
+    int t;
+    pb->nthr = nthrds;
+    pb->dr   = (uint64_t **)calloc((unsigned long)nthrds, sizeof(uint64_t *));
+    pb->ncol = (hm_t **)calloc((unsigned long)nthrds, sizeof(hm_t *));
+    pb->nval = (cf32_t **)calloc((unsigned long)nthrds, sizeof(cf32_t *));
+    (void)t;
+}
+
+static void sg_pre_free(
+        sg_pre_t *pb
+        )
+{
+    int t;
+    for (t = 0; t < pb->nthr; ++t) {
+        free(pb->dr[t]);
+        free(pb->ncol[t]);
+        free(pb->nval[t]);
+    }
+    free(pb->dr);
+    free(pb->ncol);
+    free(pb->nval);
+}
+
+/* Reduces the rows rows[list[0]], ..., rows[list[nt-1]] in parallel, each
+ * on a dense row of a thread, by the pivots pivr[k], pivv[k] (the lead
+ * column k, the first term of a pivot row has the coefficient 1), which
+ * all lie before the rows in the order of the round. A row is reduced to its
+ * remainder modulo the pivots, which is unique: the pivots have different
+ * lead columns, and the remainder has no entry in one of them. The pivots
+ * found later, which the rows after them in the order of the round have to
+ * be reduced by as well, are applied by the reduction one row after the
+ * other. A row is reduced from its remainder if it has one, which the new
+ * one replaces. Returns the multiply-adds. */
+static uint64_t sg_prereduce_rows(
+        sg_row_t *rows,
+        const len_t * const list,
+        const len_t nt,
+        hm_t * const * const pivr,
+        cf32_t * const * const pivv,
+        const len_t nc,
+        const uint64_t p,
+        const uint64_t big,
+        const int small,
+        uint8_t *used,
+        const uint64_t limit,
+        sg_pre_t *pb,
+        const int nthrds
+        )
+{
+    const uint64_t bm = barrett_multiplier(p);
+    volatile uint64_t done = 0;
+#pragma omp parallel num_threads(nthrds)
+    {
+    const int tn = omp_get_thread_num();
+    if (pb->dr[tn] == NULL) {
+        pb->dr[tn]   = (uint64_t *)calloc((unsigned long)nc, sizeof(uint64_t));
+        pb->ncol[tn] = (hm_t *)malloc((unsigned long)(nc + 1) * sizeof(hm_t));
+        pb->nval[tn] = (cf32_t *)malloc((unsigned long)(nc + 1) * sizeof(cf32_t));
+    }
+    uint64_t * const dr  = pb->dr[tn];
+    hm_t * const ncol    = pb->ncol[tn];
+    cf32_t * const nval  = pb->nval[tn];
+    len_t t, j, k;
+#pragma omp for schedule(dynamic, 1)
+    for (t = 0; t < nt; ++t) {
+        if (done > limit) {
+            continue;
+        }
+        sg_row_t * const row = rows + list[t];
+        const hm_t * const rh   = row->pr != NULL ? row->pr : row->r;
+        const cf32_t * const rc = row->pr != NULL ? row->pv : row->cf;
+        const len_t len = rh[LENGTH];
+        const hm_t lr   = len > 0 ? rh[OFFSET] : nc;
+        for (j = 0; j < len; ++j) {
+            dr[rh[OFFSET+j]] = rc[j];
+        }
+        len_t nl = 0;
+        uint64_t subs = 0;
+        for (k = lr; k < nc; ++k) {
+            if (dr[k] == 0) {
+                continue;
+            }
+            const uint64_t v = sg_mod(dr[k], p, bm);
+            dr[k] = 0;
+            if (v == 0) {
+                continue;
+            }
+            if (pivr[k] == NULL) {
+                ncol[nl] = k;
+                nval[nl++] = (cf32_t)v;
+                continue;
+            }
+            const len_t pl = pivr[k][LENGTH];
+            sg_sub_row(dr, pivr[k] + OFFSET, pivv[k], pl, p - v, big, small, NULL);
+            if (used != NULL) {
+                used[k] = 1;
+            }
+            subs += pl;
+        }
+        hm_t *h   = (hm_t *)malloc((unsigned long)(nl + OFFSET) * sizeof(hm_t));
+        cf32_t *c = (cf32_t *)malloc((unsigned long)(nl + 1) * sizeof(cf32_t));
+        memcpy(h + OFFSET, ncol, (unsigned long)nl * sizeof(hm_t));
+        memcpy(c, nval, (unsigned long)nl * sizeof(cf32_t));
+        h[LENGTH]  = nl;
+        h[PRELOOP] = nl % UNROLL;
+        free(row->pr);
+        free(row->pv);
+        row->pr = h;
+        row->pv = c;
+#pragma omp atomic
+        done += subs;
+    }
+    }
+    return done;
 }
 
 /* one round: returns the number of new elements, -1 if the basis holds a
@@ -2052,11 +2947,15 @@ static int64_t sg_round(
     ht_t *rst       = sg->rst;
     const len_t evl = bht->evl;
     const uint64_t p = sg->fc;
+    const uint64_t bm = barrett_multiplier(p);
 
     const double t0 = realtime();
     const double ct0 = cputime();
     const len_t npend = sg->pld; /* the pending signatures before the selection */
     clean_hash_table(rst);
+    if (sg->cmap != NULL) {
+        memset(sg->cmap, 0, (unsigned long)sg->cmsz * sizeof(hi_t));
+    }
     const uint64_t nly0 = sg->nearly;
     /* select the pending signatures of least degree */
     deg_t d = sg->ps[0].deg;
@@ -2276,8 +3175,21 @@ static int64_t sg_round(
             ws[n]    = wr[j] - 1;
             n++;
         }
-        multiplied_polys_to_matrix_rows(wrows, n, hs, ems, polys, sht, bht,
-                md->nthrds);
+        if (bht->boolean) {
+            multiplied_polys_to_matrix_rows(wrows, n, hs, ems, polys, sht,
+                    bht, md->nthrds);
+        } else {
+            if (sg->cht == NULL) {
+                sg->cht = initialize_secondary_hash_table(bht, md);
+            }
+            len_t *wbi = (len_t *)malloc((unsigned long)n * sizeof(len_t));
+            for (j = 0; j < n; ++j) {
+                wbi[j] = ro[ws[j]];
+            }
+            sig_cached_multiplied_polys(md, wrows, n, wbi, hs, ems, polys,
+                    sht, bht, sg->cht, &sg->cmap, &sg->cmsz);
+            free(wbi);
+        }
         for (j = 0; j < n; ++j) {
             const sg_el_t *e = sg->e + ro[ws[j]];
             const exp_t * const q   = ems + (unsigned long)j * evl;
@@ -2340,7 +3252,7 @@ static int64_t sg_round(
             ne   += rows[i].r[LENGTH];
             nred += rows[i].reducer == 0;
         }
-        if (nred >= 1000 && 10 * ne >= (uint64_t)nr * nc) {
+        if (nred >= 1000 && 20 * ne >= 7 * (uint64_t)nr * nc) {
             for (i = 0; i < nr; ++i) {
                 free(rows[i].r);
             }
@@ -2371,7 +3283,9 @@ static int64_t sg_round(
     /* the tables of GF(16) resp. GF(256), NULL over prime fields */
     const gf2x_t * const gx = sg->gx;
     hm_t *nrow      = (hm_t *)malloc((unsigned long)(nc+OFFSET) * sizeof(hm_t));
-    cf32_t *ncf     = (cf32_t *)malloc((unsigned long)nc * sizeof(cf32_t));
+    /* primes of 2^31 <= p < 2^62 have 64-bit coefficients */
+    const int w64   = p >= ((uint64_t)1 << 31);
+    cf32_t *ncf     = (cf32_t *)malloc((unsigned long)nc * SG_CFSZ(w64));
     /* A row is reduced by a dense scan over the columns from its lead
      * column on, or by a marked scan over the columns written, one bit per
      * column: the marked scan is taken where the columns the dense scans of
@@ -2386,7 +3300,30 @@ static int64_t sg_round(
     for (i = 0; i < nr; ++i) {
         ents += rows[i].r[LENGTH];
     }
-    const int band_rows = ents >= 64 * (uint64_t)nr;
+#ifdef FF64_VL
+    /* the vector arithmetic needs p < 2^52 */
+    const int band_rows = ents >= 64 * (uint64_t)nr
+        && !(w64 && p >= ((uint64_t)1 << 52));
+    ff64_t f64;
+    ff64_vc_t vc64;
+    if (w64 && band_rows) {
+        f64  = ff64_init(p);
+        vc64 = ff64_vc_init(&f64);
+    }
+#else
+    const int band_rows = ents >= 64 * (uint64_t)nr && !w64;
+#endif
+    /* over odd prime fields below 2^16 the bands have 32 rows */
+#if defined(__AVX512BW__)
+    const int wide = band_rows && gx == NULL && p > 2 && small;
+#else
+    const int wide = 0;
+#endif
+    /* over the other odd prime fields below 2^31 the bands have SG_BAND32
+     * rows with 32-bit entries */
+    const int wide32 = band_rows && !wide && gx == NULL && !w64 && p > 2
+        && p < ((uint64_t)1 << 31);
+    const len_t bmax = wide ? 32 : (wide32 ? SG_BAND32 : SG_BAND);
     len_t *bres_n   = NULL;
     hm_t **bres_c   = NULL;
     cf32_t **bres_v = NULL;
@@ -2396,7 +3333,7 @@ static int64_t sg_round(
      * the run, up to the next reducer row setting a pivot, reduces to zero
      * as a whole; after a failed test the run is tested in blocks of 8
      * rows, doubling up to 64 */
-    const int tests = md->laopt >= 40 && p > 3 && gx == NULL;
+    const int tests = md->laopt >= 40 && p > 3 && gx == NULL && !w64;
     const len_t zs  = tests ? sg_zero_combinations(p) : 0;
     len_t streak    = 0, blk = 0;
     len_t *grp      = tests ? (len_t *)malloc((unsigned long)nr * sizeof(len_t)) : NULL;
@@ -2429,13 +3366,47 @@ static int64_t sg_round(
      * recorded rows setting pivots */
     uint8_t *used = rd != NULL ? (uint8_t *)calloc((unsigned long)nc + 1, sizeof(uint8_t)) : NULL;
     len_t *kcol   = rd != NULL ? (len_t *)malloc((unsigned long)(nr + 1) * sizeof(len_t)) : NULL;
-    const int byred = md->nthrds > 1
+    const int byred = !w64
         && sg_reduce_by_reducers(rows, nr, nc, p, big, small, gx, used, wmax,
                 &sg->nsubs, md->nthrds);
+    /* the rows to be reduced are reduced in chunks by the pivots found
+     * before the chunk, in parallel, see sg_prereduce_rows(): the reduction
+     * one row after the other is left to apply the pivots of the chunk */
+    const int chunkpar = md->nthrds > 1 && gx == NULL && !w64 && p > 2
+        && p < ((uint64_t)1 << 31) && !tests;
+    const len_t chunk_rows = (len_t)(SG_CHUNK * md->nthrds);
+    len_t *clist = chunkpar
+        ? (len_t *)malloc((unsigned long)chunk_rows * sizeof(len_t)) : NULL;
+    sg_pre_t pre;
+    int pre_ready = 0;
+    len_t chunk_end = 0;
     for (i = 0; i < nr; ++i) {
         if (sg->nsubs > wmax) {
             stopped = 1;
             break;
+        }
+        if (chunkpar && i >= chunk_end) {
+            len_t nlst = 0, l = i;
+            while (l < nr && nlst < chunk_rows) {
+                const sg_row_t * const x = rows + l;
+                if (x->r != NULL && x->reducer == 0
+                        && (x->pr == NULL || x->pr[LENGTH] > 0)
+                        && (bres_n == NULL || bres_n[l] == SG_NONE)) {
+                    clist[nlst++] = l;
+                }
+                ++l;
+            }
+            chunk_end = l;
+            if (nlst >= 2 * (len_t)md->nthrds) {
+                if (!pre_ready) {
+                    sg_pre_init(&pre, md->nthrds);
+                    pre_ready = 1;
+                }
+                sg->nsubs += sg_prereduce_rows(rows, clist, nlst, pc, pcf, nc,
+                        p, big, small, used,
+                        wmax > sg->nsubs ? wmax - sg->nsubs : 0, &pre,
+                        md->nthrds);
+            }
         }
         sg_row_t *row = rows + i;
         hm_t *r = row->r;
@@ -2477,7 +3448,7 @@ static int64_t sg_round(
             /* reduced in the band of an earlier row */
             nl = bres_n[i];
             memcpy(nrow + OFFSET, bres_c[i], (unsigned long)nl * sizeof(hm_t));
-            memcpy(ncf, bres_v[i], (unsigned long)nl * sizeof(cf32_t));
+            memcpy(ncf, bres_v[i], (unsigned long)nl * SG_CFSZ(w64));
             free(bres_c[i]);
             free(bres_v[i]);
             bres_c[i] = NULL;
@@ -2487,9 +3458,9 @@ static int64_t sg_round(
         } else if (band_rows) {
             /* the band: this row and the next ones to be reduced, up to a
              * row setting a pivot or a row which may be dropped */
-            len_t g[SG_BAND], nb = 1, l;
+            len_t g[32], nb = 1, l;
             g[0] = i;
-            for (l = i + 1; l < nr && nb < SG_BAND; ++l) {
+            for (l = i + 1; l < nr && nb < bmax; ++l) {
                 const sg_row_t * const x = rows + l;
                 if (x->r == NULL) {
                     continue;
@@ -2499,12 +3470,51 @@ static int64_t sg_round(
                     break;
                 }
                 if (x->pr != NULL && x->pr[LENGTH] == 0) {
-                    break;
+                    /* it reduces to zero by itself */
+                    continue;
                 }
                 if (x->ix == rows[l-1].ix && x->sm == rows[l-1].sm) {
                     continue;
                 }
                 g[nb++] = l;
+            }
+            /* a wide band pays off for many rows */
+            int wb = wide && nb >= SG_BAND16_MIN;
+            if (wb) {
+                /* the rows of a band reduce each other in the columns
+                 * without pivot, the cost of which grows with the square
+                 * of the band: the wide band pays off where the pivot
+                 * rows have many more terms */
+                uint64_t np = 0, work = 0;
+                for (len_t c = lr; c < nc; ++c) {
+                    if (pc[c] == NULL) {
+                        np++;
+                    } else {
+                        work += pc[c][LENGTH];
+                    }
+                }
+                wb = work > 2000 * np;
+            }
+            if (wide && !wb && nb > SG_BAND) {
+                nb = SG_BAND;
+            }
+            /* the band with 32-bit entries pays off for many rows, and
+             * where the pivot rows have more terms than the columns
+             * without pivot cost the rows to reduce each other */
+            int w32 = wide32 && nb >= SG_BAND32_MIN;
+            if (w32) {
+                uint64_t np = 0, work = 0;
+                for (len_t c = lr; c < nc; ++c) {
+                    if (pc[c] == NULL) {
+                        np++;
+                    } else {
+                        work += pc[c][LENGTH];
+                    }
+                }
+                w32 = work > 100 * np;
+            }
+            if (wide32 && !w32 && nb > SG_BAND) {
+                nb = SG_BAND;
             }
             if (nb > 1) {
                 if (bres_n == NULL) {
@@ -2518,18 +3528,34 @@ static int64_t sg_round(
                     const size_t bsz = (size_t)(nc + 1) * SG_BAND * sizeof(uint64_t);
                     bd = sg_alloc_band(bsz);
                 }
-                hm_t *bc[SG_BAND];
-                cf32_t *bv[SG_BAND];
-                len_t bn[SG_BAND];
+                hm_t *bc[32];
+                cf32_t *bv[32];
+                len_t bn[32];
                 for (l = 0; l < nb; ++l) {
                     bc[l] = (hm_t *)malloc((unsigned long)(nc + 1) * sizeof(hm_t));
-                    bv[l] = (cf32_t *)malloc((unsigned long)(nc + 1) * sizeof(cf32_t));
+                    bv[l] = (cf32_t *)malloc((unsigned long)(nc + 1) * SG_CFSZ(w64));
                 }
+                if (w32) {
+                    sg_band_reduce32(g, nb, rows, pc, pcf, (uint32_t *)bd, nc,
+                            p, used, bc, bv, bn, &sg->nsubs);
+                } else
+#if defined(__AVX512BW__)
+                if (wb) {
+                    sg_band_reduce16(g, nb, rows, pc, pcf, (uint16_t *)bd, nc,
+                            p, used, bc, bv, bn, &sg->nsubs);
+                } else
+#endif
+#ifdef FF64_VL
+                if (w64) {
+                    sg_band_reduce_w(g, nb, rows, pc, pcf, bd, nc, &f64, &vc64,
+                            used, bc, bv, bn, &sg->nsubs);
+                } else
+#endif
                 sg_band_reduce(g, nb, rows, pc, pcf, bd, nc, p, big, small,
                         gx, used, bc, bv, bn, &sg->nsubs);
                 nl = bn[0];
                 memcpy(nrow + OFFSET, bc[0], (unsigned long)nl * sizeof(hm_t));
-                memcpy(ncf, bv[0], (unsigned long)nl * sizeof(cf32_t));
+                memcpy(ncf, bv[0], (unsigned long)nl * SG_CFSZ(w64));
                 free(bc[0]);
                 free(bv[0]);
                 for (l = 1; l < nb; ++l) {
@@ -2547,7 +3573,7 @@ static int64_t sg_round(
             }
             for (j = 0; j < len; ++j) {
                 const hm_t c = rr[OFFSET+j];
-                dr[c] = rv[j];
+                dr[c] = SG_CFGET(rv, j, w64);
                 mk[c / 64] |= (uint64_t)1 << (c % 64);
             }
             /* the columns written are larger than the current one, so the
@@ -2562,20 +3588,25 @@ static int64_t sg_round(
                 }
                 k = w * 64 + (len_t)__builtin_ctzll(mk[w]);
                 mk[w] &= mk[w] - 1;
-                const uint64_t v = dr[k] % p;
+                const uint64_t v = sg_mod(dr[k], p, bm);
                 dr[k] = 0;
                 if (v == 0) {
                     continue;
                 }
                 if (pc[k] == NULL) {
                     nrow[OFFSET+nl] = k;
-                    ncf[nl++]       = (cf32_t)v;
+                    SG_CFSET(ncf, nl, v, w64);
+                    nl++;
                     continue;
                 }
                 const hm_t * const pr   = pc[k] + OFFSET;
                 const len_t pl          = pc[k][LENGTH];
-                sg_sub_row(dr, pr, pcf[k], pl, sg_neg(v, p, gx), big, small,
-                        gx);
+                if (w64) {
+                    sg_sub_row_w(dr, pr, pcf[k], pl, v, p);
+                } else {
+                    sg_sub_row(dr, pr, pcf[k], pl, sg_neg(v, p, gx), big, small,
+                            gx);
+                }
                 if (used != NULL) {
                     used[k] = 1;
                 }
@@ -2586,25 +3617,30 @@ static int64_t sg_round(
             }
         } else {
             for (j = 0; j < len; ++j) {
-                dr[rr[OFFSET+j]] = rv[j];
+                dr[rr[OFFSET+j]] = SG_CFGET(rv, j, w64);
             }
             for (k = lr; k < nc; ++k) {
                 if (dr[k] == 0) {
                     continue;
                 }
-                const uint64_t v = dr[k] % p;
+                const uint64_t v = sg_mod(dr[k], p, bm);
                 dr[k] = 0;
                 if (v == 0) {
                     continue;
                 }
                 if (pc[k] == NULL) {
                     nrow[OFFSET+nl] = k;
-                    ncf[nl++]       = (cf32_t)v;
+                    SG_CFSET(ncf, nl, v, w64);
+                    nl++;
                     continue;
                 }
                 const len_t pl          = pc[k][LENGTH];
-                sg_sub_row(dr, pc[k] + OFFSET, pcf[k], pl, sg_neg(v, p, gx), big,
-                        small, gx);
+                if (w64) {
+                    sg_sub_row_w(dr, pc[k] + OFFSET, pcf[k], pl, v, p);
+                } else {
+                    sg_sub_row(dr, pc[k] + OFFSET, pcf[k], pl,
+                            sg_neg(v, p, gx), big, small, gx);
+                }
                 if (used != NULL) {
                     used[k] = 1;
                 }
@@ -2679,9 +3715,18 @@ static int64_t sg_round(
         streak = 0;
         /* a new element, made monic */
         const uint64_t inv = gx != NULL ? gx->inv[ncf[0]]
+            : w64 ? mod_p_inverse_64((int64_t)SG_CFGET(ncf, 0, 1), (int64_t)p)
             : mod_p_inverse_32((int64_t)ncf[0], (int64_t)p);
         hm_t *er    = (hm_t *)malloc((unsigned long)(nl+OFFSET) * sizeof(hm_t));
-        cf32_t *ecf = (cf32_t *)malloc((unsigned long)nl * sizeof(cf32_t));
+        cf32_t *ecf = (cf32_t *)malloc((unsigned long)nl * SG_CFSZ(w64));
+        if (w64) {
+            const uint64_t mu = shoup_mu(p, inv);
+            for (j = 0; j < nl; ++j) {
+                er[OFFSET+j] = nrow[OFFSET+j];
+                SG_CFSET(ecf, j, shoup_mod_mul(inv, mu,
+                            SG_CFGET(ncf, j, 1), p), 1);
+            }
+        } else
         for (j = 0; j < nl; ++j) {
             er[OFFSET+j] = nrow[OFFSET+j];
             ecf[j]       = gx != NULL ? gx->mul[ncf[j]][inv]
@@ -2713,6 +3758,10 @@ static int64_t sg_round(
         row->r = NULL;
     }
 
+    if (pre_ready) {
+        sg_pre_free(&pre);
+    }
+    free(clist);
     if (stopped) {
         /* the run hands over, the new elements are not used */
         for (i = 0; i < nn; ++i) {
@@ -2749,6 +3798,8 @@ static int64_t sg_round(
     const len_t ob = sg->ld;
     int constant   = 0;
     sg->ndiv       = 0;
+    /* each column is entered in bht once */
+    hm_t *bmap = (hm_t *)calloc((unsigned long)nc, sizeof(hm_t));
     for (i = 0; i < nn; ++i) {
         hm_t *r = nw[i].r;
         const len_t len = r[LENGTH]+OFFSET;
@@ -2756,7 +3807,11 @@ static int64_t sg_round(
             rd->ec[i] = sg_copy_terms(r + OFFSET, r[LENGTH]);
         }
         for (j = OFFSET; j < len; ++j) {
-            r[j] = sg_insert(sht->ev[hcm[r[j]]], bht);
+            const hm_t c = r[j];
+            if (bmap[c] == 0) {
+                bmap[c] = sg_insert(sht->ev[hcm[c]], bht);
+            }
+            r[j] = bmap[c];
         }
         if (rd != NULL) {
             rd->eb[i] = sg_copy_terms(r + OFFSET, r[LENGTH]);
@@ -2795,6 +3850,7 @@ static int64_t sg_round(
         sg_add_element(sg, r, (cf32_t *)nw[i].cf, nw[i].ix,
                 sg_insert(rst->ev[nw[i].sm], bht), sc);
     }
+    free(bmap);
 
     for (i = 0; i < nr; ++i) {
         free(rows[i].r);
@@ -2859,14 +3915,16 @@ static int sg_hand_over(
         /* the signature-based F4 is not to hand over */
         return 0;
     }
-    if (nn > 0 && sg->early_done == 0 && gap >= SG_EARLY) {
+    const len_t early_min = md->nthrds <= SG_EARLY_THREADS
+        ? SG_EARLY_ROUND_FEW : SG_EARLY_ROUND;
+    if (nn >= early_min && sg->early_done == 0 && gap >= SG_EARLY) {
         sg->early_done = 1;
         /* when a trace is learned, the signature-based run hands over
          * for more zero reductions: the time of a run handing over late
          * is lost, while F4 applies its trace about as fast */
         const uint64_t ez = md->trace_level == LEARN_TRACER
             ? SG_EARLY_ZERO_LEARN : SG_EARLY_ZERO;
-        if (nn >= SG_EARLY_ROUND && (100 * (uint64_t)sg->nzero < ez * nn
+        if (nn >= early_min && (100 * (uint64_t)sg->nzero < ez * nn
                     || 10 * sg->ndiv > 6 * nn)) {
             why = "early round";
         }
@@ -2879,6 +3937,13 @@ static int sg_hand_over(
     }
     if (why == NULL && nn >= SG_OUTGROWN_MIN && 10 * sg->ndiv >= 8 * nn) {
         why = "outgrown";
+    }
+    if (why == NULL && nn >= SG_LARGE && 4 * sg->ndiv >= nn
+            && 10 * (uint64_t)sg->nzero < nn) {
+        /* a large round whose elements are in part divisible by those
+         * found before and which has few zero reductions: F4 reduces
+         * the rest of the rounds better */
+        why = "large round";
     }
 
     if (why == NULL && nn > 0) {
@@ -2897,6 +3962,281 @@ static int sg_hand_over(
     return why != NULL;
 }
 
+/* the degree of the signature of the S-pair of a and b, as set by
+ * sg_pair_signature() whether or not a criterion applies */
+static deg_t sg_pair_degree(
+        const sg_t * const sg,
+        const len_t a,
+        const len_t b
+        )
+{
+    len_t j;
+    const sg_el_t * const g = sg->e + a;
+    const sg_el_t * const h = sg->e + b;
+    const len_t x = g->tau > h->tau ? a : b;
+    const len_t y = g->tau > h->tau ? b : a;
+    const uint64_t * const lx = SG_PL(sg, x);
+    const uint64_t * const ly = SG_PL(sg, y);
+    const uint64_t * const sx = SG_PS(sg, x);
+    deg_t d = 0;
+    for (j = 0; j < sg->nw; ++j) {
+        d += sg_lane_sum(sx[j] + sg_max(lx[j], ly[j]) - lx[j]);
+    }
+    return d;
+}
+
+/* the largest number of elements for which the pairs F4 has to reduce are
+ * told, see sg_keep_pairs() */
+#define SG_KEEP_MAX 6000
+
+static int sg_key_cmp(
+        const void *a,
+        const void *b
+        )
+{
+    const uint64_t x = *(const uint64_t *)a;
+    const uint64_t y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+/* The S-pairs of the elements of a run which hands over, which F4 still
+ * has to reduce: those whose signature is still pending. The S-pairs
+ * which a criterion removed (a syzygy signature, the Koszul syzygy of
+ * coprime lead terms, a base divisor, equal indices of the signatures)
+ * or whose signature was reduced in a round have a standard
+ * representation. The pairs with elements whose pairs were not formed
+ * yet, those of the last round, are all kept. Bit b of row a (a > b) of
+ * the result is set for a pair F4 has to reduce, NULL if there are too
+ * many elements. */
+static uint64_t **sg_keep_pairs(
+        sg_t *sg
+        )
+{
+    len_t a, b;
+    /* the degree up to which all signatures were reduced */
+    deg_t done = 0;
+    for (a = 0; a < sg->pld; ++a) {
+        if (a == 0 || sg->ps[a].deg - 1 < done) {
+            done = sg->ps[a].deg - 1;
+        }
+    }
+    const len_t n = sg->ld;
+    if (n > SG_KEEP_MAX || sg->wide) {
+        return NULL;
+    }
+    const len_t evl = sg->bht->evl;
+    uint64_t *pk = (uint64_t *)malloc(((unsigned long)sg->pld + 1) * sizeof(uint64_t));
+    for (a = 0; a < sg->pld; ++a) {
+        pk[a] = ((uint64_t)sg->ps[a].ix << 32) | sg->ps[a].sm;
+    }
+    qsort(pk, sg->pld, sizeof(uint64_t), sg_key_cmp);
+    uint64_t **keep = (uint64_t **)calloc((unsigned long)n + 1, sizeof(uint64_t *));
+    const len_t nw  = sg->nw;
+    uint64_t sm[nw];
+    exp_t esm[evl];
+    for (a = 0; a < n; ++a) {
+        keep[a] = (uint64_t *)calloc((unsigned long)(a / 64 + 1), sizeof(uint64_t));
+        if (a >= sg->trisz || sg->tri[a] == NULL) {
+            memset(keep[a], 0xff, (unsigned long)(a / 64 + 1) * sizeof(uint64_t));
+            continue;
+        }
+        for (b = 0; b < a; ++b) {
+            len_t ix;
+            int coprime;
+            /* a pair removed by a criterion has a standard
+             * representation by elements of lower signatures, which all
+             * exist if its signature is not above the rounds done */
+            if (sg_tri_get(sg, a, b) || !sg_pair_signature(sg, a, b, &ix, sm, &coprime)) {
+                if (sg_pair_degree(sg, a, b) > done) {
+                    keep[a][b / 64] |= (uint64_t)1 << (b % 64);
+                }
+                continue;
+            }
+            sg_unpack(sm, esm, evl);
+            const uint64_t key = ((uint64_t)ix << 32) | sg_insert(esm, sg->bht);
+            if (bsearch(&key, pk, sg->pld, sizeof(uint64_t), sg_key_cmp) != NULL) {
+                keep[a][b / 64] |= (uint64_t)1 << (b % 64);
+            }
+        }
+    }
+    free(pk);
+    return keep;
+}
+
+/* The number of S-pairs F4 would still have to reduce for the elements
+ * found so far, which is the S-pair list its update leaves: the pairs
+ * which survive the criteria of Gebauer and Moeller on the lead terms,
+ * whose signature is of a degree above the one up to which all signatures
+ * were reduced. The pending signatures of the run are a list in which F4's
+ * chain criterion on the lcms is not applied, so that their number is
+ * larger than that of the pairs of F4 where it removes many, and a run
+ * with many more pending signatures than F4 would have pairs works on
+ * larger matrices than F4 does at the same elements. The update runs on a
+ * copy of the hash table and elements which have a lead term and a degree
+ * only; 0 if there are too many elements. */
+static uint64_t sg_f4_pairs(
+        sg_t *sg,
+        const md_t * const md,
+        const deg_t done,
+        uint64_t *nsel,
+        uint64_t *nlcm,
+        uint64_t *nall
+        )
+{
+    *nsel = 0;
+    *nlcm = 0;
+    *nall = 0;
+    len_t i;
+    const len_t n = sg->ld;
+    if (n < 2 || n > SG_KEEP_MAX || sg->wide) {
+        return 0;
+    }
+    ht_t *pht = copy_hash_table(sg->bht);
+    bs_t *bs0 = (bs_t *)calloc(1, sizeof(bs_t));
+    bs0->ht   = pht;
+    bs0->sz   = n;
+    bs0->hm   = (hm_t **)malloc((unsigned long)n * sizeof(hm_t *));
+    bs0->red  = (int8_t *)calloc((unsigned long)n, sizeof(int8_t));
+    bs0->lmps = (bl_t *)malloc((unsigned long)n * sizeof(bl_t));
+    bs0->lm   = (sdm_t *)malloc((unsigned long)n * sizeof(sdm_t));
+    for (i = 0; i < n; ++i) {
+        hm_t *row = (hm_t *)calloc(OFFSET + 1, sizeof(hm_t));
+        row[OFFSET]  = sg->e[i].p[OFFSET];
+        row[LENGTH]  = 1;
+        row[DEG]     = sg->e[i].p[DEG];
+        row[COEFFS]  = i;
+        bs0->hm[i]   = row;
+    }
+    md_t tmp = *md;
+    tmp.num_redundant = 0;
+    tmp.num_gb_crit   = 0;
+    ps_t *ps = initialize_pairset();
+    insert_and_update_spairs(ps, bs0, pht, &tmp, n);
+    uint64_t kept = 0;
+    deg_t dmin = 0;
+    for (i = 0; i < ps->ld; ++i) {
+        if (ps->p[i].gen1 < n && ps->p[i].gen2 < n
+                && sg_pair_degree(sg, ps->p[i].gen1, ps->p[i].gen2) > done) {
+            if (kept == 0 || ps->p[i].deg < dmin) {
+                dmin = ps->p[i].deg;
+            }
+            kept++;
+        }
+    }
+    /* the next round of F4: the pairs of least degree, one row for each
+     * of their lcms */
+    if (kept > 0) {
+        /* the lcms of the pairs are made when they are selected, the
+         * distinct ones are the monomials of hash tables of their own: those
+         * of the pairs of least degree, the rows of the next round of F4,
+         * and those of all pairs, the rows of F4 until the pairs are done */
+        ht_t *lht = initialize_secondary_hash_table(pht, md);
+        ht_t *aht = initialize_secondary_hash_table(pht, md);
+        exp_t *ebuf = (exp_t *)malloc((unsigned long)(pht->evl + 2) * sizeof(exp_t));
+        for (i = 0; i < ps->ld; ++i) {
+            if (!(ps->p[i].gen1 < n && ps->p[i].gen2 < n
+                    && sg_pair_degree(sg, ps->p[i].gen1, ps->p[i].gen2) > done)) {
+                continue;
+            }
+            const hm_t la = sg->e[ps->p[i].gen1].p[OFFSET];
+            const hm_t lb = sg->e[ps->p[i].gen2].p[OFFSET];
+            lcm_exponents(ebuf, pht->ev[la], pht->ev[lb], pht);
+            if (aht->esz - aht->eld < 2) {
+                enlarge_hash_table(aht);
+            }
+            hi_t before = aht->eld;
+            insert_in_hash_table(ebuf, aht);
+            (*nall) += aht->eld > before;
+            if (ps->p[i].deg == dmin) {
+                (*nsel)++;
+                if (lht->esz - lht->eld < 2) {
+                    enlarge_hash_table(lht);
+                }
+                before = lht->eld;
+                insert_in_hash_table(ebuf, lht);
+                (*nlcm) += lht->eld > before;
+            }
+        }
+        free(ebuf);
+        free_hash_table(&lht);
+        free_hash_table(&aht);
+    }
+    free_pairset(&ps);
+    for (i = 0; i < n; ++i) {
+        free(bs0->hm[i]);
+    }
+    free(bs0->hm);
+    free(bs0->red);
+    free(bs0->lmps);
+    free(bs0->lm);
+    free(bs0);
+    free_hash_table(&pht);
+    return kept;
+}
+
+/* should the run hand over to F4: from SG_PROBE_PLD pending signatures
+ * on, if there are at least SG_PROBE_RATIO times as many pending
+ * signatures as pairs F4 would have for the same elements, see
+ * sg_f4_pairs(). Where there are fewer, the criteria of the signature-based
+ * run remove more than those of F4 and the run goes on. The test is made
+ * after each round once there are that many pending signatures. Over
+ * GF(16) and GF(256) the signature-based F4 is run by default with this
+ * test (see sig_f4_applicable()), as on the inputs where it does not pay
+ * it has grown to many pending signatures when F4 was faster. The
+ * environment variable NEOGB_SIG_PROBE gives the ratio from which the run
+ * hands over instead, 0 turns the test off, a negative value only prints
+ * the figures of the test, NEOGB_SIG_PROBE_MIN the least pending
+ * signatures. */
+#define SG_PROBE_PLD   30000
+#define SG_PROBE_RATIO 1.0
+static int sg_probe_gate(
+        sg_t *sg,
+        const md_t * const md
+        )
+{
+    double q = SG_PROBE_RATIO;
+    len_t pmin = SG_PROBE_PLD;
+    const char *e = getenv("NEOGB_SIG_PROBE");
+    if (e != NULL) {
+        q = atof(e);
+        if (q < 0.0) {
+            pmin = 100;
+        }
+    }
+    e = getenv("NEOGB_SIG_PROBE_MIN");
+    if (e != NULL) {
+        pmin = (len_t)atol(e);
+    }
+    if (q == 0.0 || (q > 0.0 && md->sig_f4 == 2) || sg->pld < pmin
+            || (q < 0.0 && sg->pld < 2 * sg->probe_pld)) {
+        return 0;
+    }
+    sg->probe_pld = sg->pld;
+    len_t a;
+    /* the degree up to which all signatures were reduced */
+    deg_t done = 0;
+    for (a = 0; a < sg->pld; ++a) {
+        if (a == 0 || sg->ps[a].deg - 1 < done) {
+            done = sg->ps[a].deg - 1;
+        }
+    }
+    const double rt = realtime();
+    uint64_t nsel, nlcm, nall;
+    const uint64_t k = sg_f4_pairs(sg, md, done, &nsel, &nlcm, &nall);
+    if (k == 0) {
+        return 0;
+    }
+    const double ratio = (double)sg->pld / (double)k;
+    if (md->info_level > 1) {
+        fprintf(VERBSTREAM, "probe: n=%u pld=%u K=%lu nall=%lu | ssel=%lu fsel=%lu nlcm=%lu | "
+                "ratio %.2f (%.3f s)\n", (unsigned)sg->ld, (unsigned)sg->pld,
+                (unsigned long)k, (unsigned long)nall, (unsigned long)0,
+                (unsigned long)nsel, (unsigned long)nlcm, ratio,
+                realtime() - rt);
+    }
+    return q > 0.0 && ratio >= q;
+}
+
 static void sg_free(
         sg_t *sg
         )
@@ -2906,6 +4246,12 @@ static void sg_free(
         free_hash_table(&(sg->rst));
         sg->rst = NULL;
     }
+    if (sg->cht != NULL) {
+        free_hash_table(&(sg->cht));
+        sg->cht = NULL;
+    }
+    free(sg->cmap);
+    sg->cmap = NULL;
     for (i = 0; i < sg->ld; ++i) {
         /* the input generators keep their polynomials in bs, only their
          * coefficients were copied for the elements */
@@ -2947,16 +4293,18 @@ static int sig_f4_applicable(
         const md_t * const md
         )
 {
-    /* over GF(16) resp. GF(256) F4 is about as fast in the mean, and
-     * much faster on some inputs, the signature-based F4 is only run on
-     * request there */
-    return (md->sig_f4 > 0 || (md->sig_f4 < 0 && md->trace_level == NO_TRACER
-                && !is_gf2_ext(md->fc)))
+    /* over GF(16) resp. GF(256) it is run by default with the test of
+     * sg_probe_gate(), which hands over to F4 where the run has more
+     * pending signatures than F4 pairs */
+    return (md->sig_f4 > 0 || (md->sig_f4 < 0 && md->trace_level == NO_TRACER))
         && md->trace_level != APPLY_TRACER
-        && md->fc > 2 && md->fc < ((uint64_t)1 << 31)
+        && md->fc > 2 && md->fc < ((uint64_t)1 << 62)
+        && (md->fc < ((uint64_t)1 << 31)
+                || (md->ff_bits == 64 && md->trace_level == NO_TRACER))
         && md->nev == 0 && bs->ht->mo == 0
         && !bs->ht->boolean
-        && (md->ff_bits == 8 || md->ff_bits == 16 || md->ff_bits == 32)
+        && (md->ff_bits == 8 || md->ff_bits == 16 || md->ff_bits == 32
+                || md->ff_bits == 64)
         && md->ngens > 0;
 }
 
@@ -3072,8 +4420,9 @@ static len_t *sg_generator_order(
 /* Computes a Groebner basis of the input generators bs->hm[0], ...,
  * bs->hm[ngens-1] by the signature-based F4 algorithm. On success the
  * basis replaces the generators, bs->ld, bs->lmps and bs->lml are set for
- * the final reduction, and 1 is returned. If the run hands over, bs is
- * unchanged and 0 is returned. */
+ * the final reduction, and 1 is returned. If the run hands over without a
+ * trace to learn, the elements found so far replace the generators and 2
+ * is returned, else bs is unchanged and 0 is returned. */
 static int sig_f4(
         bs_t *bs,
         md_t *md,
@@ -3089,7 +4438,10 @@ static int sig_f4(
     sg.nthrds = md->nthrds;
     sg.sht  = md->ht;
     sg.rst  = initialize_secondary_hash_table(bht, md);
-    sg.fc   = (uint32_t)md->fc;
+    sg.cht  = NULL;
+    sg.cmap = NULL;
+    sg.cmsz = 0;
+    sg.fc   = md->fc;
     sg.gx   = is_gf2_ext(md->fc) ? gf2x_table(md->fc) : NULL;
     sg.seed = 0x9E3779B97F4A7C15ULL ^ md->fc;
     sg.rec  = rec;
@@ -3123,9 +4475,13 @@ static int sig_f4(
     for (i = 0; i < ng; ++i) {
         const hm_t *b   = bs->hm[gi[i]];
         const len_t len = b[LENGTH];
-        cf32_t *cf = (cf32_t *)malloc((unsigned long)len * sizeof(cf32_t));
+        const int w64 = md->ff_bits == 64;
+        cf32_t *cf = (cf32_t *)malloc((unsigned long)len * SG_CFSZ(w64));
         for (j = 0; j < len; ++j) {
             switch (md->ff_bits) {
+                case 64:
+                    ((cf64_t *)cf)[j] = bs->cf_64[b[COEFFS]][j];
+                    break;
                 case 8:
                     cf[j] = bs->cf_8[b[COEFFS]][j];
                     break;
@@ -3183,6 +4539,7 @@ static int sig_f4(
         md->sig_legend = 1;
     }
     int ok = sg.wide == 0;
+    int handed = 0;
     while (ok && sg.pld > 0) {
         const len_t ob    = sg.ld;
         sg.maxgap         = 0;
@@ -3206,6 +4563,7 @@ static int sig_f4(
         }
         if (sg_hand_over(&sg, (len_t)nn, sg.maxgap, md)) {
             ok = 0;
+            handed = 1;
             break;
         }
         for (i = ob; i < sg.ld; ++i) {
@@ -3220,6 +4578,14 @@ static int sig_f4(
                 fprintf(VERBSTREAM, "\nsignature-based F4 hands over to F4 (degree)\n\n");
             }
             ok = 0;
+            break;
+        }
+        if (sg_probe_gate(&sg, md)) {
+            if (md->info_level > 0) {
+                fprintf(VERBSTREAM, "\nsignature-based F4 hands over to F4 (pairs of F4)\n\n");
+            }
+            ok = 0;
+            handed = 1;
             break;
         }
     }
@@ -3238,8 +4604,35 @@ static int sig_f4(
                 (unsigned long)sg.cnt_queued, (unsigned long)sg.nearly,
                 (unsigned long)sg.ntested);
     }
+    if (ok == 0 && sg.wide == 0 && md->trace_level == NO_TRACER
+            && md->zz == 0 && sg.ld > ng) {
+        /* F4 goes on from the elements found so far, which lie in the
+         * ideal and contain the input generators */
+        if (handed) {
+            md->sg_keep  = sg_keep_pairs(&sg);
+            md->sg_nkeep = md->sg_keep != NULL ? sg.ld : 0;
+        }
+        hm_t **ep    = (hm_t **)malloc((unsigned long)(sg.ld + 1) * sizeof(hm_t *));
+        cf32_t **ecf = (cf32_t **)malloc((unsigned long)(sg.ld + 1) * sizeof(cf32_t *));
+        for (i = 0; i < sg.ld; ++i) {
+            ep[i]       = sg.e[i].p;
+            ecf[i]      = sg.e[i].cf;
+            sg.e[i].p   = NULL;
+            sg.e[i].cf  = NULL;
+        }
+        sg_load_basis(bs, md, ep, (void **)ecf, sg.ld, ng);
+        free(ep);
+        free(ecf);
+        sg.ld = 0;
+        sg_free(&sg);
+        free_row_cache(md);
+        clean_hash_table(md->ht);
+        md->sig_f4_rtime = realtime() - rt;
+        return 2;
+    }
     if (ok == 0) {
         sg_free(&sg);
+        free_row_cache(md);
         clean_hash_table(md->ht);
         md->sig_f4_rtime = realtime() - rt;
         return 0;
@@ -3262,6 +4655,7 @@ static int sig_f4(
     sg.ld = 0;
     /* the input generators are freed above, their coefficients copied */
     sg_free(&sg);
+    free_row_cache(md);
     clean_hash_table(md->ht);
     md->sig_f4_rtime = realtime() - rt;
     return 1;

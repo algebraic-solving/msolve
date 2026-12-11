@@ -117,6 +117,12 @@
 #endif
 #endif
 
+/* Fewest rows to be reduced for which the rows are reduced in groups with one
+ * thread, and fewest rows of a group which is reduced as such (the cost of a
+ * group does not depend on its number of rows). */
+#define LA_GRP_MIN_ROWS 4
+#define LA_GRP_MIN_FILL 4
+
 /* Number of rows reduced together by the known pivots when reducing nrl
  * rows with nthrds threads. The rows of a group are interleaved with
  * LA_NR rows, so a group with fewer rows costs as much as a full one.
@@ -131,6 +137,17 @@ static inline len_t LA_FF(rows_per_group)(
         const int32_t nthrds
         )
 {
+    /* With one thread there is no balancing to do: a group pays from a few
+     * rows on, since the rows of a group share most of their pivots (the
+     * trace of a computation over the rationals applied at a prime has
+     * matrices of a few dozen rows to be reduced by tens of thousands of
+     * pivots) and a pivot is applied to the whole group with one vector
+     * operation per term, while the rows on their own take one scattered
+     * update per term and row. The last group of a matrix is reduced as
+     * a group only if it has LA_GRP_MIN_FILL rows, see the callers. */
+    if (nthrds <= 1) {
+        return (uint64_t)nrl >= LA_GRP_MIN_ROWS ? LA_NR : 0;
+    }
 #if defined LA_ACC_MONT && LA_NR > 16
     return (uint64_t)nrl >= 2 * (uint64_t)nthrds * 16 ? LA_NR : 0;
 #else
@@ -155,13 +172,25 @@ static inline uint64_t LA_FF(shoup_pinv)(
 
 /* Returns 1 if the entries of the interleaved rows are kept in [0,2p)
  * instead of [0,p), see LA_FF(reduce_dense_rows_by_known_pivots): this
- * needs 4p <= 2^32, i.e. p < 2^30. */
+ * needs 4p <= 2^32, i.e. p < 2^30, for the borrow of a difference to be
+ * told from the entries by taking the minimum with the sum. Returns 2 for
+ * the primes up to 2^31 if the borrow is found by an unsigned comparison
+ * of the entry and the product, which AVX-512, NEON and the scalar code
+ * have (AVX2 has not, there the comparison costs as much as the reduction
+ * of the products), the entries are in [0,2p) as for 1. */
 static inline int LA_FF(acc_lazy)(
         const uint64_t fc
         )
 {
 #if defined LA_ACC_REDUCED
-    return fc < ((uint64_t)1 << 30);
+    if (fc < ((uint64_t)1 << 30)) {
+        return 1;
+    }
+#if defined HAVE_AVX512_F || !defined HAVE_AVX2
+    return 2;
+#else
+    return 0;
+#endif
 #else
     (void)fc;
     return 0;
@@ -423,6 +452,14 @@ static inline void LA_FF(submul_interleaved_rows)(
             __m512i prodv     = _mm512_sub_epi32(
                     _mm512_mullo_epi32(mulv[r], cfv),
                     _mm512_mullo_epi32(qv, pv));
+            if (lazy == 2) {
+                /* the borrow of the difference by a comparison */
+                const __m512i t0  = _mm512_loadu_si512((void *)(t+16*r));
+                const __m512i tv  = _mm512_sub_epi32(t0, prodv);
+                _mm512_storeu_si512((void *)(t+16*r), _mm512_mask_add_epi32(
+                            tv, _mm512_cmplt_epu32_mask(t0, prodv), tv, ptv));
+                continue;
+            }
             if (!lazy) {
                 prodv = _mm512_min_epu32(prodv, _mm512_sub_epi32(prodv, pv));
             }
@@ -475,6 +512,13 @@ static inline void LA_FF(submul_interleaved_rows)(
             const uint32x4_t qv = vreinterpretq_u32_s32(vqdmulhq_s32(
                         mpv[r], vreinterpretq_s32_u32(cfv)));
             uint32x4_t prodv    = vmlsq_u32(vmulq_u32(mulv[r], cfv), qv, pv);
+            if (lazy == 2) {
+                /* the borrow of the difference by a comparison */
+                const uint32x4_t t0 = vld1q_u32(t+4*r);
+                vst1q_u32(t+4*r, vaddq_u32(vsubq_u32(t0, prodv),
+                            vandq_u32(vcltq_u32(t0, prodv), ptv)));
+                continue;
+            }
             if (!lazy) {
                 prodv = vminq_u32(prodv, vsubq_u32(prodv, pv));
             }
@@ -699,11 +743,12 @@ static inline void LA_FF(submul_interleaved_rows)(
  * LA_ACC_REDUCED they are kept in [0,p): with s = LA_MP_SHIFT,
  * m' = floor(m*2^s/p) and q = floor(m'*c/2^s) we get m*c - q*p in [0,2p),
  * see V. Shoup, NTL, which is reduced to [0,p) before it is subtracted.
- * If p < 2^30 (LA_FF(acc_lazy)), the entries are kept in [0,2p) instead:
+ * With LA_FF(acc_lazy) the entries are kept in [0,2p) instead:
  * m*c - q*p is subtracted without that reduction and a borrow is
- * corrected by adding 2p, this needs 4p <= 2^32. The multipliers are
- * reduced to [0,p) when their column is reached, as they are without
- * LA_ACC_REDUCED. */
+ * corrected by adding 2p, found as t < m*c where that is one comparison,
+ * else by the minimum of t - m*c and t - m*c + 2p, which needs 4p <= 2^32.
+ * The multipliers are reduced to [0,p) when their column is reached, as
+ * they are without LA_ACC_REDUCED. */
 static void LA_FF(reduce_dense_rows_by_known_pivots)(
         LA_ACC_T *dr,
         LA_CF_T **drs,
@@ -753,7 +798,9 @@ static void LA_FF(reduce_dense_rows_by_known_pivots)(
         const LA_CF_T * const cfs = mcf[piv[COEFFS]];
         const len_t len         = piv[LENGTH];
         const hm_t * const ds   = piv + OFFSET;
-        if (lazy) {
+        if (lazy == 2) {
+            LA_FF(submul_interleaved_rows)(dr, d, cfs, ds, len, fc, pinv, 2);
+        } else if (lazy) {
             LA_FF(submul_interleaved_rows)(dr, d, cfs, ds, len, fc, pinv, 1);
         } else {
             LA_FF(submul_interleaved_rows)(dr, d, cfs, ds, len, fc, pinv, 0);
@@ -1116,6 +1163,34 @@ static int LA_FF(interreduce_new_pivots_dense)(
  * drl and mull are buffers of ncols and b1 - b0 entries, *dmp a buffer for
  * LA_NR combinations, allocated here if needed. Returns the number of new
  * pivots if maxp > 0. */
+#if defined LA_DENSE_PIVOTS
+/* A new pivot row which fills a fourth of its columns or more is also
+ * kept as a dense array from its lead column on, it is added to the dense
+ * rows with contiguous loads, see LA_FF(reduce_dense_row_by_known_pivots_sparse) */
+static void LA_FF(add_dense_pivot)(
+        mat_t *mat,
+        const hm_t * const piv
+        )
+{
+    if (mat->dnp == NULL) {
+        return;
+    }
+    const len_t len = piv[LENGTH];
+    const len_t sc  = piv[OFFSET];
+    const len_t sp  = mat->nc - sc;
+    if (len < 64 || 4 * (uint64_t)len < sp) {
+        return;
+    }
+    cf16_t *d = (cf16_t *)calloc((uint64_t)sp + 8, sizeof(cf16_t));
+    const cf16_t * const cfs = mat->cf_16[piv[COEFFS]];
+    const hm_t * const ds    = piv + OFFSET;
+    for (len_t j = 0; j < len; ++j) {
+        d[ds[j]-sc] = cfs[j];
+    }
+    mat->dnp[piv[COEFFS]] = d;
+}
+#endif
+
 static len_t LA_FF(probabilistic_reduce_block)(
         mat_t *mat,
         const bs_t * const bs,
@@ -1261,6 +1336,11 @@ static len_t LA_FF(probabilistic_reduce_block)(
                 cfs = mat->LA_CF[npiv[COEFFS]];
                 sc  = npiv[OFFSET];
                 k   = __sync_bool_compare_and_swap(&pivs[npiv[OFFSET]], NULL, npiv);
+#if defined LA_DENSE_PIVOTS
+                if (k) {
+                    LA_FF(add_dense_pivot)(mat, npiv);
+                }
+#endif
             } while (!k);
             if (npiv != NULL) {
                 bctr++;
@@ -1320,7 +1400,10 @@ static len_t LA_FF(probabilistic_reduce_block)(
                         } while (c == 0);
                         mc[j] = (LA_ACC_T)c;
                     }
-                    if (lazy) {
+                    if (lazy == 2) {
+                        LA_FF(submul_interleaved_rows)(
+                                dm, mc, cfs, ds, len, fc, pinv, 2);
+                    } else if (lazy) {
                         LA_FF(submul_interleaved_rows)(
                                 dm, mc, cfs, ds, len, fc, pinv, 1);
                     } else {
@@ -1374,6 +1457,11 @@ static len_t LA_FF(probabilistic_reduce_block)(
                         sc  = npiv[OFFSET];
                         k   = __sync_bool_compare_and_swap(
                                 &pivs[npiv[OFFSET]], NULL, npiv);
+#if defined LA_DENSE_PIVOTS
+                        if (k) {
+                            LA_FF(add_dense_pivot)(mat, npiv);
+                        }
+#endif
                     } while (!k);
                     if (!npiv) {
                         if (++nz >= zs) {
@@ -1444,6 +1532,9 @@ static void LA_FF(probabilistic_sparse_reduced_echelon_form)(
         ++j;
     }
 
+#if defined LA_DENSE_PIVOTS
+    mat->dnp = (cf16_t **)calloc((uint64_t)mat->nr, sizeof(cf16_t *));
+#endif
     /* unkown pivot rows we have to reduce with the known pivots first */
     hm_t **upivs  = mat->tr;
 
@@ -1546,6 +1637,14 @@ static void LA_FF(probabilistic_sparse_reduced_echelon_form)(
         free(drm);
     }
 
+#if defined LA_DENSE_PIVOTS
+    /* the pivots are reduced by each other below, their rows change */
+    for (i = 0; i < mat->nr; ++i) {
+        free(mat->dnp[i]);
+    }
+    free(mat->dnp);
+    mat->dnp = NULL;
+#endif
     /* we do not need the old pivots anymore */
     for (i = 0; i < ncl; ++i) {
         pivs[i] = NULL;
@@ -1827,7 +1926,7 @@ static void LA_FF(exact_sparse_reduced_echelon_form)(
         len_t grp[LA_NR];
         len_t ng        = 0;
         LA_ACC_T *dm    = NULL;
-        if (multi_rows) {
+        if (multi_rows && (nthrds > 1 || ge - gs >= LA_GRP_MIN_FILL)) {
             sc  = ncols;
             for (i = gs; i < ge; ++i) {
                 const hm_t * const r = upivs[i];
@@ -3178,9 +3277,14 @@ static void LA_FF(exact_sparse_linear_algebra)(
     }
     /* the dense path does not check the lead coefficients of the new
      * pivots, see LA_FF(check_unit_lead_coefficient) */
+    /* the rows of an application of the trace are the ones which lead to
+     * new pivots: the block reduction pays from a lower density of the rows
+     * than for the rows of the other runs, which include rows reduced to
+     * zero */
+    const uint64_t dense_ratio = st->trace_level == APPLY_TRACER ? 5 : 2;
     if (st->nf == 0 && st->in_final_reduction_step == 0 && mat->nrl > 0
             && st->zz_unit == 0
-            && 2 * nnz >= (uint64_t)mat->nrl * mat->ncr) {
+            && dense_ratio * nnz >= (uint64_t)mat->nrl * mat->ncr) {
         /* when learning the trace we need to know which rows of mat->tr
          * reduce to new pivots and which known pivots they used */
         const int learn = st->trace_level == LEARN_TRACER;

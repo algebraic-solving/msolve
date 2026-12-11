@@ -7861,3 +7861,175 @@ void free_msolve_julia_result_data(void (*freep)(void *), int32_t **res_len,
   *res_cf = NULL;
   *cfs_linear_form = NULL;
 }
+
+/* Sets p to the polynomial of len coefficients in[pos], ..., in[pos+len-1]
+ * (by increasing degrees), without its leading zero coefficients. */
+static void set_mpz_upoly_from_julia(mpz_upoly_t p, mpz_t **in,
+                                     const int64_t pos, const int32_t len) {
+  mpz_upoly_init(p, len);
+  for (int32_t j = 0; j < len; ++j) {
+    mpz_set(p->coeffs[j], *(in[pos + j]));
+  }
+  p->length = len;
+  while (p->length > 0 && mpz_sgn(p->coeffs[p->length - 1]) == 0) {
+    p->length--;
+  }
+}
+
+/* Real roots of a rational parametrization given by julia, in the layout of
+ * the parametrizations returned by msolve_julia (see
+ * export_julia_rational_parametrization_qq), with nr_vars variables:
+ *
+ * lens[0]       number of coefficients of the eliminating polynomial w,
+ * lens[1]       number of coefficients of the denominator d,
+ * lens[2+i]     number of coefficients of the polynomial v_i plus one,
+ *               for 0 <= i < nr_vars - 1.
+ *
+ * cfs holds pointers to these coefficients by increasing degrees (a julia
+ * Vector{BigInt}, as the input of msolve_julia): those of w, those of d,
+ * then those of each v_i, followed by a nonzero integer c_i. The
+ * parametrization is w(t) = 0, x_i = -v_i(t) / (c_i d(t)) for
+ * i < nr_vars - 1 and x_{nr_vars-1} = t. w has to be square-free and
+ * coprime with d.
+ *
+ * Only the real roots are isolated, to the precision msolve_julia uses for
+ * the same value of precision. The *n_real_sols points are returned as in
+ * msolve_julia, with nr_vars coordinates each, in the order of the
+ * variables of the parametrization: a variable which msolve added for a
+ * linear form is the last one and its coordinate is kept. The coordinate j
+ * of the point i lies in the interval
+ * [num[k] / 2^den[k], num[k+1] / 2^den[k+1]], k = 2 * (i * nr_vars + j),
+ * where num and den are the arrays stored in *real_sols_num (mpz_t) and
+ * *real_sols_den, which are allocated with mallocp, or NULL if there are no
+ * real roots. They are freed by free_msolve_julia_real_roots.
+ *
+ * Returns 0 on success, -1 if the input is not valid (nothing is allocated
+ * then). */
+int32_t msolve_julia_real_roots_param(
+        void *(*mallocp) (size_t),
+        int32_t *n_real_sols,
+        void **real_sols_num,
+        int32_t **real_sols_den,
+        const int32_t nr_vars,
+        const int32_t *lens,
+        const void *cfs,
+        const int32_t precision,
+        const int32_t nr_threads,
+        const int32_t info_level
+        )
+{
+  *n_real_sols = 0;
+  *real_sols_num = NULL;
+  *real_sols_den = NULL;
+
+  if (nr_vars < 1 || lens == NULL || lens[0] < 0 || lens[1] < 0) {
+    return -1;
+  }
+  int64_t nterms = (int64_t)lens[0] + lens[1];
+  for (int32_t i = 0; i < nr_vars - 1; ++i) {
+    if (lens[i + 2] < 1) {
+      return -1;
+    }
+    nterms += lens[i + 2];
+  }
+  if (nterms > 0 && cfs == NULL) {
+    return -1;
+  }
+  mpz_t **in = (mpz_t **)cfs;
+
+  mpz_param_t param;
+  mpz_param_init(param);
+  set_mpz_upoly_from_julia(param->elim, in, 0, lens[0]);
+  set_mpz_upoly_from_julia(param->denom, in, lens[0], lens[1]);
+  param->nvars = nr_vars;
+  if (nr_vars > 1) {
+    param->coords = malloc((nr_vars - 1) * sizeof(mpz_upoly_t));
+    param->cfs = malloc((nr_vars - 1) * sizeof(mpz_t));
+    int64_t pos = (int64_t)lens[0] + lens[1];
+    for (int32_t i = 0; i < nr_vars - 1; ++i) {
+      set_mpz_upoly_from_julia(param->coords[i], in, pos, lens[i + 2] - 1);
+      pos += lens[i + 2] - 1;
+      mpz_init_set(param->cfs[i], *(in[pos]));
+      pos++;
+    }
+  }
+  const deg_t deg = param->elim->length - 1;
+  param->nsols = deg;
+  param->dquot = deg;
+  param->dim = 0;
+
+  int valid = deg >= 0 && param->denom->length > 0;
+  for (int32_t i = 0; valid && i < nr_vars - 1; ++i) {
+    valid = mpz_sgn(param->cfs[i]) != 0;
+  }
+  if (!valid) {
+    mpz_param_clear(param);
+    return -1;
+  }
+  if (deg == 0) {
+    /* w is a nonzero constant: no roots */
+    mpz_param_clear(param);
+    return 0;
+  }
+
+  long nb = 0;
+  interval *roots = NULL;
+  mpz_param_struct *p = param;
+  real_point_t *pts = real_roots_params(&p, 1, &nb, &roots, precision,
+                                        nr_threads > 0 ? nr_threads : 1,
+                                        info_level, NULL);
+
+  if (nb > 0) {
+    const int64_t len = 2 * (int64_t)nb * nr_vars;
+    mpz_t *num = (*mallocp)(len * sizeof(mpz_t));
+    int32_t *den = (*mallocp)(len * sizeof(int32_t));
+    int64_t ctr = 0;
+    for (long i = 0; i < nb; ++i) {
+      for (int32_t j = 0; j < nr_vars; ++j) {
+        mpz_init_set(num[ctr], pts[i]->coords[j]->val_do);
+        den[ctr++] = pts[i]->coords[j]->k_do;
+        mpz_init_set(num[ctr], pts[i]->coords[j]->val_up);
+        den[ctr++] = pts[i]->coords[j]->k_up;
+      }
+    }
+    *real_sols_num = num;
+    *real_sols_den = den;
+  }
+  *n_real_sols = (int32_t)nb;
+
+  for (long i = 0; i < nb; ++i) {
+    real_point_clear(pts[i]);
+    mpz_clear(roots[i].numer);
+  }
+  free(pts);
+  free(roots);
+  mpz_param_clear(param);
+
+  return 0;
+}
+
+/* Frees what msolve_julia_real_roots_param stored in *real_sols_num and
+ * *real_sols_den for nr_sols points with nr_vars coordinates each; the
+ * pointers themselves belong to julia. */
+void free_msolve_julia_real_roots(
+        void (*freep) (void *),
+        void **real_sols_num,
+        int32_t **real_sols_den,
+        const int64_t nr_sols,
+        const int64_t nr_vars
+        )
+{
+  mpz_t *num = *real_sols_num;
+  if (num != NULL) {
+    const int64_t len = 2 * nr_sols * nr_vars;
+    for (int64_t i = 0; i < len; ++i) {
+      mpz_clear(num[i]);
+    }
+    (*freep)(num);
+  }
+  if (*real_sols_den != NULL) {
+    (*freep)(*real_sols_den);
+  }
+  *real_sols_num = NULL;
+  *real_sols_den = NULL;
+}

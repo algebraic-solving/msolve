@@ -215,6 +215,29 @@ void free_msolve_julia_result_data(
         const int64_t field_char
         );
 
+/* real roots of a rational parametrization in the layout returned by
+ * msolve_julia, see msolve.c */
+int32_t msolve_julia_real_roots_param(
+        void *(*mallocp) (size_t),
+        int32_t *n_real_sols,
+        void **real_sols_num,
+        int32_t **real_sols_den,
+        const int32_t nr_vars,
+        const int32_t *lens,
+        const void *cfs,
+        const int32_t precision,
+        const int32_t nr_threads,
+        const int32_t info_level
+        );
+
+void free_msolve_julia_real_roots(
+        void (*freep) (void *),
+        void **real_sols_num,
+        int32_t **real_sols_den,
+        const int64_t nr_sols,
+        const int64_t nr_vars
+        );
+
 int64_t export_groebner_qq(
                 void *(*mallocp) (size_t),
         /* return values */

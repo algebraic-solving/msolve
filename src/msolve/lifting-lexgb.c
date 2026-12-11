@@ -32,6 +32,79 @@
 #define LEXGB_MAX_ATTEMPTS  5   // full restarts (unlucky p0)
 #define LEXGB_MAX_BAD      10   // consecutive bad primes before a restart
 
+/* Lex Gb kept for export_lex_groebner instead of printed (gens->lexgb_res):
+ * the previous one, if any, is replaced. G and cfs_qq are taken over. */
+static void lexgb_res_set(lexgb_res_t *R, fglm_gb_t *G, mpz_t *cfs_qq,
+                          const int32_t dim){
+  if(R->cfs_qq != NULL){
+    for(int32_t i = 0; i < R->gb->nterms; i++){
+      mpz_clear(R->cfs_qq[i]);
+    }
+    free(R->cfs_qq);
+  }
+  free_fglm_gb(R->gb);
+  R->gb = G;
+  R->cfs_qq = cfs_qq;
+  R->dim = dim;
+}
+
+/* the lex Gb [1] */
+static fglm_gb_t *lexgb_unit(const int32_t nv, const CF_t fc){
+  fglm_gb_t *one = malloc(sizeof(fglm_gb_t));
+  one->charac = fc;
+  one->nvars = nv;
+  one->ngens = 1;
+  one->nterms = 1;
+  one->lens = malloc(sizeof(int32_t));
+  one->exps = calloc(nv, sizeof(int32_t));
+  one->cfs  = malloc(sizeof(CF_t));
+  one->lens[0] = 1;
+  one->cfs[0] = 1;
+  return one;
+}
+
+/* Lex Gb over Q from its staircase and its lifted coefficients (modgbs is
+ * NULL for the leading ideal only), in the order of lexgb_print */
+static void lexgb_res_set_qq(lexgb_res_t *R, const fglm_lex_staircase_t *lex,
+                             const gb_modpoly_t modgbs){
+  const int32_t nv = lex->nvars;
+  fglm_gb_t *G = calloc(1, sizeof(fglm_gb_t));
+  G->nvars = nv;
+  G->ngens = lex->ngens;
+  G->lens = malloc((uint64_t)lex->ngens * sizeof(int32_t));
+  uint64_t nt = 0;
+  for(int32_t j = 0; j < lex->ngens; j++){
+    G->lens[j] = 1;
+    if(modgbs != NULL){
+      for(szmat_t k = 0; k < lex->g_ntail[j]; k++){
+        if(mpz_sgn(modgbs->modpolys[j]->cf_qq[k])) G->lens[j]++;
+      }
+    }
+    nt += G->lens[j];
+  }
+  G->nterms = (int32_t)nt;
+  G->exps = malloc(nt * nv * sizeof(int32_t));
+  mpz_t *cf = malloc(nt * sizeof(mpz_t));
+  uint64_t pos = 0;
+  for(int32_t j = 0; j < lex->ngens; j++){
+    memcpy(G->exps + pos * nv, lex->g_lm + (uint64_t)j * nv,
+           nv * sizeof(int32_t));
+    if(modgbs != NULL){
+      mpz_init_set(cf[pos++], modgbs->modpolys[j]->lm);
+      for(szmat_t k = lex->g_ntail[j]; k-- > 0; ){
+        const modpolys_struct *P = modgbs->modpolys[j];
+        if(mpz_sgn(P->cf_qq[k]) == 0) continue;
+        memcpy(G->exps + pos * nv, lex->S + (uint64_t)k * nv,
+               nv * sizeof(int32_t));
+        mpz_init_set(cf[pos++], P->cf_qq[k]);
+      }
+    } else {
+      mpz_init_set_ui(cf[pos++], 1);
+    }
+  }
+  lexgb_res_set(R, G, cf, 0);
+}
+
 /* Storage of the lex Gb modulo the primes in the structures of lifting-gb.c,
  * so that its lifting (ratrecon_gb) can be reused: polynomial j has
  * g_ntail[j] coefficients, the one of index k being the coefficient of s_k
@@ -651,6 +724,10 @@ static int print_msolve_lexgb_qq(data_gens_ff_t *gens, msflags_t flags){
             1 /* reduce_gb */, flags->pbm_file, flags->truncate_lifting,
             info_level);
     if(success == -1){
+      if(gens->lexgb_res != NULL){
+        lexgb_res_set(gens->lexgb_res, NULL, NULL, 1);
+        return 0;
+      }
       fprintf(ERRSTREAM, "All input generators are zero: "
               "the ideal is not zero-dimensional.\n");
       return -1;
@@ -682,6 +759,24 @@ static int print_msolve_lexgb_qq(data_gens_ff_t *gens, msflags_t flags){
         if(lm0[i]) {
             unit = 0;
         }
+    }
+    if((unit || !has_dimension_zero(nlm0, nv, lm0))
+       && gens->lexgb_res != NULL){
+      if(unit){
+        mpz_t *cf = malloc(sizeof(mpz_t));
+        mpz_init_set_ui(cf[0], 1);
+        lexgb_res_set(gens->lexgb_res, lexgb_unit(nv, 0), cf, 0);
+      } else {
+        lexgb_res_set(gens->lexgb_res, NULL, NULL, 1);
+      }
+      free(lm0);
+      free_basis_without_hash_table(&bsp);
+      free_basis_without_hash_table(&bs);
+      free_shared_hash_data(bht);
+      free_hash_table(&bht);
+      free_trace(&md->tr);
+      free(md);
+      return 0;
     }
     if(unit || !has_dimension_zero(nlm0, nv, lm0)){
       output_timer_t ot;
@@ -781,11 +876,15 @@ static int print_msolve_lexgb_qq(data_gens_ff_t *gens, msflags_t flags){
     if(flags->print_gb == 3 && ok){
       free_sp_multimat_fglm(M);
       free_basis_without_hash_table(&bsp);
-      output_timer_t ot;
-      FILE *f = lexgb_open_output(flags->files, &ot);
-      lexgb_print(f, &tr.lex, NULL, gens->vnames,
-                  flags->print_gb == 3);
-      lexgb_close_output(f, flags->files, &ot);
+      if(gens->lexgb_res != NULL){
+        lexgb_res_set_qq(gens->lexgb_res, &tr.lex, NULL);
+      } else {
+        output_timer_t ot;
+        FILE *f = lexgb_open_output(flags->files, &ot);
+        lexgb_print(f, &tr.lex, NULL, gens->vnames,
+                    flags->print_gb == 3);
+        lexgb_close_output(f, flags->files, &ot);
+      }
       free(res);
       free_fglm_trace(&tr);
       free(lmb);
@@ -1056,11 +1155,15 @@ static int print_msolve_lexgb_qq(data_gens_ff_t *gens, msflags_t flags){
         fprintf(VERBSTREAM, "ratrecon(elapsed)         %10.2f sec\n", st_rrec);
         fprintf(VERBSTREAM, "-----------------------------------------\n");
       }
-      output_timer_t ot;
-      FILE *f = lexgb_open_output(flags->files, &ot);
-      lexgb_print(f, &tr.lex, modgbs, gens->vnames,
-                  flags->print_gb == 3);
-      lexgb_close_output(f, flags->files, &ot);
+      if(gens->lexgb_res != NULL){
+        lexgb_res_set_qq(gens->lexgb_res, &tr.lex, modgbs);
+      } else {
+        output_timer_t ot;
+        FILE *f = lexgb_open_output(flags->files, &ot);
+        lexgb_print(f, &tr.lex, modgbs, gens->vnames,
+                    flags->print_gb == 3);
+        lexgb_close_output(f, flags->files, &ot);
+      }
     } else if(info_level){
       fprintf(VERBSTREAM, "Too many bad primes (learning prime %u is probably "
               "unlucky), computation restarts.\n", p0);

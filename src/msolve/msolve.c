@@ -380,6 +380,7 @@ data_gens_ff_t *allocate_data_gens() {
   gens->boolean_zeros = 0;
   gens->zz = 0;
   gens->lex = 0;
+  gens->lexgb_res = NULL;
 
   gens->elim = 0;
   gens->elim_drl = 2;
@@ -2234,7 +2235,10 @@ static int32_t *initial_modular_step(
                                                                  md);
 
     if (empty_solution_set == 1) {
-        if (PRINT_LEX_GB(print_gb)) {
+        if (PRINT_LEX_GB(print_gb) && gens->lexgb_res != NULL) {
+            lexgb_res_set(gens->lexgb_res, lexgb_unit(gens->nvars, fc),
+                          NULL, 0);
+        } else if (PRINT_LEX_GB(print_gb)) {
             /* create the lex Gb [1] (default output: [-1]) */
             output_timer_t ot;
             output_timer_start(&ot);
@@ -2317,6 +2321,9 @@ static int32_t *initial_modular_step(
             if(lexgb == NULL){
                 fprintf(ERRSTREAM, "FGLM failed.\n");
                 *success = 0;
+            } else if (gens->lexgb_res != NULL) {
+                lexgb_res_set(gens->lexgb_res, lexgb, NULL, 0);
+                lexgb = NULL;
             } else {
                 output_timer_t ot;
                 output_timer_start(&ot);
@@ -2468,7 +2475,9 @@ static int32_t *initial_modular_step(
         return lmb;
     }
     else{
-        if(PRINT_LEX_GB(print_gb)){
+        if(PRINT_LEX_GB(print_gb) && gens->lexgb_res != NULL){
+            lexgb_res_set(gens->lexgb_res, NULL, NULL, 1);
+        } else if(PRINT_LEX_GB(print_gb)){
             /* positive dimension: same output as the default call */
             output_timer_t ot;
             output_timer_start(&ot);
@@ -7619,6 +7628,60 @@ void export_julia_rational_parametrization_qq(
 }
 
 
+/* Input data of the Julia interface: copies of lens, exps, cfs (int32_t
+ * coefficients modulo field_char > 0, or 2 * nterms pointers to mpz_t,
+ * numerators and denominators, over Q) and var_names (x1, x2, ... if
+ * NULL) */
+static data_gens_ff_t *julia_data_gens(const int32_t *lens,
+                                       const int32_t *exps,
+                                       const void *cfs,
+                                       char **var_names,
+                                       const uint32_t field_char,
+                                       const int32_t nr_vars,
+                                       const int32_t nr_gens)
+{
+    len_t i;
+    data_gens_ff_t *gens = allocate_data_gens();
+
+    unsigned long nterms  = 0;
+    for (i = 0; i < nr_gens; ++i) {
+        nterms  +=  lens[i];
+    }
+    gens->nvars                 = nr_vars;
+    gens->ngens                 = nr_gens;
+    gens->nterms                = nterms;
+    gens->field_char            = field_char;
+    gens->change_var_order      = -1;
+    gens->linear_form_base_coef = 0;
+    gens->vnames  = (char **)malloc((unsigned long)nr_vars * sizeof(char *));
+    for (i = 0; i < nr_vars; ++i) {
+        if (var_names != NULL) {
+            gens->vnames[i] = calloc(strlen(var_names[i]) + 1, sizeof(char));
+            memcpy(gens->vnames[i], var_names[i], (strlen(var_names[i]) + 1) * sizeof(char));
+        } else {
+            gens->vnames[i] = calloc(16, sizeof(char));
+            snprintf(gens->vnames[i], 16, "x%u", i + 1);
+        }
+    }
+    gens->lens  = (int32_t *)malloc((unsigned long)nr_gens * sizeof(int32_t));
+    memcpy(gens->lens, lens, (unsigned long)nr_gens * sizeof(int32_t));
+    gens->exps  = (int32_t *)malloc(nterms * nr_vars * sizeof(int32_t));
+    memcpy(gens->exps, exps, nterms * nr_vars * sizeof(int32_t));
+    gens->rand_linear           = 0;
+
+    if (field_char > 0) {
+        gens->cfs = (int32_t *)malloc(nterms * sizeof(int32_t));
+        memcpy(gens->cfs, (int32_t *)cfs, nterms * sizeof(int32_t));
+    } else {
+        gens->mpz_cfs = (mpz_t **)malloc(nterms * 2 * sizeof(mpz_t *));
+        for (i = 0; i < 2*nterms; ++i) {
+            gens->mpz_cfs[i]  = (mpz_t *)malloc(sizeof(mpz_t));
+            mpz_init_set(*(gens->mpz_cfs[i]), *(((mpz_t **)cfs)[i]));
+        }
+    }
+    return gens;
+}
+
 void msolve_julia(
         void *(*mallocp) (size_t),
         int32_t *rp_ld,
@@ -7666,52 +7729,14 @@ void msolve_julia(
         exit(1);
     }
 
-    len_t i;
     files_gb *files = calloc(1, sizeof(files_gb));
 
     if (output_file != NULL) {
         files->out_file = output_file;
     }
 
-    data_gens_ff_t *gens = allocate_data_gens();
-
-    unsigned long nterms  = 0;
-    for (i = 0; i < nr_gens; ++i) {
-        nterms  +=  lens[i];
-    }
-    gens->nvars                 = nr_vars;
-    gens->ngens                 = nr_gens;
-    gens->nterms                = nterms;
-    gens->field_char            = field_char;
-    gens->change_var_order      = -1;
-    gens->linear_form_base_coef = 0;
-    /* gens->vnames                = var_names; */
-    gens->vnames  = (char **)malloc((unsigned long)nr_vars * sizeof(char *));
-    for (i = 0; i < nr_vars; ++i) {
-        gens->vnames[i] = calloc(strlen(var_names[i]) + 1, sizeof(char));
-        memcpy(gens->vnames[i], var_names[i], (strlen(var_names[i]) + 1) * sizeof(char));
-    }
-    /* gens->lens                  = lens; */
-    gens->lens  = (int32_t *)malloc((unsigned long)nr_gens * sizeof(int32_t));
-    memcpy(gens->lens, lens, (unsigned long)nr_gens * sizeof(int32_t));
-    /* gens->exps                  = exps; */
-    gens->exps  = (int32_t *)malloc(nterms * nr_vars * sizeof(int32_t));
-    memcpy(gens->exps, exps, nterms * nr_vars * sizeof(int32_t));
-    gens->rand_linear           = 0;
-
-    if (field_char > 0) {
-        gens->cfs = (int32_t *)malloc(nterms * sizeof(int32_t));
-        memcpy(gens->cfs, (int32_t *)cfs, nterms * sizeof(int32_t));
-        /* gens->cfs = (int32_t *)cfs; */
-    } else {
-        if (field_char == 0) {
-            gens->mpz_cfs = (mpz_t **)malloc(nterms * 2 * sizeof(mpz_t *));
-            for (i = 0; i < 2*nterms; ++i) {
-                gens->mpz_cfs[i]  = (mpz_t *)malloc(sizeof(mpz_t));
-                mpz_init_set(*(gens->mpz_cfs[i]), *(((mpz_t **)cfs)[i]));
-            }
-        }
-    }
+    data_gens_ff_t *gens = julia_data_gens(lens, exps, cfs, var_names,
+                                           field_char, nr_vars, nr_gens);
 
     /* data structures for parametrization */
     param_t *param  = NULL;
@@ -7784,6 +7809,125 @@ void msolve_julia(
 }
 
 
+
+/* Reduced lex Groebner basis of a zero-dimensional ideal (as -x 1 or -x 2)
+ * over a prime field of characteristic < 2^31 or over Q (field_char = 0),
+ * input as for msolve_julia. Output as export_groebner_qq: *bld polynomials
+ * by increasing leading monomials, (*blen)[i] terms each, the leading one
+ * first; nr_vars exponents per term in *bexp; coefficients in *bcf, int32_t
+ * modulo field_char, mpz_t over Q (integer coefficients, the polynomials
+ * being multiplied by a common denominator). With print_gb = 1, only the
+ * leading monomials (coefficient 1). The arrays are allocated by mallocp.
+ * Returns the number of terms; if the ideal has positive dimension, *bld is
+ * -1, nothing is allocated and 0 is returned; -1 on failure. */
+int64_t export_lex_groebner(
+        void *(*mallocp) (size_t),
+        /* return values */
+        int32_t *bld,
+        int32_t **blen,
+        int32_t **bexp,
+        void **bcf,
+        /* input values */
+        const int32_t *lens,
+        const int32_t *exps,
+        const void *cfs,
+        const uint32_t field_char,
+        const int32_t nr_vars,
+        const int32_t nr_gens,
+        const int32_t ht_size,
+        const int32_t nr_threads,
+        const int32_t max_nr_pairs,
+        const int32_t reset_ht,
+        const int32_t la_option,
+        const int32_t print_gb,
+        const int32_t lift_matrix,
+        const int32_t info_level
+        )
+{
+    *bld = 0;
+    *blen = NULL;
+    *bexp = NULL;
+    *bcf = NULL;
+    if (field_char > INT32_MAX || (print_gb != 1 && print_gb != 2)) {
+        fprintf(ERRSTREAM, "export_lex_groebner: field characteristic must "
+                "be 0 or < 2^31, print_gb 1 or 2.\n");
+        return -1;
+    }
+    files_gb *files = calloc(1, sizeof(files_gb));
+    data_gens_ff_t *gens = julia_data_gens(lens, exps, cfs, NULL,
+                                           field_char, nr_vars, nr_gens);
+    lexgb_res_t res = {-2, NULL, NULL};
+    gens->lexgb_res = &res;
+
+    param_t *param  = NULL;
+    mpz_param_t mpz_param;
+    mpz_param_init(mpz_param);
+    long nb_real_roots      = 0;
+    interval *real_roots    = NULL;
+    real_point_t *real_pts  = NULL;
+
+    int ret = core_msolve(la_option, 0 /* use_signatures */, nr_threads,
+                          info_level, ht_size, max_nr_pairs,
+                          0 /* elim_block_len */, reset_ht,
+                          0 /* generate pbm */, 1 /* reduce_gb */,
+                          print_gb + 2, 0 /* truncate_lifting */,
+                          0 /* get_param */, 2 /* genericity_handling */,
+                          0 /* unstable_staircase */, 0 /* saturate */,
+                          0 /* colon */, 0 /* normal_form */,
+                          0 /* normal_form_matrix */, 0 /* is_gb */,
+                          lift_matrix, 128 /* precision */, files, gens,
+                          &param, &mpz_param, &nb_real_roots, &real_roots,
+                          &real_pts);
+    if(param != NULL && field_char){
+        free_fglm_param(param);
+    }
+    mpz_param_clear(mpz_param);
+    free(real_roots);
+    free(files);
+
+    int64_t nterms = -1;
+    const fglm_gb_t *G = res.gb;
+    if (res.dim == 1) {
+        *bld = -1;
+        nterms = 0;
+    } else if (res.dim == 0 && ret != -1) {
+        const int32_t nv = G->nvars;
+        int32_t *len = (int32_t *)(*mallocp)((uint64_t)G->ngens * sizeof(int32_t));
+        nterms = 0;
+        for (int32_t i = 0; i < G->ngens; i++) {
+            len[i] = (print_gb == 1) ? 1 : G->lens[i];
+            nterms += len[i];
+        }
+        int32_t *exp = (int32_t *)(*mallocp)((uint64_t)nterms * nv * sizeof(int32_t));
+        void *cf = (field_char > 0) ?
+            (*mallocp)((uint64_t)nterms * sizeof(int32_t)) :
+            (*mallocp)((uint64_t)nterms * sizeof(mpz_t));
+        uint64_t pos = 0, t = 0;
+        for (int32_t i = 0; i < G->ngens; i++) {
+            for (int32_t j = 0; j < len[i]; j++, t++) {
+                memcpy(exp + t * nv, G->exps + (pos + j) * nv,
+                       nv * sizeof(int32_t));
+                if (field_char > 0) {
+                    ((int32_t *)cf)[t] = (print_gb == 1) ? 1 :
+                        (int32_t)G->cfs[pos + j];
+                } else if (print_gb == 1) {
+                    mpz_init_set_ui(((mpz_t *)cf)[t], 1);
+                } else {
+                    mpz_init_set(((mpz_t *)cf)[t], res.cfs_qq[pos + j]);
+                }
+            }
+            pos += G->lens[i];
+        }
+        *bld = G->ngens;
+        *blen = len;
+        *bexp = exp;
+        *bcf = cf;
+    }
+    lexgb_res_set(&res, NULL, NULL, -2);
+    gens->lexgb_res = NULL;
+    free_data_gens(gens);
+    return nterms;
+}
 
 /* The parameters themselves are handled by julia, thus we only
  * free what they are pointing to, julia's garbage collector then

@@ -3769,7 +3769,8 @@ int64_t gl_export_groebner_qq(
         const int32_t reduce_gb,
         const int32_t pbm_file,
         const int32_t truncate_lifting,
-        const int32_t info_level
+        const int32_t info_level,
+        const int32_t elim_drl /* see export_groebner_qq */
         )
 {
     /* timings */
@@ -3801,6 +3802,8 @@ int64_t gl_export_groebner_qq(
         fprintf(ERRSTREAM, "Bad input data, stopped computation.\n");
         exit(1);
     }
+    /* as in gl_groebner_qq */
+    md->elim_drl = elim_drl;
 
     initialize_mstrace(msd, md, bs);
     int err = 0;
@@ -3813,6 +3816,7 @@ int64_t gl_export_groebner_qq(
         fprintf(ERRSTREAM, "Problem with gl_groebner_qq, stopped computation.\n");
         exit(1);
     }
+    free_elim_drl_data(md);
 
     /* timings */
     ct1 = cputime();

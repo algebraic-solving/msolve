@@ -53,9 +53,11 @@ line_endings_support
 hensel_lifting
 neogb_io
 neogb_f4_52_bit
+neogb_shoup_64
 neogb_gf2_ext
 neogb_gf2
 neogb_zz
+openmp_threads
 msolve-*.tar.gz
 msolve-*/
 src/msolve/msolve-version.h

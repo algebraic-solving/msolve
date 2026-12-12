@@ -246,6 +246,15 @@ static inline int store_exponent(const char *term, data_gens_ff_t *gens, int64_t
                         res = 1;
                         break;
                     }
+                    /* over prime fields, terms whose coefficients vanish
+                     * are left out (see get_coefficient_ff_and_term_from_line),
+                     * over the rationals a zero coefficient made the whole
+                     * generator invalid, so that it was silently dropped */
+                    if (mpq_sgn(tmp_q) == 0) {
+                        fprintf(stderr, "Error when parsing term %s (coefficient cannot be 0)\n", term);
+                        res = 1;
+                        break;
+                    }
                 }
                 if (has_exponent) {
                     fprintf(stderr, "Error when parsing term %s (coefficient cannot have an exponent)\n", term);

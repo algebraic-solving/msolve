@@ -1622,6 +1622,10 @@ static int sg_zero_test(
     return 1;
 }
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #define SG_BAND 8
 #define SG_NONE ((len_t)-1)
 
@@ -1735,6 +1739,45 @@ static inline uint64_t sg_band_sub(
                 const __mmask8 o = _mm512_cmpge_epu64_mask(t, bv);
                 _mm512_storeu_si512((void *)y,
                         _mm512_mask_sub_epi64(t, o, t, bv));
+            }
+        }
+#elif defined(__aarch64__) && defined(__ARM_NEON) && SG_BAND == 8
+        /* two 64-bit lanes for each pair of rows of the band, 32 x 32 -> 64
+         * bit multiply-accumulates (umlal) by the coefficient f */
+        const uint32x2_t m01 = vld1_u32(m);
+        const uint32x2_t m23 = vld1_u32(m + 2);
+        const uint32x2_t m45 = vld1_u32(m + 4);
+        const uint32x2_t m67 = vld1_u32(m + 6);
+        if (small) {
+            for (j = 1; j < pl; ++j) {
+                uint64_t * const y = bd + (unsigned long)pr[j] * SG_BAND;
+                const uint32_t f   = pf[j];
+                uint64x2x4_t v = vld1q_u64_x4(y);
+                v.val[0] = vmlal_n_u32(v.val[0], m01, f);
+                v.val[1] = vmlal_n_u32(v.val[1], m23, f);
+                v.val[2] = vmlal_n_u32(v.val[2], m45, f);
+                v.val[3] = vmlal_n_u32(v.val[3], m67, f);
+                vst1q_u64_x4(y, v);
+            }
+        } else {
+            const uint64x2_t bv = vdupq_n_u64(big);
+            for (j = 1; j < pl; ++j) {
+                uint64_t * const y = bd + (unsigned long)pr[j] * SG_BAND;
+                const uint32_t f   = pf[j];
+                uint64x2x4_t v = vld1q_u64_x4(y);
+                v.val[0] = vmlal_n_u32(v.val[0], m01, f);
+                v.val[1] = vmlal_n_u32(v.val[1], m23, f);
+                v.val[2] = vmlal_n_u32(v.val[2], m45, f);
+                v.val[3] = vmlal_n_u32(v.val[3], m67, f);
+                v.val[0] = vsubq_u64(v.val[0],
+                        vandq_u64(vcgeq_u64(v.val[0], bv), bv));
+                v.val[1] = vsubq_u64(v.val[1],
+                        vandq_u64(vcgeq_u64(v.val[1], bv), bv));
+                v.val[2] = vsubq_u64(v.val[2],
+                        vandq_u64(vcgeq_u64(v.val[2], bv), bv));
+                v.val[3] = vsubq_u64(v.val[3],
+                        vandq_u64(vcgeq_u64(v.val[3], bv), bv));
+                vst1q_u64_x4(y, v);
             }
         }
 #else

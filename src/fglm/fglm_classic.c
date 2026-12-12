@@ -153,8 +153,7 @@ typedef uint32_t fglmc_fac_t;
  * products of length tn_nd instead of tn_nd combinations of rows of length D:
  * about 1.6-2x faster (D = 4096 to 16384). Dot products of linalg-fglm.c
  * (libfglm), which need p <= 1515531528 (DOT2_ACC8_MAX_MODULUS there). */
-#if defined(HAVE_AVX512_F) || defined(HAVE_AVX2) || \
-    (defined(__aarch64__) && defined(__ARM_NEON))
+#if defined(HAVE_AVX512_F) || defined(HAVE_AVX2)
 #ifdef HAVE_FLINT_NMOD_H
 #include <flint/nmod.h>
 #endif
@@ -164,12 +163,9 @@ typedef uint32_t fglmc_fac_t;
 #if defined(HAVE_AVX512_F)
 #define FGLMC_DOT _nmod32_vec_dot_split_avx512
 #define FGLMC_DOT3 _nmod32_vec_dot3_split_avx512
-#elif defined(HAVE_AVX2)
+#else
 #define FGLMC_DOT _nmod32_vec_dot_split_avx2
 #define FGLMC_DOT3 _nmod32_vec_dot3_split_avx2
-#else
-#define FGLMC_DOT _nmod32_vec_dot_split_neon
-#define FGLMC_DOT3 _nmod32_vec_dot3_split_neon
 #endif
 uint32_t FGLMC_DOT(const uint32_t *, const uint32_t *, int64_t, nmod_t,
                    uint64_t);

@@ -1752,19 +1752,30 @@ static inline uint64_t sg_band_sub(
             for (j = 1; j < pl; ++j) {
                 uint64_t * const y = bd + (unsigned long)pr[j] * SG_BAND;
                 const uint32_t f   = pf[j];
-                uint64x2x4_t v = vld1q_u64_x4(y);
+                uint64x2x4_t v;
+                v.val[0] = vld1q_u64(y);
+                v.val[1] = vld1q_u64(y + 2);
+                v.val[2] = vld1q_u64(y + 4);
+                v.val[3] = vld1q_u64(y + 6);
                 v.val[0] = vmlal_n_u32(v.val[0], m01, f);
                 v.val[1] = vmlal_n_u32(v.val[1], m23, f);
                 v.val[2] = vmlal_n_u32(v.val[2], m45, f);
                 v.val[3] = vmlal_n_u32(v.val[3], m67, f);
-                vst1q_u64_x4(y, v);
+                vst1q_u64(y, v.val[0]);
+                vst1q_u64(y + 2, v.val[1]);
+                vst1q_u64(y + 4, v.val[2]);
+                vst1q_u64(y + 6, v.val[3]);
             }
         } else {
             const uint64x2_t bv = vdupq_n_u64(big);
             for (j = 1; j < pl; ++j) {
                 uint64_t * const y = bd + (unsigned long)pr[j] * SG_BAND;
                 const uint32_t f   = pf[j];
-                uint64x2x4_t v = vld1q_u64_x4(y);
+                uint64x2x4_t v;
+                v.val[0] = vld1q_u64(y);
+                v.val[1] = vld1q_u64(y + 2);
+                v.val[2] = vld1q_u64(y + 4);
+                v.val[3] = vld1q_u64(y + 6);
                 v.val[0] = vmlal_n_u32(v.val[0], m01, f);
                 v.val[1] = vmlal_n_u32(v.val[1], m23, f);
                 v.val[2] = vmlal_n_u32(v.val[2], m45, f);
@@ -1777,7 +1788,10 @@ static inline uint64_t sg_band_sub(
                         vandq_u64(vcgeq_u64(v.val[2], bv), bv));
                 v.val[3] = vsubq_u64(v.val[3],
                         vandq_u64(vcgeq_u64(v.val[3], bv), bv));
-                vst1q_u64_x4(y, v);
+                vst1q_u64(y, v.val[0]);
+                vst1q_u64(y + 2, v.val[1]);
+                vst1q_u64(y + 4, v.val[2]);
+                vst1q_u64(y + 6, v.val[3]);
             }
         }
 #else

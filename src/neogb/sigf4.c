@@ -124,7 +124,7 @@ static inline uint64_t *sg_alloc_band(
         return bd;
     }
 #endif
-    return (uint64_t *)calloc(bsz, 1);
+    return (uint64_t *)gb_calloc(bsz, 1);
 }
 
 /* the top bit of each nonzero lane */
@@ -347,14 +347,14 @@ hm_t *sig_record_lead_terms(
     for (r = 0; r < rec->nrd; ++r) {
         nel += rec->rd[r].nn;
     }
-    hm_t *elm = (hm_t *)malloc((unsigned long)(nel + 1) * sizeof(hm_t));
+    hm_t *elm = (hm_t *)gb_malloc((unsigned long)(nel + 1) * sizeof(hm_t));
     for (r = 0; r < rec->nrd; ++r) {
         for (i = 0; i < rec->rd[r].nn; ++i) {
             elm[ne++] = rec->rd[r].lm[i];
         }
     }
     hm_t *l = NULL;
-    exp_t *e = (exp_t *)malloc((unsigned long)evl * sizeof(exp_t));
+    exp_t *e = (exp_t *)gb_malloc((unsigned long)evl * sizeof(exp_t));
     for (r = 0; r < rec->nrd; ++r) {
         const sg_rrd_t * const rd = rec->rd + r;
         for (i = 0; i < rd->n; ++i) {
@@ -384,7 +384,7 @@ hm_t *sig_record_lead_terms(
             }
             if (nl == szl) {
                 szl = szl > 0 ? 2 * szl : 256;
-                l   = (hm_t *)realloc(l, (unsigned long)szl * sizeof(hm_t));
+                l   = (hm_t *)gb_realloc(l, (unsigned long)szl * sizeof(hm_t));
             }
             l[nl++] = insert_in_hash_table(e, bht);
         }
@@ -410,7 +410,7 @@ static hm_t *sg_copy_terms(
         const len_t n
         )
 {
-    hm_t *c = (hm_t *)malloc((unsigned long)(n + 1) * sizeof(hm_t));
+    hm_t *c = (hm_t *)gb_malloc((unsigned long)(n + 1) * sizeof(hm_t));
     c[0] = n;
     memcpy(c + 1, h, (unsigned long)n * sizeof(hm_t));
     return c;
@@ -422,7 +422,7 @@ static hm_t *sg_copy_row(
         )
 {
     const len_t n = row[LENGTH];
-    hm_t *c = (hm_t *)calloc((unsigned long)(n + OFFSET), sizeof(hm_t));
+    hm_t *c = (hm_t *)gb_calloc((unsigned long)(n + OFFSET), sizeof(hm_t));
     c[LENGTH]  = n;
     c[PRELOOP] = n % UNROLL;
     memcpy(c + OFFSET, row + OFFSET, (unsigned long)n * sizeof(hm_t));
@@ -439,10 +439,10 @@ static void sg_rec_add(
 {
     if (rd->n >= rd->sz) {
         rd->sz   = rd->sz > 0 ? 2 * rd->sz : 64;
-        rd->rc   = realloc(rd->rc, (unsigned long)rd->sz * sizeof(hm_t *));
-        rd->src  = realloc(rd->src, (unsigned long)rd->sz * sizeof(len_t));
-        rd->mul  = realloc(rd->mul, (unsigned long)rd->sz * sizeof(hm_t));
-        rd->kind = realloc(rd->kind, (unsigned long)rd->sz * sizeof(uint8_t));
+        rd->rc   = gb_realloc(rd->rc, (unsigned long)rd->sz * sizeof(hm_t *));
+        rd->src  = gb_realloc(rd->src, (unsigned long)rd->sz * sizeof(len_t));
+        rd->mul  = gb_realloc(rd->mul, (unsigned long)rd->sz * sizeof(hm_t));
+        rd->kind = gb_realloc(rd->kind, (unsigned long)rd->sz * sizeof(uint8_t));
     }
     rd->src[rd->n]  = src;
     rd->mul[rd->n]  = mul;
@@ -716,8 +716,8 @@ static void sg_add_syzygy(
     }
     if (s->ld >= s->sz) {
         s->sz = s->sz > 0 ? 2 * s->sz : 8;
-        s->m  = realloc(s->m, (unsigned long)s->sz * sizeof(uint64_t));
-        s->w  = realloc(s->w, (unsigned long)s->sz * nw * sizeof(uint64_t));
+        s->m  = gb_realloc(s->m, (unsigned long)s->sz * sizeof(uint64_t));
+        s->w  = gb_realloc(s->w, (unsigned long)s->sz * nw * sizeof(uint64_t));
     }
     memcpy(s->w + (unsigned long)s->ld * nw, w, (unsigned long)nw * sizeof(uint64_t));
     s->m[s->ld] = m;
@@ -759,7 +759,7 @@ static void sg_add_pending(
 {
     if (sg->pld >= sg->psz) {
         sg->psz = 2 * sg->psz;
-        sg->ps  = realloc(sg->ps, (unsigned long)sg->psz * sizeof(sg_sig_t));
+        sg->ps  = gb_realloc(sg->ps, (unsigned long)sg->psz * sizeof(sg_sig_t));
     }
     sg_sig_t *s = sg->ps + sg->pld;
     s->ix  = ix;
@@ -841,9 +841,9 @@ static void sg_add_element(
 {
     if (sg->ld >= sg->sz) {
         sg->sz   = 2 * sg->sz;
-        sg->e    = realloc(sg->e, (unsigned long)sg->sz * sizeof(sg_el_t));
-        sg->rord = realloc(sg->rord, (unsigned long)sg->sz * sizeof(len_t));
-        sg->pw   = realloc(sg->pw, (unsigned long)sg->sz * 2 * sg->nw * sizeof(uint64_t));
+        sg->e    = gb_realloc(sg->e, (unsigned long)sg->sz * sizeof(sg_el_t));
+        sg->rord = gb_realloc(sg->rord, (unsigned long)sg->sz * sizeof(len_t));
+        sg->pw   = gb_realloc(sg->pw, (unsigned long)sg->sz * 2 * sg->nw * sizeof(uint64_t));
     }
     if (sg_pack(sg->bht->ev[p[OFFSET]], SG_PL(sg, sg->ld), sg->bht->evl, sg->nw) > SG_LMAX
             || sg_pack(sg->bht->ev[sm], SG_PS(sg, sg->ld), sg->bht->evl, sg->nw) > SG_LMAX) {
@@ -858,7 +858,7 @@ static void sg_add_element(
     sg_rank_element(sg, sg->ld);
     if (sg->ixld[ix] >= sg->ixsz[ix]) {
         sg->ixsz[ix] = sg->ixsz[ix] > 0 ? 2 * sg->ixsz[ix] : 8;
-        sg->ixe[ix]  = realloc(sg->ixe[ix],
+        sg->ixe[ix]  = gb_realloc(sg->ixe[ix],
                 (unsigned long)sg->ixsz[ix] * sizeof(len_t));
     }
     sg->ixe[ix][sg->ixld[ix]++] = sg->ld;
@@ -1070,10 +1070,10 @@ static void sg_new_pairs_par(
     const len_t evl = sg->bht->evl;
     /* 0: eliminated by a base divisor, 1: singular, 2: syzygy signature,
      * 3: to be entered */
-    int8_t *cls  = (int8_t *)malloc((unsigned long)n * sizeof(int8_t));
-    int8_t *cop  = (int8_t *)malloc((unsigned long)n * sizeof(int8_t));
-    len_t *pix   = (len_t *)malloc((unsigned long)n * sizeof(len_t));
-    uint64_t *pw = (uint64_t *)malloc((unsigned long)n * nw * sizeof(uint64_t));
+    int8_t *cls  = (int8_t *)gb_malloc((unsigned long)n * sizeof(int8_t));
+    int8_t *cop  = (int8_t *)gb_malloc((unsigned long)n * sizeof(int8_t));
+    len_t *pix   = (len_t *)gb_malloc((unsigned long)n * sizeof(len_t));
+    uint64_t *pw = (uint64_t *)gb_malloc((unsigned long)n * nw * sizeof(uint64_t));
 #pragma omp parallel for num_threads(sg->nthrds) schedule(dynamic, 256)
     for (i = 0; i < n; ++i) {
         uint64_t *sm = pw + (unsigned long)i * nw;
@@ -1093,8 +1093,8 @@ static void sg_new_pairs_par(
     }
     /* the Koszul syzygy signatures entered here, by index */
     len_t nk = 0;
-    len_t *kix   = (len_t *)malloc((unsigned long)n * sizeof(len_t));
-    uint64_t *kw = (uint64_t *)malloc((unsigned long)n * nw * sizeof(uint64_t));
+    len_t *kix   = (len_t *)gb_malloc((unsigned long)n * sizeof(len_t));
+    uint64_t *kw = (uint64_t *)gb_malloc((unsigned long)n * nw * sizeof(uint64_t));
     exp_t esm[evl], sc[evl];
     sg->cnt_pairs += n;
     for (i = 0; i < n; ++i) {
@@ -1164,10 +1164,10 @@ static void sg_new_pairs(
     if (n >= sg->trisz) {
         const len_t osz = sg->trisz;
         sg->trisz = 2 * n + 16;
-        sg->tri   = realloc(sg->tri, (unsigned long)sg->trisz * sizeof(uint64_t *));
+        sg->tri   = gb_realloc(sg->tri, (unsigned long)sg->trisz * sizeof(uint64_t *));
         memset(sg->tri + osz, 0, (unsigned long)(sg->trisz - osz) * sizeof(uint64_t *));
     }
-    sg->tri[n] = (uint64_t *)calloc((unsigned long)(n / 64 + 1), sizeof(uint64_t));
+    sg->tri[n] = (uint64_t *)gb_calloc((unsigned long)(n / 64 + 1), sizeof(uint64_t));
 
     /* base divisor by signature: of largest tau among the earlier
      * elements of the same index whose signature divides the one of n
@@ -1350,10 +1350,10 @@ static void sg_reducer_index(
     ri->n   = n;
     ri->evl = evl;
     ri->ebl = bht->ebl;
-    ri->sdm = (sdm_t *)malloc((unsigned long)(n + 1) * sizeof(sdm_t));
-    ri->vm  = (uint64_t *)malloc((unsigned long)(n + 1) * sizeof(uint64_t));
-    ri->pos = (len_t *)malloc((unsigned long)(n + 1) * sizeof(len_t));
-    ri->ev  = (exp_t *)malloc((unsigned long)(n + 1) * evl * sizeof(exp_t));
+    ri->sdm = (sdm_t *)gb_malloc((unsigned long)(n + 1) * sizeof(sdm_t));
+    ri->vm  = (uint64_t *)gb_malloc((unsigned long)(n + 1) * sizeof(uint64_t));
+    ri->pos = (len_t *)gb_malloc((unsigned long)(n + 1) * sizeof(len_t));
+    ri->ev  = (exp_t *)gb_malloc((unsigned long)(n + 1) * evl * sizeof(exp_t));
     for (i = 0; i < n; ++i) {
         const hm_t lm = sg->e[ro[i]].p[OFFSET];
         const exp_t * const e = bht->ev[lm];
@@ -1402,27 +1402,27 @@ static void sg_sort_rows(
         return;
     }
     /* the ranks of the signature monomials in increasing order */
-    hi_t *hm = (hi_t *)malloc((unsigned long)nm * sizeof(hi_t));
+    hi_t *hm = (hi_t *)gb_malloc((unsigned long)nm * sizeof(hi_t));
     for (i = 0; i < nm; ++i) {
         hm[i] = i + 1;
     }
     sg_sort_columns(hm, nm, rst);
-    uint32_t *rk = (uint32_t *)malloc((unsigned long)(nm + 1) * sizeof(uint32_t));
+    uint32_t *rk = (uint32_t *)gb_malloc((unsigned long)(nm + 1) * sizeof(uint32_t));
     for (i = 0; i < nm; ++i) {
         rk[hm[i]] = nm - 1 - i;
     }
     free(hm);
-    uint64_t *k = (uint64_t *)malloc((unsigned long)nr * sizeof(uint64_t));
-    uint64_t *t = (uint64_t *)malloc((unsigned long)nr * sizeof(uint64_t));
-    len_t *ps   = (len_t *)malloc((unsigned long)nr * sizeof(len_t));
-    len_t *pt   = (len_t *)malloc((unsigned long)nr * sizeof(len_t));
+    uint64_t *k = (uint64_t *)gb_malloc((unsigned long)nr * sizeof(uint64_t));
+    uint64_t *t = (uint64_t *)gb_malloc((unsigned long)nr * sizeof(uint64_t));
+    len_t *ps   = (len_t *)gb_malloc((unsigned long)nr * sizeof(len_t));
+    len_t *pt   = (len_t *)gb_malloc((unsigned long)nr * sizeof(len_t));
     for (i = 0; i < nr; ++i) {
         k[i]  = ((uint64_t)rk[rows[i].sm] << 24) | rows[i].ix;
         ps[i] = i;
     }
     free(rk);
     /* LSD radix sort on 16 bits at a time, stable */
-    len_t *cnt = (len_t *)malloc(65537 * sizeof(len_t));
+    len_t *cnt = (len_t *)gb_malloc(65537 * sizeof(len_t));
     unsigned sh;
     const unsigned bits = 24 + 64 - (unsigned)__builtin_clzll((uint64_t)nm | 1);
     for (sh = 0; sh < bits; sh += 16) {
@@ -1448,7 +1448,7 @@ static void sg_sort_rows(
     free(cnt);
     free(k);
     free(t);
-    sg_row_t *sr = (sg_row_t *)malloc((unsigned long)nr * sizeof(sg_row_t));
+    sg_row_t *sr = (sg_row_t *)gb_malloc((unsigned long)nr * sizeof(sg_row_t));
     for (i = 0; i < nr; ++i) {
         sr[i] = rows[ps[i]];
     }
@@ -1918,10 +1918,10 @@ static int sg_reduce_by_reducers(
         return 0;
     }
     /* the first reducer row of each lead column, with its position */
-    hm_t **pr     = (hm_t **)calloc((unsigned long)nc + 1, sizeof(hm_t *));
-    cf32_t **pv   = (cf32_t **)calloc((unsigned long)nc + 1, sizeof(cf32_t *));
-    len_t *ppos   = (len_t *)malloc((unsigned long)(nc + 1) * sizeof(len_t));
-    len_t *tbr    = (len_t *)malloc((unsigned long)nt * sizeof(len_t));
+    hm_t **pr     = (hm_t **)gb_calloc((unsigned long)nc + 1, sizeof(hm_t *));
+    cf32_t **pv   = (cf32_t **)gb_calloc((unsigned long)nc + 1, sizeof(cf32_t *));
+    len_t *ppos   = (len_t *)gb_malloc((unsigned long)(nc + 1) * sizeof(len_t));
+    len_t *tbr    = (len_t *)gb_malloc((unsigned long)nt * sizeof(len_t));
     nt = 0;
     for (i = 0; i < nr; ++i) {
         const hm_t lc = rows[i].r[OFFSET];
@@ -1948,8 +1948,8 @@ static int sg_reduce_by_reducers(
         cf32_t *nval[SG_BAND];
         len_t b;
         for (b = 0; b < SG_BAND; ++b) {
-            ncol[b] = (hm_t *)malloc((unsigned long)(nc + 1) * sizeof(hm_t));
-            nval[b] = (cf32_t *)malloc((unsigned long)(nc + 1) * sizeof(cf32_t));
+            ncol[b] = (hm_t *)gb_malloc((unsigned long)(nc + 1) * sizeof(hm_t));
+            nval[b] = (cf32_t *)gb_malloc((unsigned long)(nc + 1) * sizeof(cf32_t));
         }
         len_t t, j, k;
 #pragma omp for schedule(dynamic, 1)
@@ -2013,8 +2013,8 @@ static int sg_reduce_by_reducers(
             }
             for (b = 0; b < nb; ++b) {
                 sg_row_t *row = rows + ri[b];
-                hm_t *h    = (hm_t *)malloc((unsigned long)(nl[b] + OFFSET) * sizeof(hm_t));
-                cf32_t *c  = (cf32_t *)malloc((unsigned long)(nl[b] + 1) * sizeof(cf32_t));
+                hm_t *h    = (hm_t *)gb_malloc((unsigned long)(nl[b] + OFFSET) * sizeof(hm_t));
+                cf32_t *c  = (cf32_t *)gb_malloc((unsigned long)(nl[b] + 1) * sizeof(cf32_t));
                 memcpy(h + OFFSET, ncol[b], (unsigned long)nl[b] * sizeof(hm_t));
                 memcpy(c, nval[b], (unsigned long)nl[b] * sizeof(cf32_t));
                 h[LENGTH]  = nl[b];
@@ -2066,7 +2066,7 @@ static int64_t sg_round(
         }
     }
     len_t ns = 0;
-    sg_sig_t *sel = (sg_sig_t *)malloc((unsigned long)sg->pld * sizeof(sg_sig_t));
+    sg_sig_t *sel = (sg_sig_t *)gb_malloc((unsigned long)sg->pld * sizeof(sg_sig_t));
     for (i = 0, j = 0; i < sg->pld; ++i) {
         if (sg->ps[i].deg == d) {
             sel[ns++] = sg->ps[i];
@@ -2078,7 +2078,7 @@ static int64_t sg_round(
     sort_r(sel, (unsigned long)ns, sizeof(sg_sig_t), sg_pending_cmp, bht);
 
     /* reducer order of the elements */
-    len_t *ro = (len_t *)malloc((unsigned long)(sg->ld+1) * sizeof(len_t));
+    len_t *ro = (len_t *)gb_malloc((unsigned long)(sg->ld+1) * sizeof(len_t));
     for (i = 0; i < sg->ld; ++i) {
         ro[i] = i;
     }
@@ -2091,7 +2091,7 @@ static int64_t sg_round(
     /* rows of the selected signatures, by rewriting */
     len_t nr = 0, rsz = 2 * ns + 16;
     len_t t_dedup = 0, t_syz = 0; /* dropped in this round, for the report */
-    sg_row_t *rows = (sg_row_t *)malloc((unsigned long)rsz * sizeof(sg_row_t));
+    sg_row_t *rows = (sg_row_t *)gb_malloc((unsigned long)rsz * sizeof(sg_row_t));
     exp_t m[evl];
     len_t mix   = 0;  /* the largest signature of a row to be reduced */
     hm_t msc    = 0;
@@ -2199,8 +2199,8 @@ static int64_t sg_round(
         const hl_t hi = sht->eld;
         if (wsz < hi - lo) {
             wsz = hi - lo;
-            wm  = realloc(wm, (unsigned long)wsz * sizeof(hi_t));
-            wr  = realloc(wr, (unsigned long)wsz * sizeof(len_t));
+            wm  = gb_realloc(wm, (unsigned long)wsz * sizeof(hi_t));
+            wr  = gb_realloc(wr, (unsigned long)wsz * sizeof(len_t));
         }
         len_t nw = 0;
         hl_t mi;
@@ -2247,13 +2247,13 @@ static int64_t sg_round(
         }
         while (nr + nn > rsz) {
             rsz  = 2 * rsz;
-            rows = realloc(rows, (unsigned long)rsz * sizeof(sg_row_t));
+            rows = gb_realloc(rows, (unsigned long)rsz * sizeof(sg_row_t));
         }
-        hm_t **wrows  = (hm_t **)malloc((unsigned long)nn * sizeof(hm_t *));
-        hm_t **polys  = (hm_t **)malloc((unsigned long)nn * sizeof(hm_t *));
-        val_t *hs     = (val_t *)malloc((unsigned long)nn * sizeof(val_t));
-        exp_t *ems    = (exp_t *)malloc((unsigned long)nn * evl * sizeof(exp_t));
-        len_t *ws     = (len_t *)malloc((unsigned long)nn * sizeof(len_t));
+        hm_t **wrows  = (hm_t **)gb_malloc((unsigned long)nn * sizeof(hm_t *));
+        hm_t **polys  = (hm_t **)gb_malloc((unsigned long)nn * sizeof(hm_t *));
+        val_t *hs     = (val_t *)gb_malloc((unsigned long)nn * sizeof(val_t));
+        exp_t *ems    = (exp_t *)gb_malloc((unsigned long)nn * evl * sizeof(exp_t));
+        len_t *ws     = (len_t *)gb_malloc((unsigned long)nn * sizeof(len_t));
         len_t n = 0;
         for (j = 0; j < nw; ++j) {
             if (wr[j] == 0) {
@@ -2313,7 +2313,7 @@ static int64_t sg_round(
 
     /* columns by decreasing monomials */
     const len_t nc = (len_t)(sht->eld - 1);
-    hi_t *hcm = (hi_t *)malloc((unsigned long)nc * sizeof(hi_t));
+    hi_t *hcm = (hi_t *)gb_malloc((unsigned long)nc * sizeof(hi_t));
     for (i = 0; i < nc; ++i) {
         hcm[i] = i+1;
     }
@@ -2364,14 +2364,14 @@ static int64_t sg_round(
     }
 
     /* reduction in signature order, each row by the pivots before it */
-    hm_t **pc       = (hm_t **)calloc((unsigned long)nc, sizeof(hm_t *));
-    cf32_t **pcf    = (cf32_t **)calloc((unsigned long)nc, sizeof(cf32_t *));
-    uint64_t *dr    = (uint64_t *)calloc((unsigned long)nc, sizeof(uint64_t));
+    hm_t **pc       = (hm_t **)gb_calloc((unsigned long)nc, sizeof(hm_t *));
+    cf32_t **pcf    = (cf32_t **)gb_calloc((unsigned long)nc, sizeof(cf32_t *));
+    uint64_t *dr    = (uint64_t *)gb_calloc((unsigned long)nc, sizeof(uint64_t));
     const uint64_t big = ((uint64_t)1 << 63) / p * p;
     /* the tables of GF(16) resp. GF(256), NULL over prime fields */
     const gf2x_t * const gx = sg->gx;
-    hm_t *nrow      = (hm_t *)malloc((unsigned long)(nc+OFFSET) * sizeof(hm_t));
-    cf32_t *ncf     = (cf32_t *)malloc((unsigned long)nc * sizeof(cf32_t));
+    hm_t *nrow      = (hm_t *)gb_malloc((unsigned long)(nc+OFFSET) * sizeof(hm_t));
+    cf32_t *ncf     = (cf32_t *)gb_malloc((unsigned long)nc * sizeof(cf32_t));
     /* A row is reduced by a dense scan over the columns from its lead
      * column on, or by a marked scan over the columns written, one bit per
      * column: the marked scan is taken where the columns the dense scans of
@@ -2399,11 +2399,11 @@ static int64_t sg_round(
     const int tests = md->laopt >= 40 && p > 3 && gx == NULL;
     const len_t zs  = tests ? sg_zero_combinations(p) : 0;
     len_t streak    = 0, blk = 0;
-    len_t *grp      = tests ? (len_t *)malloc((unsigned long)nr * sizeof(len_t)) : NULL;
+    len_t *grp      = tests ? (len_t *)gb_malloc((unsigned long)nr * sizeof(len_t)) : NULL;
 
     /* new elements of the round */
     len_t nn = 0, nsz = 16;
-    sg_row_t *nw = (sg_row_t *)malloc((unsigned long)nsz * sizeof(sg_row_t));
+    sg_row_t *nw = (sg_row_t *)gb_malloc((unsigned long)nsz * sizeof(sg_row_t));
 
     /* A round whose reductions take many more multiply-adds than the
      * ones of the round before, see SG_WORK_GROWTH, is stopped and the
@@ -2420,15 +2420,15 @@ static int64_t sg_round(
         sg_rec_t *rec = sg->rec;
         if (rec->nrd >= rec->szrd) {
             rec->szrd = rec->szrd > 0 ? 2 * rec->szrd : 16;
-            rec->rd   = realloc(rec->rd, (unsigned long)rec->szrd * sizeof(sg_rrd_t));
+            rec->rd   = gb_realloc(rec->rd, (unsigned long)rec->szrd * sizeof(sg_rrd_t));
         }
         rd = rec->rd + rec->nrd++;
         memset(rd, 0, sizeof(sg_rrd_t));
     }
     /* the pivot columns the reductions use, and the lead columns of the
      * recorded rows setting pivots */
-    uint8_t *used = rd != NULL ? (uint8_t *)calloc((unsigned long)nc + 1, sizeof(uint8_t)) : NULL;
-    len_t *kcol   = rd != NULL ? (len_t *)malloc((unsigned long)(nr + 1) * sizeof(len_t)) : NULL;
+    uint8_t *used = rd != NULL ? (uint8_t *)gb_calloc((unsigned long)nc + 1, sizeof(uint8_t)) : NULL;
+    len_t *kcol   = rd != NULL ? (len_t *)gb_malloc((unsigned long)(nr + 1) * sizeof(len_t)) : NULL;
     const int byred = md->nthrds > 1
         && sg_reduce_by_reducers(rows, nr, nc, p, big, small, gx, used, wmax,
                 &sg->nsubs, md->nthrds);
@@ -2508,9 +2508,9 @@ static int64_t sg_round(
             }
             if (nb > 1) {
                 if (bres_n == NULL) {
-                    bres_n = (len_t *)malloc((unsigned long)nr * sizeof(len_t));
-                    bres_c = (hm_t **)calloc((unsigned long)nr, sizeof(hm_t *));
-                    bres_v = (cf32_t **)calloc((unsigned long)nr, sizeof(cf32_t *));
+                    bres_n = (len_t *)gb_malloc((unsigned long)nr * sizeof(len_t));
+                    bres_c = (hm_t **)gb_calloc((unsigned long)nr, sizeof(hm_t *));
+                    bres_v = (cf32_t **)gb_calloc((unsigned long)nr, sizeof(cf32_t *));
                     for (l = 0; l < nr; ++l) {
                         bres_n[l] = SG_NONE;
                     }
@@ -2522,8 +2522,8 @@ static int64_t sg_round(
                 cf32_t *bv[SG_BAND];
                 len_t bn[SG_BAND];
                 for (l = 0; l < nb; ++l) {
-                    bc[l] = (hm_t *)malloc((unsigned long)(nc + 1) * sizeof(hm_t));
-                    bv[l] = (cf32_t *)malloc((unsigned long)(nc + 1) * sizeof(cf32_t));
+                    bc[l] = (hm_t *)gb_malloc((unsigned long)(nc + 1) * sizeof(hm_t));
+                    bv[l] = (cf32_t *)gb_malloc((unsigned long)(nc + 1) * sizeof(cf32_t));
                 }
                 sg_band_reduce(g, nb, rows, pc, pcf, bd, nc, p, big, small,
                         gx, used, bc, bv, bn, &sg->nsubs);
@@ -2543,7 +2543,7 @@ static int64_t sg_round(
         if (banded) {
         } else if (marked) {
             if (mk == NULL) {
-                mk = (uint64_t *)calloc((unsigned long)nmw, sizeof(uint64_t));
+                mk = (uint64_t *)gb_calloc((unsigned long)nmw, sizeof(uint64_t));
             }
             for (j = 0; j < len; ++j) {
                 const hm_t c = rr[OFFSET+j];
@@ -2680,8 +2680,8 @@ static int64_t sg_round(
         /* a new element, made monic */
         const uint64_t inv = gx != NULL ? gx->inv[ncf[0]]
             : mod_p_inverse_32((int64_t)ncf[0], (int64_t)p);
-        hm_t *er    = (hm_t *)malloc((unsigned long)(nl+OFFSET) * sizeof(hm_t));
-        cf32_t *ecf = (cf32_t *)malloc((unsigned long)nl * sizeof(cf32_t));
+        hm_t *er    = (hm_t *)gb_malloc((unsigned long)(nl+OFFSET) * sizeof(hm_t));
+        cf32_t *ecf = (cf32_t *)gb_malloc((unsigned long)nl * sizeof(cf32_t));
         for (j = 0; j < nl; ++j) {
             er[OFFSET+j] = nrow[OFFSET+j];
             ecf[j]       = gx != NULL ? gx->mul[ncf[j]][inv]
@@ -2696,7 +2696,7 @@ static int64_t sg_round(
         pcf[er[OFFSET]] = ecf;
         if (nn >= nsz) {
             nsz = 2 * nsz;
-            nw  = realloc(nw, (unsigned long)nsz * sizeof(sg_row_t));
+            nw  = gb_realloc(nw, (unsigned long)nsz * sizeof(sg_row_t));
         }
         nw[nn]    = *row;
         nw[nn].r  = er;
@@ -2739,9 +2739,9 @@ static int64_t sg_round(
         }
         rd->n  = m;
         rd->nc = nc;
-        rd->lm = (hm_t *)malloc((unsigned long)(nn + 1) * sizeof(hm_t));
-        rd->ec = (hm_t **)malloc((unsigned long)(nn + 1) * sizeof(hm_t *));
-        rd->eb = (hm_t **)malloc((unsigned long)(nn + 1) * sizeof(hm_t *));
+        rd->lm = (hm_t *)gb_malloc((unsigned long)(nn + 1) * sizeof(hm_t));
+        rd->ec = (hm_t **)gb_malloc((unsigned long)(nn + 1) * sizeof(hm_t *));
+        rd->eb = (hm_t **)gb_malloc((unsigned long)(nn + 1) * sizeof(hm_t *));
     }
     free(used);
     free(kcol);
@@ -3008,14 +3008,14 @@ static void sg_load_basis(
         const len_t len = r[LENGTH];
         switch (md->ff_bits) {
             case 8:
-                bs->cf_8[i] = (cf8_t *)malloc((unsigned long)len * sizeof(cf8_t));
+                bs->cf_8[i] = (cf8_t *)gb_malloc((unsigned long)len * sizeof(cf8_t));
                 for (j = 0; j < len; ++j) {
                     bs->cf_8[i][j] = (cf8_t)((cf32_t *)cf[i])[j];
                 }
                 free(cf[i]);
                 break;
             case 16:
-                bs->cf_16[i] = (cf16_t *)malloc((unsigned long)len * sizeof(cf16_t));
+                bs->cf_16[i] = (cf16_t *)gb_malloc((unsigned long)len * sizeof(cf16_t));
                 for (j = 0; j < len; ++j) {
                     bs->cf_16[i][j] = (cf16_t)((cf32_t *)cf[i])[j];
                 }
@@ -3054,7 +3054,7 @@ static len_t *sg_generator_order(
         )
 {
     len_t i, j;
-    len_t *gi = (len_t *)malloc((unsigned long)(ng + 1) * sizeof(len_t));
+    len_t *gi = (len_t *)gb_malloc((unsigned long)(ng + 1) * sizeof(len_t));
     for (i = 0; i < ng; ++i) {
         gi[i] = i;
     }
@@ -3094,36 +3094,36 @@ static int sig_f4(
     sg.seed = 0x9E3779B97F4A7C15ULL ^ md->fc;
     sg.rec  = rec;
     const len_t evl = bht->evl;
-    sg.e0 = (exp_t *)calloc((unsigned long)evl, sizeof(exp_t));
-    sg.e1 = (exp_t *)calloc((unsigned long)evl, sizeof(exp_t));
-    sg.e2 = (exp_t *)calloc((unsigned long)evl, sizeof(exp_t));
-    sg.e3 = (exp_t *)calloc((unsigned long)evl, sizeof(exp_t));
+    sg.e0 = (exp_t *)gb_calloc((unsigned long)evl, sizeof(exp_t));
+    sg.e1 = (exp_t *)gb_calloc((unsigned long)evl, sizeof(exp_t));
+    sg.e2 = (exp_t *)gb_calloc((unsigned long)evl, sizeof(exp_t));
+    sg.e3 = (exp_t *)gb_calloc((unsigned long)evl, sizeof(exp_t));
 
     /* the input generators in file order: e_i < e_j for i < j */
     const len_t ng = (len_t)md->ngens;
     len_t *gi = sg_generator_order(bs, ng);
     sg.ng   = ng;
-    sg.g    = (sg_el_t *)calloc((unsigned long)ng, sizeof(sg_el_t));
-    sg.ixe  = (len_t **)calloc((unsigned long)ng, sizeof(len_t *));
-    sg.ixld = (len_t *)calloc((unsigned long)ng, sizeof(len_t));
-    sg.ixsz = (len_t *)calloc((unsigned long)ng, sizeof(len_t));
-    sg.syz  = (sg_syz_t *)calloc((unsigned long)ng, sizeof(sg_syz_t));
-    sg.syzhit = (len_t *)calloc((unsigned long)ng, sizeof(len_t));
+    sg.g    = (sg_el_t *)gb_calloc((unsigned long)ng, sizeof(sg_el_t));
+    sg.ixe  = (len_t **)gb_calloc((unsigned long)ng, sizeof(len_t *));
+    sg.ixld = (len_t *)gb_calloc((unsigned long)ng, sizeof(len_t));
+    sg.ixsz = (len_t *)gb_calloc((unsigned long)ng, sizeof(len_t));
+    sg.syz  = (sg_syz_t *)gb_calloc((unsigned long)ng, sizeof(sg_syz_t));
+    sg.syzhit = (len_t *)gb_calloc((unsigned long)ng, sizeof(len_t));
     sg.sz   = 64;
-    sg.e    = (sg_el_t *)malloc((unsigned long)sg.sz * sizeof(sg_el_t));
-    sg.rord = (len_t *)malloc((unsigned long)sg.sz * sizeof(len_t));
+    sg.e    = (sg_el_t *)gb_malloc((unsigned long)sg.sz * sizeof(sg_el_t));
+    sg.rord = (len_t *)gb_malloc((unsigned long)sg.sz * sizeof(len_t));
     sg.nw   = (bht->nv + SG_LPW - 1) / SG_LPW;
-    sg.pw   = (uint64_t *)malloc((unsigned long)sg.sz * 2 * sg.nw * sizeof(uint64_t));
-    sg.gpl  = (uint64_t *)malloc((unsigned long)ng * sg.nw * sizeof(uint64_t));
+    sg.pw   = (uint64_t *)gb_malloc((unsigned long)sg.sz * 2 * sg.nw * sizeof(uint64_t));
+    sg.gpl  = (uint64_t *)gb_malloc((unsigned long)ng * sg.nw * sizeof(uint64_t));
     sg.psz  = 2 * ng + 64;
-    sg.ps   = (sg_sig_t *)malloc((unsigned long)sg.psz * sizeof(sg_sig_t));
+    sg.ps   = (sg_sig_t *)gb_malloc((unsigned long)sg.psz * sizeof(sg_sig_t));
     exp_t one[evl];
     memset(one, 0, (unsigned long)evl * sizeof(exp_t));
     sg_insert(one, bht);
     for (i = 0; i < ng; ++i) {
         const hm_t *b   = bs->hm[gi[i]];
         const len_t len = b[LENGTH];
-        cf32_t *cf = (cf32_t *)malloc((unsigned long)len * sizeof(cf32_t));
+        cf32_t *cf = (cf32_t *)gb_malloc((unsigned long)len * sizeof(cf32_t));
         for (j = 0; j < len; ++j) {
             switch (md->ff_bits) {
                 case 8:
@@ -3171,7 +3171,7 @@ static int sig_f4(
     }
     if (rec != NULL) {
         rec->ng = ng;
-        rec->gs = (hm_t **)malloc((unsigned long)(ng + 1) * sizeof(hm_t *));
+        rec->gs = (hm_t **)gb_malloc((unsigned long)(ng + 1) * sizeof(hm_t *));
         for (i = 0; i < ng; ++i) {
             rec->gs[i] = sg_copy_terms(bs->hm[gi[i]] + OFFSET, bs->hm[gi[i]][LENGTH]);
         }
@@ -3247,8 +3247,8 @@ static int sig_f4(
 
     /* the signature basis replaces the generators */
     {
-        hm_t **ep    = (hm_t **)malloc((unsigned long)(sg.ld + 1) * sizeof(hm_t *));
-        cf32_t **ecf = (cf32_t **)malloc((unsigned long)(sg.ld + 1) * sizeof(cf32_t *));
+        hm_t **ep    = (hm_t **)gb_malloc((unsigned long)(sg.ld + 1) * sizeof(hm_t *));
+        cf32_t **ecf = (cf32_t **)gb_malloc((unsigned long)(sg.ld + 1) * sizeof(cf32_t *));
         for (i = 0; i < sg.ld; ++i) {
             ep[i]       = sg.e[i].p;
             ecf[i]      = sg.e[i].cf;
@@ -3292,11 +3292,11 @@ static cf32_t **sg_input_coeffs_32(
         )
 {
     len_t i, j;
-    cf32_t **gcf = (cf32_t **)malloc((unsigned long)(ng + 1) * sizeof(cf32_t *));
+    cf32_t **gcf = (cf32_t **)gb_malloc((unsigned long)(ng + 1) * sizeof(cf32_t *));
     for (i = 0; i < ng; ++i) {
         const hm_t *b   = bs->hm[gi[i]];
         const len_t len = b[LENGTH];
-        gcf[i] = (cf32_t *)malloc((unsigned long)len * sizeof(cf32_t));
+        gcf[i] = (cf32_t *)gb_malloc((unsigned long)len * sizeof(cf32_t));
         for (j = 0; j < len; ++j) {
             switch (md->ff_bits) {
                 case 8:
@@ -3321,11 +3321,11 @@ static cf64_t **sg_input_coeffs_64(
         )
 {
     len_t i, j;
-    cf64_t **gcf = (cf64_t **)malloc((unsigned long)(ng + 1) * sizeof(cf64_t *));
+    cf64_t **gcf = (cf64_t **)gb_malloc((unsigned long)(ng + 1) * sizeof(cf64_t *));
     for (i = 0; i < ng; ++i) {
         const hm_t *b   = bs->hm[gi[i]];
         const len_t len = b[LENGTH];
-        gcf[i] = (cf64_t *)malloc((unsigned long)len * sizeof(cf64_t));
+        gcf[i] = (cf64_t *)gb_malloc((unsigned long)len * sizeof(cf64_t));
         for (j = 0; j < len; ++j) {
             gcf[i][j] = bs->cf_64[b[COEFFS]][j];
         }
@@ -3389,8 +3389,8 @@ static void sg_band_start(
         const size_t bsz = (size_t)(nc + 1) * SG_BAND * sizeof(uint64_t);
         bs->bd = sg_alloc_band(bsz);
         for (b = 0; b < SG_BAND; ++b) {
-            bs->bc[b] = (hm_t *)malloc((unsigned long)(nc + 1) * sizeof(hm_t));
-            bs->bv[b] = malloc((unsigned long)(nc + 1) * sizeof(cf64_t));
+            bs->bc[b] = (hm_t *)gb_malloc((unsigned long)(nc + 1) * sizeof(hm_t));
+            bs->bv[b] = gb_malloc((unsigned long)(nc + 1) * sizeof(cf64_t));
         }
     }
 }
@@ -3750,13 +3750,13 @@ static int name(                                                        \
     cf_t **gcf = INPUT_COEFFS(bs, gi, ng, md);                          \
                                                                         \
     len_t nel, esz = 64;                                                \
-    hm_t **ep  = (hm_t **)malloc((unsigned long)esz * sizeof(hm_t *));  \
-    cf_t **ecf = (cf_t **)malloc((unsigned long)esz * sizeof(cf_t *));  \
+    hm_t **ep  = (hm_t **)gb_malloc((unsigned long)esz * sizeof(hm_t *));  \
+    cf_t **ecf = (cf_t **)gb_malloc((unsigned long)esz * sizeof(cf_t *));  \
                                                                         \
     /* elements with the supports of the recorded run: their rows take the \
      * recorded columns, no monomial is hashed */                       \
-    int8_t *gcl = (int8_t *)calloc((unsigned long)(ng + 1), sizeof(int8_t)); \
-    int8_t *ecl = (int8_t *)calloc((unsigned long)esz, sizeof(int8_t)); \
+    int8_t *gcl = (int8_t *)gb_calloc((unsigned long)(ng + 1), sizeof(int8_t)); \
+    int8_t *ecl = (int8_t *)gb_calloc((unsigned long)esz, sizeof(int8_t)); \
     for (i = 0; i < ng && rec->gs != NULL; ++i) {                       \
         const hm_t *b = bs->hm[gi[i]];                                  \
         gcl[i] = b[LENGTH] == rec->gs[i][0] && memcmp(b + OFFSET, rec->gs[i] + 1, \
@@ -3768,9 +3768,9 @@ static int name(                                                        \
     while (ng >= esz) {                                                 \
         esz = 2 * esz;                                                  \
     }                                                                   \
-    ep  = (hm_t **)realloc(ep, (unsigned long)esz * sizeof(hm_t *));    \
-    ecf = (cf_t **)realloc(ecf, (unsigned long)esz * sizeof(cf_t *));   \
-    ecl = (int8_t *)realloc(ecl, (unsigned long)esz * sizeof(int8_t));  \
+    ep  = (hm_t **)gb_realloc(ep, (unsigned long)esz * sizeof(hm_t *));    \
+    ecf = (cf_t **)gb_realloc(ecf, (unsigned long)esz * sizeof(cf_t *));   \
+    ecl = (int8_t *)gb_realloc(ecl, (unsigned long)esz * sizeof(int8_t));  \
     for (i = 0; i < ng; ++i) {                                          \
         ep[i]  = (hm_t *)bs->hm[gi[i]];                                 \
         ecf[i] = gcf[i];                                                \
@@ -3805,8 +3805,8 @@ static int name(                                                        \
         }                                                               \
     redo: ;                                                             \
         /* the rows */                                                  \
-        hm_t **rows           = (hm_t **)malloc((unsigned long)nr * sizeof(hm_t *)); \
-        const cf_t **rcf      = (const cf_t **)malloc((unsigned long)nr * sizeof(cf_t *)); \
+        hm_t **rows           = (hm_t **)gb_malloc((unsigned long)nr * sizeof(hm_t *)); \
+        const cf_t **rcf      = (const cf_t **)gb_malloc((unsigned long)nr * sizeof(cf_t *)); \
         len_t nc;                                                       \
         hi_t *hcm = NULL;                                               \
         for (i = 0; i < nr; ++i) {                                      \
@@ -3831,7 +3831,7 @@ static int name(                                                        \
         } else {                                                        \
             /* the columns by decreasing monomials */                   \
             nc  = (len_t)(sht->eld - 1);                                \
-            hcm = (hi_t *)malloc((unsigned long)(nc + 1) * sizeof(hi_t)); \
+            hcm = (hi_t *)gb_malloc((unsigned long)(nc + 1) * sizeof(hi_t)); \
             for (i = 0; i < nc; ++i) {                                  \
                 hcm[i] = i + 1;                                         \
             }                                                           \
@@ -3848,13 +3848,13 @@ static int name(                                                        \
             }                                                           \
         }                                                               \
         /* the reduction in the recorded order */                       \
-        hm_t **pc       = (hm_t **)calloc((unsigned long)nc + 1, sizeof(hm_t *)); \
-        cf_t **pcf      = (cf_t **)calloc((unsigned long)nc + 1, sizeof(cf_t *)); \
-        uint64_t *dr    = (uint64_t *)calloc((unsigned long)nc + 1, sizeof(uint64_t)); \
-        hm_t *nrow      = (hm_t *)malloc((unsigned long)(nc + 1) * sizeof(hm_t)); \
-        cf_t *ncf       = (cf_t *)malloc((unsigned long)(nc + 1) * sizeof(cf_t)); \
-        hm_t **nw       = (hm_t **)malloc((unsigned long)(rd->nn + 1) * sizeof(hm_t *)); \
-        cf_t **nwc      = (cf_t **)malloc((unsigned long)(rd->nn + 1) * sizeof(cf_t *)); \
+        hm_t **pc       = (hm_t **)gb_calloc((unsigned long)nc + 1, sizeof(hm_t *)); \
+        cf_t **pcf      = (cf_t **)gb_calloc((unsigned long)nc + 1, sizeof(cf_t *)); \
+        uint64_t *dr    = (uint64_t *)gb_calloc((unsigned long)nc + 1, sizeof(uint64_t)); \
+        hm_t *nrow      = (hm_t *)gb_malloc((unsigned long)(nc + 1) * sizeof(hm_t)); \
+        cf_t *ncf       = (cf_t *)gb_malloc((unsigned long)(nc + 1) * sizeof(cf_t)); \
+        hm_t **nw       = (hm_t **)gb_malloc((unsigned long)(rd->nn + 1) * sizeof(hm_t *)); \
+        cf_t **nwc      = (cf_t **)gb_malloc((unsigned long)(rd->nn + 1) * sizeof(cf_t *)); \
         len_t nn = 0;                                                   \
         const len_t nmw = nc / 64 + 1;                                  \
         uint64_t *mk    = NULL;                                         \
@@ -3893,7 +3893,7 @@ static int name(                                                        \
             if (counted >= 4 && passed > 2 * written) {                 \
                 /* the marked scan, see sg_round() */                   \
                 if (mk == NULL) {                                       \
-                    mk = (uint64_t *)calloc((unsigned long)nmw, sizeof(uint64_t)); \
+                    mk = (uint64_t *)gb_calloc((unsigned long)nmw, sizeof(uint64_t)); \
                 }                                                       \
                 for (j = 0; j < len; ++j) {                             \
                     const hm_t c = row[OFFSET+j];                       \
@@ -3969,8 +3969,8 @@ static int name(                                                        \
             const uint64_t inv  = INV(ncf[0], p);                       \
             const uint64_t invs = INV_PRE(inv, big);                    \
             (void)invs;                                                 \
-            hm_t *er    = (hm_t *)malloc((unsigned long)(nl + OFFSET) * sizeof(hm_t)); \
-            cf_t *ec    = (cf_t *)malloc((unsigned long)nl * sizeof(cf_t)); \
+            hm_t *er    = (hm_t *)gb_malloc((unsigned long)(nl + OFFSET) * sizeof(hm_t)); \
+            cf_t *ec    = (cf_t *)gb_malloc((unsigned long)nl * sizeof(cf_t)); \
             for (j = 0; j < nl; ++j) {                                  \
                 er[OFFSET+j] = nrow[j];                                 \
                 ec[j]        = MUL_INV(ncf[j], inv, invs, p);           \
@@ -4016,9 +4016,9 @@ static int name(                                                        \
                 er[DEG] = bht->hd[er[OFFSET]].deg;                      \
                 if (nel >= esz) {                                       \
                     esz = 2 * esz;                                      \
-                    ep  = realloc(ep, (unsigned long)esz * sizeof(hm_t *)); \
-                    ecf = realloc(ecf, (unsigned long)esz * sizeof(cf_t *)); \
-                    ecl = realloc(ecl, (unsigned long)esz * sizeof(int8_t)); \
+                    ep  = gb_realloc(ep, (unsigned long)esz * sizeof(hm_t *)); \
+                    ecf = gb_realloc(ecf, (unsigned long)esz * sizeof(cf_t *)); \
+                    ecl = gb_realloc(ecl, (unsigned long)esz * sizeof(int8_t)); \
                 }                                                       \
                 ep[nel]  = er;                                          \
                 ecf[nel] = nwc[i];                                      \

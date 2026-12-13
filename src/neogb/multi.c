@@ -189,7 +189,7 @@ static hm_t **ml_rows(
 {
     len_t i;
     const len_t nr = tc->nru + tc->nrl;
-    hm_t **rows = (hm_t **)malloc((unsigned long)(nr + 1) * sizeof(hm_t *));
+    hm_t **rows = (hm_t **)gb_malloc((unsigned long)(nr + 1) * sizeof(hm_t *));
     *buf = NULL;
     if (tc->raw) {
         for (i = 0; i < nr; ++i) {
@@ -201,7 +201,7 @@ static hm_t **ml_rows(
     for (i = 0; i < nr; ++i) {
         sz += cached_row_length(tc, i) + OFFSET;
     }
-    *buf = (hm_t *)malloc(sz * sizeof(hm_t));
+    *buf = (hm_t *)gb_malloc(sz * sizeof(hm_t));
     sz = 0;
     for (i = 0; i < nr; ++i) {
         rows[i] = *buf + sz;
@@ -287,7 +287,7 @@ static int64_t ml_round(
     hm_t *hcl = NULL;
     const hm_t *hc = tc->hc;
     if (hc == NULL) {
-        hcl = (hm_t *)malloc((unsigned long)(tc->ncr + 1) * sizeof(hm_t));
+        hcl = (hm_t *)gb_malloc((unsigned long)(tc->ncr + 1) * sizeof(hm_t));
         for (j = 0; j < tc->ncr; ++j) {
             if (bht->eld == bht->esz-1) {
                 enlarge_hash_table(bht);
@@ -299,19 +299,19 @@ static int64_t ml_round(
     hm_t *buf   = NULL;
     hm_t **rows = ml_rows(tc, &buf);
 
-    hm_t **piv      = (hm_t **)calloc((unsigned long)nc + 1, sizeof(hm_t *));
-    uint32_t **pcf  = (uint32_t **)calloc((unsigned long)nc + 1, sizeof(uint32_t *));
+    hm_t **piv      = (hm_t **)gb_calloc((unsigned long)nc + 1, sizeof(hm_t *));
+    uint32_t **pcf  = (uint32_t **)gb_calloc((unsigned long)nc + 1, sizeof(uint32_t *));
     for (i = 0; i < nru; ++i) {
         const hm_t e = tc->rcf != NULL ? tc->rcf[i] : rows[i][COEFFS];
         piv[rows[i][OFFSET]] = rows[i];
         pcf[rows[i][OFFSET]] = ml->cf[e];
     }
-    uint64_t *dr = (uint64_t *)calloc((unsigned long)nc * ML, sizeof(uint64_t));
-    hm_t *rc     = (hm_t *)malloc((unsigned long)(nc + 1) * sizeof(hm_t));
-    uint32_t *rv = (uint32_t *)malloc((unsigned long)(nc + 1) * ML * sizeof(uint32_t));
+    uint64_t *dr = (uint64_t *)gb_calloc((unsigned long)nc * ML, sizeof(uint64_t));
+    hm_t *rc     = (hm_t *)gb_malloc((unsigned long)(nc + 1) * sizeof(hm_t));
+    uint32_t *rv = (uint32_t *)gb_malloc((unsigned long)(nc + 1) * ML * sizeof(uint32_t));
     /* the new pivots */
-    hm_t **np       = (hm_t **)malloc((unsigned long)(nrl + 1) * sizeof(hm_t *));
-    uint32_t **npc  = (uint32_t **)malloc((unsigned long)(nrl + 1) * sizeof(uint32_t *));
+    hm_t **np       = (hm_t **)gb_malloc((unsigned long)(nrl + 1) * sizeof(hm_t *));
+    uint32_t **npc  = (uint32_t **)gb_malloc((unsigned long)(nrl + 1) * sizeof(uint32_t *));
     len_t nnp = 0;
     int ok = 1;
     for (i = 0; i < nrl && ok; ++i) {
@@ -344,11 +344,11 @@ static int64_t ml_round(
             ok = 0;
             break;
         }
-        hm_t *row = (hm_t *)malloc((unsigned long)(nr + OFFSET) * sizeof(hm_t));
+        hm_t *row = (hm_t *)gb_malloc((unsigned long)(nr + OFFSET) * sizeof(hm_t));
         row[LENGTH]  = nr;
         row[PRELOOP] = nr % UNROLL;
         memcpy(row + OFFSET, rc, (unsigned long)nr * sizeof(hm_t));
-        uint32_t *pc = (uint32_t *)malloc((unsigned long)nr * ML * sizeof(uint32_t));
+        uint32_t *pc = (uint32_t *)gb_malloc((unsigned long)nr * ML * sizeof(uint32_t));
         memcpy(pc, rv, (unsigned long)nr * ML * sizeof(uint32_t));
         ml_normalize(ml, pc, nr);
         piv[rc[0]] = row;
@@ -387,11 +387,11 @@ static int64_t ml_round(
         for (l = 0; l < ML; ++l) {
             rv[l] = pc[l];
         }
-        hm_t *nrow = (hm_t *)malloc((unsigned long)(nr + 1 + OFFSET) * sizeof(hm_t));
+        hm_t *nrow = (hm_t *)gb_malloc((unsigned long)(nr + 1 + OFFSET) * sizeof(hm_t));
         nrow[LENGTH]  = nr + 1;
         nrow[PRELOOP] = (nr + 1) % UNROLL;
         memcpy(nrow + OFFSET, rc, (unsigned long)(nr + 1) * sizeof(hm_t));
-        uint32_t *npcf = (uint32_t *)malloc((unsigned long)(nr + 1) * ML * sizeof(uint32_t));
+        uint32_t *npcf = (uint32_t *)gb_malloc((unsigned long)(nr + 1) * ML * sizeof(uint32_t));
         memcpy(npcf, rv, (unsigned long)(nr + 1) * ML * sizeof(uint32_t));
         for (i = 0; i < nnp; ++i) {
             if (np[i] == row) {
@@ -433,8 +433,8 @@ static int64_t ml_round(
                 uint32_t *ec;
                 if (ref != NULL) {
                     const len_t rl = ref[0];
-                    er = (hm_t *)malloc((unsigned long)(rl + OFFSET) * sizeof(hm_t));
-                    ec = (uint32_t *)calloc((unsigned long)rl * ML, sizeof(uint32_t));
+                    er = (hm_t *)gb_malloc((unsigned long)(rl + OFFSET) * sizeof(hm_t));
+                    ec = (uint32_t *)gb_calloc((unsigned long)rl * ML, sizeof(uint32_t));
                     er[LENGTH]  = rl;
                     er[PRELOOP] = rl % UNROLL;
                     memcpy(er + OFFSET, ref + 2, (unsigned long)rl * sizeof(hm_t));
@@ -472,12 +472,12 @@ static int64_t ml_round(
                 er[DEG]    = bht->hd[er[OFFSET]].deg;
                 if (ml->ld >= ml->sz) {
                     ml->sz *= 2;
-                    ml->hm  = realloc(ml->hm, (unsigned long)ml->sz * sizeof(hm_t *));
+                    ml->hm  = gb_realloc(ml->hm, (unsigned long)ml->sz * sizeof(hm_t *));
                 }
                 if (bi >= ml->ncf) {
                     const len_t o = ml->ncf;
                     ml->ncf = 2 * (bi + 1);
-                    ml->cf  = realloc(ml->cf, (unsigned long)ml->ncf * sizeof(uint32_t *));
+                    ml->cf  = gb_realloc(ml->cf, (unsigned long)ml->ncf * sizeof(uint32_t *));
                     memset(ml->cf + o, 0, (unsigned long)(ml->ncf - o) * sizeof(uint32_t *));
                 }
                 ml->hm[ml->ld++] = er;
@@ -486,8 +486,8 @@ static int64_t ml_round(
         }
     } else if (ok) {
         /* the final reduction: the reduced elements by their lead columns */
-        hm_t **fin    = (hm_t **)malloc((unsigned long)(nnp + 1) * sizeof(hm_t *));
-        uint32_t **fc = (uint32_t **)malloc((unsigned long)(nnp + 1) * sizeof(uint32_t *));
+        hm_t **fin    = (hm_t **)gb_malloc((unsigned long)(nnp + 1) * sizeof(hm_t *));
+        uint32_t **fc = (uint32_t **)gb_malloc((unsigned long)(nnp + 1) * sizeof(uint32_t *));
         len_t nf = 0;
         /* as sort_matrix_rows_increasing(): the largest column first */
         for (k = nc; k > 0; --k) {
@@ -545,25 +545,25 @@ static bs_t *ml_lane_basis(
 {
     len_t i, j;
 
-    bs_t *bs    = (bs_t *)calloc(1, sizeof(bs_t));
+    bs_t *bs    = (bs_t *)gb_calloc(1, sizeof(bs_t));
     const len_t sz = nf > 0 ? nf : 1;
     bs->ht      = bht;
     bs->ght     = 1;
     bs->ld      = bs->lml = nf;
     bs->sz      = sz;
-    bs->hm      = (hm_t **)malloc((unsigned long)sz * sizeof(hm_t *));
-    bs->cf_32   = (cf32_t **)malloc((unsigned long)sz * sizeof(cf32_t *));
-    bs->lmps    = (bl_t *)malloc((unsigned long)sz * sizeof(bl_t));
-    bs->lm      = (sdm_t *)malloc((unsigned long)sz * sizeof(sdm_t));
-    bs->red     = (int8_t *)calloc((unsigned long)sz, sizeof(int8_t));
+    bs->hm      = (hm_t **)gb_malloc((unsigned long)sz * sizeof(hm_t *));
+    bs->cf_32   = (cf32_t **)gb_malloc((unsigned long)sz * sizeof(cf32_t *));
+    bs->lmps    = (bl_t *)gb_malloc((unsigned long)sz * sizeof(bl_t));
+    bs->lm      = (sdm_t *)gb_malloc((unsigned long)sz * sizeof(sdm_t));
+    bs->red     = (int8_t *)gb_calloc((unsigned long)sz, sizeof(int8_t));
     for (i = 0; i < nf; ++i) {
         const hm_t * const r = fin[i];
         len_t n = 0;
         for (j = 0; j < r[LENGTH]; ++j) {
             n += fcf[i][(unsigned long)j*ML + l] != 0;
         }
-        hm_t *row  = (hm_t *)malloc((unsigned long)(n + OFFSET) * sizeof(hm_t));
-        cf32_t *cf = (cf32_t *)malloc((unsigned long)(n + 1) * sizeof(cf32_t));
+        hm_t *row  = (hm_t *)gb_malloc((unsigned long)(n + OFFSET) * sizeof(hm_t));
+        cf32_t *cf = (cf32_t *)gb_malloc((unsigned long)(n + 1) * sizeof(cf32_t));
         n = 0;
         for (j = 0; j < r[LENGTH]; ++j) {
             const uint32_t v = fcf[i][(unsigned long)j*ML + l];
@@ -600,11 +600,11 @@ static bs_t *ml_echelon_inputs(
         )
 {
     md_t *md  = copy_meta_data(gmd, p);
-    md->hcm   = (hi_t *)malloc(sizeof(hi_t));
+    md->hcm   = (hi_t *)gb_malloc(sizeof(hi_t));
     bs_t *bs  = copy_basis_mod_p(gbs, md);
     normalize_initial_basis(bs, p);
     md->ht    = initialize_secondary_hash_table(bs->ht, md);
-    mat_t *mat = (mat_t *)calloc(1, sizeof(mat_t));
+    mat_t *mat = (mat_t *)gb_calloc(1, sizeof(mat_t));
     bs->ld    = 0;
     const int32_t bad = echelonize_input_generators(mat, bs, md);
     bs->ld    = md->ngens;
@@ -692,15 +692,15 @@ static int ml_sig_rounds(
     len_t *gi = ok ? sg_generator_order(lb[l0], ng) : NULL;
     if (ok) {
         ml->sz  = nel + 1;
-        ml->hm  = (hm_t **)calloc((unsigned long)ml->sz, sizeof(hm_t *));
+        ml->hm  = (hm_t **)gb_calloc((unsigned long)ml->sz, sizeof(hm_t *));
         ml->ncf = nel + 1;
-        ml->cf  = (uint32_t **)calloc((unsigned long)ml->ncf, sizeof(uint32_t *));
+        ml->cf  = (uint32_t **)gb_calloc((unsigned long)ml->ncf, sizeof(uint32_t *));
         /* the generators in the order of their signatures, with the
          * supports of the run */
         for (i = 0; i < ng; ++i) {
             const hm_t * const gs = rec->gs[i];
             const len_t len = gs[0];
-            hm_t *row = (hm_t *)malloc((unsigned long)(len + OFFSET) * sizeof(hm_t));
+            hm_t *row = (hm_t *)gb_malloc((unsigned long)(len + OFFSET) * sizeof(hm_t));
             memcpy(row + OFFSET, gs + 1, (unsigned long)len * sizeof(hm_t));
             row[LENGTH]  = len;
             row[PRELOOP] = len % UNROLL;
@@ -708,7 +708,7 @@ static int ml_sig_rounds(
             row[MULT]    = 0;
             row[BINDEX]  = 0;
             row[DEG]     = gbs->ht->hd[row[OFFSET]].deg;
-            uint32_t *cf = (uint32_t *)calloc((unsigned long)len * ML + 1, sizeof(uint32_t));
+            uint32_t *cf = (uint32_t *)gb_calloc((unsigned long)len * ML + 1, sizeof(uint32_t));
             for (l = 0; l < ML; ++l) {
                 if (lb[l] == NULL || !(ml->act >> l & 1)) {
                     continue;
@@ -746,12 +746,12 @@ static int ml_sig_rounds(
             continue;
         }
         const len_t nc = rd->nc;
-        hm_t **piv      = (hm_t **)calloc((unsigned long)nc + 1, sizeof(hm_t *));
-        uint32_t **pcf  = (uint32_t **)calloc((unsigned long)nc + 1, sizeof(uint32_t *));
-        hm_t **own      = (hm_t **)calloc((unsigned long)(nr + 1), sizeof(hm_t *));
-        uint64_t *dr    = (uint64_t *)calloc((unsigned long)nc * ML, sizeof(uint64_t));
-        hm_t *rc        = (hm_t *)malloc((unsigned long)(nc + 1) * sizeof(hm_t));
-        uint32_t *rv    = (uint32_t *)malloc((unsigned long)(nc + 1) * ML * sizeof(uint32_t));
+        hm_t **piv      = (hm_t **)gb_calloc((unsigned long)nc + 1, sizeof(hm_t *));
+        uint32_t **pcf  = (uint32_t **)gb_calloc((unsigned long)nc + 1, sizeof(uint32_t *));
+        hm_t **own      = (hm_t **)gb_calloc((unsigned long)(nr + 1), sizeof(hm_t *));
+        uint64_t *dr    = (uint64_t *)gb_calloc((unsigned long)nc * ML, sizeof(uint64_t));
+        hm_t *rc        = (hm_t *)gb_malloc((unsigned long)(nc + 1) * sizeof(hm_t));
+        uint32_t *rv    = (uint32_t *)gb_malloc((unsigned long)(nc + 1) * ML * sizeof(uint32_t));
         len_t nn = 0;
         for (i = 0; i < nr && ok; ++i) {
             const len_t src = rd->src[i];
@@ -785,7 +785,7 @@ static int ml_sig_rounds(
              * see above */
             const hm_t * const ec = rd->ec[nn];
             const len_t el = ec[0];
-            uint32_t *ncf = (uint32_t *)calloc((unsigned long)el * ML + 1, sizeof(uint32_t));
+            uint32_t *ncf = (uint32_t *)gb_calloc((unsigned long)el * ML + 1, sizeof(uint32_t));
             for (l = 0; l < ML; ++l) {
                 if (!(ml->act >> l & 1)) {
                     continue;
@@ -810,7 +810,7 @@ static int ml_sig_rounds(
             ml_normalize(ml, ncf, el);
             /* the new element: the pivot of its lead column in this round,
              * with the support of the run in the basis */
-            hm_t *prow = (hm_t *)malloc((unsigned long)(el + OFFSET) * sizeof(hm_t));
+            hm_t *prow = (hm_t *)gb_malloc((unsigned long)(el + OFFSET) * sizeof(hm_t));
             prow[LENGTH]  = el;
             prow[PRELOOP] = el % UNROLL;
             memcpy(prow + OFFSET, ec + 1, (unsigned long)el * sizeof(hm_t));
@@ -818,7 +818,7 @@ static int ml_sig_rounds(
             pcf[ec[1]] = ncf;
             own[i] = prow;
             const hm_t * const eb = rd->eb[nn];
-            hm_t *er = (hm_t *)malloc((unsigned long)(el + OFFSET) * sizeof(hm_t));
+            hm_t *er = (hm_t *)gb_malloc((unsigned long)(el + OFFSET) * sizeof(hm_t));
             memcpy(er + OFFSET, eb + 1, (unsigned long)el * sizeof(hm_t));
             er[LENGTH]  = el;
             er[PRELOOP] = el % UNROLL;
@@ -886,9 +886,9 @@ static void ml_alloc_elements(
     }
     ml->ld  = 0;
     ml->sz  = ne;
-    ml->hm  = (hm_t **)malloc((unsigned long)ml->sz * sizeof(hm_t *));
+    ml->hm  = (hm_t **)gb_malloc((unsigned long)ml->sz * sizeof(hm_t *));
     ml->ncf = ne;
-    ml->cf  = (uint32_t **)calloc((unsigned long)ml->ncf, sizeof(uint32_t *));
+    ml->cf  = (uint32_t **)gb_calloc((unsigned long)ml->ncf, sizeof(uint32_t *));
 }
 
 static void ml_free_elements(
@@ -924,9 +924,9 @@ static void ml_inputs_qq(
         const hm_t * const g = gbs->hm[i];
         const len_t len = g[LENGTH];
         const len_t idx = g[COEFFS];
-        ml->hm[i] = (hm_t *)malloc((unsigned long)(len + OFFSET) * sizeof(hm_t));
+        ml->hm[i] = (hm_t *)gb_malloc((unsigned long)(len + OFFSET) * sizeof(hm_t));
         memcpy(ml->hm[i], g, (unsigned long)(len + OFFSET) * sizeof(hm_t));
-        uint32_t *cf = (uint32_t *)malloc((unsigned long)(len + 1) * ML * sizeof(uint32_t));
+        uint32_t *cf = (uint32_t *)gb_malloc((unsigned long)(len + 1) * ML * sizeof(uint32_t));
         for (j = 0; j < len; ++j) {
             for (l = 0; l < ML; ++l) {
                 cf[(unsigned long)j*ML + l] = (uint32_t)mpz_fdiv_ui(
@@ -949,7 +949,7 @@ static void ml_permute_inputs(
     len_t i;
 
     if (tr->gperm != NULL) {
-        hm_t **h = (hm_t **)malloc((unsigned long)ng * sizeof(hm_t *));
+        hm_t **h = (hm_t **)gb_malloc((unsigned long)ng * sizeof(hm_t *));
         for (i = 0; i < ng; ++i) {
             h[i] = ml->hm[tr->gperm[i]];
         }
@@ -1133,12 +1133,12 @@ static int64_t ml_elim_via_drl(
     src.ht    = dbs->ht;
     src.hm    = dfin;
     src.ld    = (len_t)dnf;
-    src.cf_32 = (cf32_t **)malloc((unsigned long)dnf * sizeof(cf32_t *));
-    bl_t *idx = (bl_t *)malloc((unsigned long)dnf * sizeof(bl_t));
+    src.cf_32 = (cf32_t **)gb_malloc((unsigned long)dnf * sizeof(cf32_t *));
+    bl_t *idx = (bl_t *)gb_malloc((unsigned long)dnf * sizeof(bl_t));
     for (i = 0; i < (len_t)dnf; ++i) {
         const len_t len = dfin[i][LENGTH];
         dfin[i][COEFFS] = i;
-        src.cf_32[i] = (cf32_t *)malloc((unsigned long)(len + 1) * sizeof(cf32_t));
+        src.cf_32[i] = (cf32_t *)gb_malloc((unsigned long)(len + 1) * sizeof(cf32_t));
         for (j = 0; j < len; ++j) {
             src.cf_32[i][j] = j;
         }
@@ -1172,9 +1172,9 @@ static int64_t ml_elim_via_drl(
             const len_t len = h[LENGTH];
             const len_t k   = h[COEFFS];
             const cf32_t * const pos = ebs->cf_32[k];
-            ml->hm[i] = (hm_t *)malloc((unsigned long)(len + OFFSET) * sizeof(hm_t));
+            ml->hm[i] = (hm_t *)gb_malloc((unsigned long)(len + OFFSET) * sizeof(hm_t));
             memcpy(ml->hm[i], h, (unsigned long)(len + OFFSET) * sizeof(hm_t));
-            uint32_t *cf = (uint32_t *)malloc((unsigned long)(len + 1) * ML * sizeof(uint32_t));
+            uint32_t *cf = (uint32_t *)gb_malloc((unsigned long)(len + 1) * ML * sizeof(uint32_t));
             for (j = 0; j < len; ++j) {
                 memcpy(cf + (unsigned long)j * ML, dfc[k] + (unsigned long)pos[j] * ML,
                         ML * sizeof(uint32_t));

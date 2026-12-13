@@ -166,7 +166,7 @@ static void intermediate_reduce_basis(
     exp_t etmp[bht->evl];
     memset(etmp, 0, (unsigned long)(bht->evl) * sizeof(exp_t));
 
-    mat->rr = (hm_t **)malloc((unsigned long)bs->lml * 2 * sizeof(hm_t *));
+    mat->rr = (hm_t **)gb_malloc((unsigned long)bs->lml * 2 * sizeof(hm_t *));
     mat->nr = 0;
     mat->sz = 2 * bs->lml;
 
@@ -287,7 +287,7 @@ static void reduce_basis(
 
     md->in_final_reduction_step = 1;
 
-    mat->rr = (hm_t **)malloc((unsigned long)bs->lml * 2 * sizeof(hm_t *));
+    mat->rr = (hm_t **)gb_malloc((unsigned long)bs->lml * 2 * sizeof(hm_t *));
     mat->nr = 0;
     mat->sz = 2 * bs->lml;
 
@@ -381,7 +381,7 @@ static int32_t echelonize_input_generators(
     exp_t etmp[bht->evl];
     memset(etmp, 0, (unsigned long)(bht->evl) * sizeof(exp_t));
 
-    mat->tr = (hm_t **)malloc((unsigned long)ng * sizeof(hm_t *));
+    mat->tr = (hm_t **)gb_malloc((unsigned long)ng * sizeof(hm_t *));
     mat->rr = NULL;
     mat->sz = mat->nr = mat->nrl = ng;
     mat->nru = mat->nc = 0;
@@ -393,7 +393,7 @@ static int32_t echelonize_input_generators(
     }
     /* the generators' monomials are in the basis hash table already,
      * so the new rows are mapped back without inserting into it */
-    hi_t *s2b = (hi_t *)malloc((unsigned long)sht->eld * sizeof(hi_t));
+    hi_t *s2b = (hi_t *)gb_malloc((unsigned long)sht->eld * sizeof(hi_t));
     for (i = 0; i < ng; ++i) {
         const hm_t * const r = mat->tr[i];
         const hm_t * const b = bs->hm[i];
@@ -462,7 +462,7 @@ static int32_t echelonize_input_generators(
      * the order of the indices of the signatures (gebauer-1988 §4.6:
      * with the inputs ordered by decreasing head term, an element is
      * redundant exactly when a later one's head term divides its own) */
-    hm_t **gold = (hm_t **)calloc((unsigned long)ng, sizeof(hm_t *));
+    hm_t **gold = (hm_t **)gb_calloc((unsigned long)ng, sizeof(hm_t *));
     len_t ngs = 0; /* rows that kept the index of their generator */
     for (k = 0; k < np; ++k) {
         const len_t b = (len_t)rows[k][BINDEX];
@@ -537,7 +537,7 @@ static int32_t echelonize_input_generators(
     if (md->trace_level == LEARN_TRACER) {
         md->tr->ech  = 1;
         md->tr->gnlm = np;
-        md->tr->glm  = (hm_t *)malloc((unsigned long)(np + 1) * sizeof(hm_t));
+        md->tr->glm  = (hm_t *)gb_malloc((unsigned long)(np + 1) * sizeof(hm_t));
         for (k = 0; k < np; ++k) {
             md->tr->glm[k] = bs->hm[k][OFFSET];
         }
@@ -562,19 +562,19 @@ static void copy_generators(
         )
 {
     len_t i;
-    hm_t **h = (hm_t **)malloc((unsigned long)(n + 1) * sizeof(hm_t *));
-    void **c = (void **)malloc((unsigned long)(n + 1) * sizeof(void *));
+    hm_t **h = (hm_t **)gb_malloc((unsigned long)(n + 1) * sizeof(hm_t *));
+    void **c = (void **)gb_malloc((unsigned long)(n + 1) * sizeof(void *));
     for (i = 0; i < n; ++i) {
         const hm_t *b    = bs->hm[i];
         const len_t len  = b[LENGTH];
         const len_t ci   = b[COEFFS];
-        h[i] = (hm_t *)malloc((unsigned long)(len + OFFSET) * sizeof(hm_t));
+        h[i] = (hm_t *)gb_malloc((unsigned long)(len + OFFSET) * sizeof(hm_t));
         memcpy(h[i], b, (unsigned long)(len + OFFSET) * sizeof(hm_t));
         const void *src  = md->ff_bits == 8 ? (const void *)bs->cf_8[ci]
             : md->ff_bits == 16 ? (const void *)bs->cf_16[ci]
             : (const void *)bs->cf_32[ci];
         const size_t sz  = md->ff_bits == 8 ? 1 : (md->ff_bits == 16 ? 2 : 4);
-        c[i] = malloc((unsigned long)len * sz);
+        c[i] = gb_malloc((unsigned long)len * sz);
         memcpy(c[i], src, (unsigned long)len * sz);
     }
     *hp = h;
@@ -657,7 +657,7 @@ static void permute_input_generators(
 {
     len_t i;
 
-    hm_t **h = (hm_t **)malloc((unsigned long)n * sizeof(hm_t *));
+    hm_t **h = (hm_t **)gb_malloc((unsigned long)n * sizeof(hm_t *));
     for (i = 0; i < n; ++i) {
         h[i] = bs->hm[perm[i]];
     }
@@ -678,12 +678,12 @@ static len_t *sort_input_generators(
     len_t i;
     const len_t n = (len_t)md->ngens;
 
-    hm_t ***p = (hm_t ***)malloc((unsigned long)n * sizeof(hm_t **));
+    hm_t ***p = (hm_t ***)gb_malloc((unsigned long)n * sizeof(hm_t **));
     for (i = 0; i < n; ++i) {
         p[i] = bs->hm + i;
     }
     sort_r(p, (unsigned long)n, sizeof(hm_t **), gens_lead_cmp, bs->ht);
-    len_t *perm = (len_t *)malloc((unsigned long)n * sizeof(len_t));
+    len_t *perm = (len_t *)gb_malloc((unsigned long)n * sizeof(len_t));
     for (i = 0; i < n; ++i) {
         perm[i] = (len_t)(p[i] - bs->hm);
     }
@@ -709,7 +709,7 @@ static int32_t initialize_f4(
 
     md      = copy_meta_data(gmd, fc);
     md->fc  = fc;
-    md->hcm = (hi_t *)malloc(sizeof(hi_t));
+    md->hcm = (hi_t *)gb_malloc(sizeof(hi_t));
     md->mat_nterms = 0;
     md->max_mat_nterms = 0;
 
@@ -734,7 +734,7 @@ static int32_t initialize_f4(
 
     /* matrix holding sparse information generated
        during symbolic preprocessing */
-    mat = (mat_t *)calloc(1, sizeof(mat_t));
+    mat = (mat_t *)gb_calloc(1, sizeof(mat_t));
 
     if (md->trace_level != APPLY_TRACER) {
         /* pair set */
@@ -795,7 +795,7 @@ static int32_t initialize_f4(
         echelonize_input_generators(mat, bs, md);
         sg_rec_t *rec = NULL;
         if (md->trace_level == LEARN_TRACER) {
-            rec = (sg_rec_t *)calloc(1, sizeof(sg_rec_t));
+            rec = (sg_rec_t *)gb_calloc(1, sizeof(sg_rec_t));
         }
         if (sig_f4(bs, md, rec)) {
             if (rec != NULL) {
@@ -902,7 +902,7 @@ static uint64_t *zz_matrix_rows(
     len_t i;
 
     const len_t nr = mat->nru + mat->nrl;
-    uint64_t *r = (uint64_t *)malloc((unsigned long)(nr+1) * sizeof(uint64_t));
+    uint64_t *r = (uint64_t *)gb_malloc((unsigned long)(nr+1) * sizeof(uint64_t));
     for (i = 0; i < mat->nru; ++i) {
         r[i] = ((uint64_t)mat->rr[i][OFFSET] << 32) | mat->rr[i][BINDEX];
     }
@@ -928,8 +928,8 @@ static void zz_rows_of_new_elements(
     len_t i, k;
 
     const len_t np = mat->np;
-    md->zz_roff = (len_t *)malloc((unsigned long)(np+1) * sizeof(len_t));
-    len_t *lo = (len_t *)malloc((unsigned long)(np+1) * sizeof(len_t));
+    md->zz_roff = (len_t *)gb_malloc((unsigned long)(np+1) * sizeof(len_t));
+    len_t *lo = (len_t *)gb_malloc((unsigned long)(np+1) * sizeof(len_t));
     md->zz_roff[0] = 0;
     for (k = 0; k < np; ++k) {
         const uint64_t c = (uint64_t)mat->tr[np-1-k][OFFSET];
@@ -947,7 +947,7 @@ static void zz_rows_of_new_elements(
         for (i = a; i < nr && (r[i] >> 32) == c; ++i);
         md->zz_roff[k+1] = md->zz_roff[k] + (i - a);
     }
-    md->zz_rbi = (bl_t *)malloc((unsigned long)(md->zz_roff[np]+1) * sizeof(bl_t));
+    md->zz_rbi = (bl_t *)gb_malloc((unsigned long)(md->zz_roff[np]+1) * sizeof(bl_t));
     for (k = 0; k < np; ++k) {
         for (i = 0; i < md->zz_roff[k+1] - md->zz_roff[k]; ++i) {
             md->zz_rbi[md->zz_roff[k]+i] = (bl_t)(r[lo[k]+i] & 0xFFFFFFFF);
@@ -1132,12 +1132,12 @@ static void process_redundant_elements(
          * before interreduction */
         bs->lml  = md->tr->lml;
         free(bs->lmps);
-        bs->lmps = (bl_t *)calloc((unsigned long)bs->lml,
+        bs->lmps = (bl_t *)gb_calloc((unsigned long)bs->lml,
                 sizeof(bl_t));
         memcpy(bs->lmps, md->tr->lmps,
                 (unsigned long)bs->lml * sizeof(bl_t));
         free(bs->lm);
-        bs->lm   = (sdm_t *)calloc((unsigned long)bs->lml,
+        bs->lm   = (sdm_t *)gb_calloc((unsigned long)bs->lml,
                 sizeof(sdm_t));
         memcpy(bs->lm, md->tr->lm,
                 (unsigned long)bs->lml * sizeof(sdm_t));
@@ -1146,11 +1146,11 @@ static void process_redundant_elements(
     if (md->trace_level == LEARN_TRACER) {
         /* store information in trace */
         md->tr->lml  = bs->lml;
-        md->tr->lmps = (bl_t *)calloc((unsigned long)md->tr->lml,
+        md->tr->lmps = (bl_t *)gb_calloc((unsigned long)md->tr->lml,
                 sizeof(bl_t));
         memcpy(md->tr->lmps, bs->lmps,
                 (unsigned long)md->tr->lml * sizeof(bl_t));
-        md->tr->lm   = (sdm_t *)calloc((unsigned long)md->tr->lml,
+        md->tr->lm   = (sdm_t *)gb_calloc((unsigned long)md->tr->lml,
                 sizeof(sdm_t));
         memcpy(md->tr->lm, bs->lm,
                 (unsigned long)md->tr->lml * sizeof(sdm_t));
@@ -1174,10 +1174,10 @@ static void record_final_reduction(
     ht_t *bht   = bs->ht;
     if (tr->ltd == tr->std) {
         tr->std *= 2;
-        tr->td   = realloc(tr->td, (unsigned long)tr->std * sizeof(td_t));
+        tr->td   = gb_realloc(tr->td, (unsigned long)tr->std * sizeof(td_t));
         memset(tr->td + tr->std/2, 0, (unsigned long)tr->std/2 * sizeof(td_t));
     }
-    exp_t *z = (exp_t *)calloc((unsigned long)bht->evl, sizeof(exp_t));
+    exp_t *z = (exp_t *)gb_calloc((unsigned long)bht->evl, sizeof(exp_t));
     if (bht->eld == bht->esz-1) {
         enlarge_hash_table(bht);
     }
@@ -1186,18 +1186,18 @@ static void record_final_reduction(
 
     td_t *td = tr->td + tr->ltd;
     td->rld  = 2 * mat->nru;
-    td->rri  = (len_t *)malloc((unsigned long)(td->rld + 1) * sizeof(len_t));
+    td->rri  = (len_t *)gb_malloc((unsigned long)(td->rld + 1) * sizeof(len_t));
     for (i = 0; i < mat->nru; ++i) {
         td->rri[2*i]   = mat->rr[i][BINDEX];
         td->rri[2*i+1] = mat->rr[i][MULT];
     }
     td->tld  = 2 * mat->nrl;
-    td->tri  = (len_t *)malloc((unsigned long)(td->tld + 1) * sizeof(len_t));
+    td->tri  = (len_t *)gb_malloc((unsigned long)(td->tld + 1) * sizeof(len_t));
     for (i = 0; i < mat->nrl; ++i) {
         td->tri[2*i]   = bs->lmps[i];
         td->tri[2*i+1] = one;
     }
-    td->rba  = (rba_t **)calloc((unsigned long)mat->nrl + 1, sizeof(rba_t *));
+    td->rba  = (rba_t **)gb_calloc((unsigned long)mat->nrl + 1, sizeof(rba_t *));
     td->nlms = NULL;
     td->nlm  = 0;
     td->deg  = 0;
@@ -1238,10 +1238,10 @@ static void reduce_final_basis(
             /* add all non-redundant basis elements as matrix rows, their
              * terms are inserted into sht in parallel (multiplied by 1) */
             const len_t lml = bs->lml;
-            mat->tr = (hm_t **)malloc((unsigned long)lml * sizeof(hm_t *));
-            hm_t **polys  = (hm_t **)malloc((unsigned long)lml * sizeof(hm_t *));
-            val_t *hs     = (val_t *)calloc((unsigned long)lml, sizeof(val_t));
-            exp_t *ems    = (exp_t *)calloc(
+            mat->tr = (hm_t **)gb_malloc((unsigned long)lml * sizeof(hm_t *));
+            hm_t **polys  = (hm_t **)gb_malloc((unsigned long)lml * sizeof(hm_t *));
+            val_t *hs     = (val_t *)gb_calloc((unsigned long)lml, sizeof(val_t));
+            exp_t *ems    = (exp_t *)gb_calloc(
                     (unsigned long)lml * bht->evl, sizeof(exp_t));
             for (i = 0; i < lml; ++i) {
                 polys[i] = bs->hm[bs->lmps[i]];
@@ -1388,7 +1388,7 @@ static int verify_basis(
 
     /* the generators reduce to zero modulo bs */
     clean_hash_table(sht);
-    exp_t *mul = (exp_t *)calloc((unsigned long)bht->evl, sizeof(exp_t));
+    exp_t *mul = (exp_t *)gb_calloc((unsigned long)bht->evl, sizeof(exp_t));
     md->nf = 1;
     select_tbr(gens, mul, 0, mat, md, sht, bht, NULL);
     free(mul);
@@ -1727,7 +1727,7 @@ static int copy_basis_to_other_order(
     const len_t nv         = dht->nv;
     const int to_drl       = dht->ebl == 0;
 
-    exp_t *e = (exp_t *)malloc((unsigned long)dht->evl * sizeof(exp_t));
+    exp_t *e = (exp_t *)gb_malloc((unsigned long)dht->evl * sizeof(exp_t));
 
     check_enlarge_basis(dst, n, md);
 
@@ -1737,7 +1737,7 @@ static int copy_basis_to_other_order(
         while (!lookup && len >= dht->esz - dht->eld) {
             enlarge_hash_table(dht);
         }
-        hm_t *d     = (hm_t *)malloc(((unsigned long)len+OFFSET) * sizeof(hm_t));
+        hm_t *d     = (hm_t *)gb_malloc(((unsigned long)len+OFFSET) * sizeof(hm_t));
         d[COEFFS]   = i;
         d[PRELOOP]  = len % UNROLL;
         d[LENGTH]   = len;
@@ -1762,7 +1762,7 @@ static int copy_basis_to_other_order(
         switch (md->ff_bits) {
             case 0:
                 /* the source may also be a basis over a prime field */
-                dst->cf_qq[i] = (mpz_t *)malloc((unsigned long)len * sizeof(mpz_t));
+                dst->cf_qq[i] = (mpz_t *)gb_malloc((unsigned long)len * sizeof(mpz_t));
                 for (j = 0; j < len; ++j) {
                     if (src->cf_qq != NULL) {
                         mpz_init_set(dst->cf_qq[i][j], src->cf_qq[s[COEFFS]][j]);
@@ -1779,25 +1779,25 @@ static int copy_basis_to_other_order(
                 sort_terms_qq(&(dst->cf_qq[i]), &(dst->hm[i]), dht);
                 break;
             case 8:
-                dst->cf_8[i] = (cf8_t *)malloc((unsigned long)len * sizeof(cf8_t));
+                dst->cf_8[i] = (cf8_t *)gb_malloc((unsigned long)len * sizeof(cf8_t));
                 memcpy(dst->cf_8[i], src->cf_8[s[COEFFS]],
                         (unsigned long)len * sizeof(cf8_t));
                 sort_terms_ff_8(&(dst->cf_8[i]), &(dst->hm[i]), dht);
                 break;
             case 16:
-                dst->cf_16[i] = (cf16_t *)malloc((unsigned long)len * sizeof(cf16_t));
+                dst->cf_16[i] = (cf16_t *)gb_malloc((unsigned long)len * sizeof(cf16_t));
                 memcpy(dst->cf_16[i], src->cf_16[s[COEFFS]],
                         (unsigned long)len * sizeof(cf16_t));
                 sort_terms_ff_16(&(dst->cf_16[i]), &(dst->hm[i]), dht);
                 break;
             case 32:
-                dst->cf_32[i] = (cf32_t *)malloc((unsigned long)len * sizeof(cf32_t));
+                dst->cf_32[i] = (cf32_t *)gb_malloc((unsigned long)len * sizeof(cf32_t));
                 memcpy(dst->cf_32[i], src->cf_32[s[COEFFS]],
                         (unsigned long)len * sizeof(cf32_t));
                 sort_terms_ff_32(&(dst->cf_32[i]), &(dst->hm[i]), dht);
                 break;
             case 64:
-                dst->cf_64[i] = (cf64_t *)malloc((unsigned long)len * sizeof(cf64_t));
+                dst->cf_64[i] = (cf64_t *)gb_malloc((unsigned long)len * sizeof(cf64_t));
                 memcpy(dst->cf_64[i], src->cf_64[s[COEFFS]],
                         (unsigned long)len * sizeof(cf64_t));
                 sort_terms_ff_64(&(dst->cf_64[i]), &(dst->hm[i]), dht);
@@ -1855,7 +1855,7 @@ static md_t *initialize_drl_meta_data(
         const md_t * const gmd
         )
 {
-    md_t *md = (md_t *)malloc(sizeof(md_t));
+    md_t *md = (md_t *)gb_malloc(sizeof(md_t));
     memcpy(md, gmd, sizeof(md_t));
 
     md->nev         = 0;
@@ -1918,7 +1918,7 @@ static bs_t *initialize_drl_basis(
 {
     len_t i;
 
-    bl_t *idx = (bl_t *)malloc((unsigned long)gbs->ld * sizeof(bl_t));
+    bl_t *idx = (bl_t *)gb_malloc((unsigned long)gbs->ld * sizeof(bl_t));
     for (i = 0; i < gbs->ld; ++i) {
         idx[i] = i;
     }

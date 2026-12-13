@@ -1141,13 +1141,23 @@ static inline void _avx512_matrix_vector_product(uint32_t * vec_res,
 
 #ifdef HAVE_FGLM_NEON
 
+#if defined(__clang__)
+#define FGLM_NEON_UNROLL _Pragma("unroll")
+#elif defined(__GNUC__)
+#define FGLM_NEON_UNROLL _Pragma("GCC unroll 8")
+#else
+#define FGLM_NEON_UNROLL
+#endif
+
 /* K simultaneous dot products of vec1 with the rows vec2[0..K-1] of length
  * len, modulo mod.n <= DOT2_ACC8_MAX_MODULUS, len <= DOT2_ACC8_MAX_LEN.
- * Each 64-bit lane of the accumulators lo[] starts below 2^56 and receives
- * at most 8 products < (p-1)^2 before its bits from 2^56 on are moved to
- * hi[]: the bound on the modulus makes 2^56 + 8 (p-1)^2 fit in 64 bits, as
- * in the AVX2 and AVX-512 versions above. The products are 32 x 32 -> 64
- * bit multiply-accumulates (umlal) on two lanes. */
+ * The products are 32 x 32 -> 64 bit multiply-accumulates (umlal) on two
+ * lanes. Each row has four independent accumulators lo[k][0..3], so that
+ * the latency of umlal is hidden. Each 64-bit lane of an accumulator starts
+ * below 2^56 and receives at most 8 products < (p-1)^2 before its bits from
+ * 2^56 on are moved to hi[k]: the bound on the modulus makes
+ * 2^56 + 8 (p-1)^2 fit in 64 bits, as in the AVX2 and AVX-512 versions
+ * above. */
 static inline __attribute__((always_inline))
 void _nmod32_vec_dotk_split_neon(uint32_t * res, const uint32_t * vec1,
                                  const uint32_t * const * vec2, const int K,
@@ -1155,83 +1165,94 @@ void _nmod32_vec_dotk_split_neon(uint32_t * res, const uint32_t * vec1,
                                  uint64_t pow2_precomp)
 {
     const uint64x2_t low_bits = vdupq_n_u64(__DOT_SPLIT_MASK);
-    uint64x2_t loa[3], lob[3], hi[3];
-    int k;
+    uint64x2_t lo[3][4], hi[3];
+    int k, c;
+    FGLM_NEON_UNROLL
     for (k = 0; k < K; k++) {
-        loa[k] = vdupq_n_u64(0);
-        lob[k] = vdupq_n_u64(0);
-        hi[k]  = vdupq_n_u64(0);
+        FGLM_NEON_UNROLL
+        for (c = 0; c < 4; c++) {
+            lo[k][c] = vdupq_n_u64(0);
+        }
+        hi[k] = vdupq_n_u64(0);
     }
 
+    /* 32 terms starting at vec1 + j: 4 products in each lane of each
+     * accumulator */
+#define FGLM_NEON_DOT32(j)                                                  \
+    do {                                                                    \
+        FGLM_NEON_UNROLL                                                    \
+        for (c = 0; c < 8; c++) {                                           \
+            const uint32x4_t a = vld1q_u32(vec1 + (j) + 4*c);               \
+            FGLM_NEON_UNROLL                                                \
+            for (k = 0; k < K; k++) {                                       \
+                const uint32x4_t b = vld1q_u32(vec2[k] + (j) + 4*c);        \
+                lo[k][c&3] = vmlal_u32(lo[k][c&3], vget_low_u32(a),         \
+                                       vget_low_u32(b));                    \
+                lo[k][c&3] = vmlal_high_u32(lo[k][c&3], a, b);              \
+            }                                                               \
+        }                                                                   \
+    } while (0)
+#define FGLM_NEON_SPLIT()                                                   \
+    do {                                                                    \
+        FGLM_NEON_UNROLL                                                    \
+        for (k = 0; k < K; k++) {                                           \
+            const uint64x2_t h01 = vaddq_u64(                               \
+                    vshrq_n_u64(lo[k][0], __DOT_SPLIT_BITS),                \
+                    vshrq_n_u64(lo[k][1], __DOT_SPLIT_BITS));               \
+            const uint64x2_t h23 = vaddq_u64(                               \
+                    vshrq_n_u64(lo[k][2], __DOT_SPLIT_BITS),                \
+                    vshrq_n_u64(lo[k][3], __DOT_SPLIT_BITS));               \
+            hi[k] = vaddq_u64(hi[k], vaddq_u64(h01, h23));                  \
+            FGLM_NEON_UNROLL                                                \
+            for (c = 0; c < 4; c++) {                                       \
+                lo[k][c] = vandq_u64(lo[k][c], low_bits);                   \
+            }                                                               \
+        }                                                                   \
+    } while (0)
+
     int64_t i = 0;
-    /* 32 terms: 8 products in each lane of loa[k] and of lob[k] */
-    for ( ; i+31 < len; i+=32)
-    {
-        const uint32x4_t a0 = vld1q_u32(vec1+i);
-        const uint32x4_t a1 = vld1q_u32(vec1+i+4);
-        const uint32x4_t a2 = vld1q_u32(vec1+i+8);
-        const uint32x4_t a3 = vld1q_u32(vec1+i+12);
-        const uint32x4_t a4 = vld1q_u32(vec1+i+16);
-        const uint32x4_t a5 = vld1q_u32(vec1+i+20);
-        const uint32x4_t a6 = vld1q_u32(vec1+i+24);
-        const uint32x4_t a7 = vld1q_u32(vec1+i+28);
-        for (k = 0; k < K; k++) {
-            const uint32_t *v = vec2[k] + i;
-            const uint32x4_t b0 = vld1q_u32(v);
-            const uint32x4_t b1 = vld1q_u32(v+4);
-            const uint32x4_t b2 = vld1q_u32(v+8);
-            const uint32x4_t b3 = vld1q_u32(v+12);
-            const uint32x4_t b4 = vld1q_u32(v+16);
-            const uint32x4_t b5 = vld1q_u32(v+20);
-            const uint32x4_t b6 = vld1q_u32(v+24);
-            const uint32x4_t b7 = vld1q_u32(v+28);
-            uint64x2_t x = loa[k], y = lob[k];
-            x = vmlal_u32(x, vget_low_u32(a0), vget_low_u32(b0));
-            y = vmlal_u32(y, vget_low_u32(a4), vget_low_u32(b4));
-            x = vmlal_high_u32(x, a0, b0);
-            y = vmlal_high_u32(y, a4, b4);
-            x = vmlal_u32(x, vget_low_u32(a1), vget_low_u32(b1));
-            y = vmlal_u32(y, vget_low_u32(a5), vget_low_u32(b5));
-            x = vmlal_high_u32(x, a1, b1);
-            y = vmlal_high_u32(y, a5, b5);
-            x = vmlal_u32(x, vget_low_u32(a2), vget_low_u32(b2));
-            y = vmlal_u32(y, vget_low_u32(a6), vget_low_u32(b6));
-            x = vmlal_high_u32(x, a2, b2);
-            y = vmlal_high_u32(y, a6, b6);
-            x = vmlal_u32(x, vget_low_u32(a3), vget_low_u32(b3));
-            y = vmlal_u32(y, vget_low_u32(a7), vget_low_u32(b7));
-            x = vmlal_high_u32(x, a3, b3);
-            y = vmlal_high_u32(y, a7, b7);
-            hi[k]  = vaddq_u64(hi[k], vshrq_n_u64(x, __DOT_SPLIT_BITS));
-            hi[k]  = vaddq_u64(hi[k], vshrq_n_u64(y, __DOT_SPLIT_BITS));
-            loa[k] = vandq_u64(x, low_bits);
-            lob[k] = vandq_u64(y, low_bits);
-        }
+    /* 64 terms: 8 products in each lane of each accumulator */
+    for ( ; i+63 < len; i+=64) {
+        FGLM_NEON_DOT32(i);
+        FGLM_NEON_DOT32(i+32);
+        FGLM_NEON_SPLIT();
     }
+    if (i+31 < len) {
+        FGLM_NEON_DOT32(i);
+        FGLM_NEON_SPLIT();
+        i += 32;
+    }
+#undef FGLM_NEON_DOT32
+#undef FGLM_NEON_SPLIT
+
     /* fewer than 32 terms left: at most 7 groups of 4 terms, alternately
-     * in loa[k] and lob[k], i.e. at most 8 products in each lane */
+     * in lo[k][0] and lo[k][1], i.e. at most 8 products in each lane */
     int sel = 0;
     for ( ; i+3 < len; i+=4, sel ^= 1)
     {
         const uint32x4_t a = vld1q_u32(vec1+i);
+        FGLM_NEON_UNROLL
         for (k = 0; k < K; k++) {
             const uint32x4_t b = vld1q_u32(vec2[k]+i);
-            uint64x2_t x = sel ? lob[k] : loa[k];
+            uint64x2_t x = sel ? lo[k][1] : lo[k][0];
             x = vmlal_u32(x, vget_low_u32(a), vget_low_u32(b));
             x = vmlal_high_u32(x, a, b);
             if (sel) {
-                lob[k] = x;
+                lo[k][1] = x;
             } else {
-                loa[k] = x;
+                lo[k][0] = x;
             }
         }
     }
+    FGLM_NEON_UNROLL
     for (k = 0; k < K; k++) {
-        uint64x2_t h = vaddq_u64(hi[k], vshrq_n_u64(loa[k], __DOT_SPLIT_BITS));
-        h = vaddq_u64(h, vshrq_n_u64(lob[k], __DOT_SPLIT_BITS));
-        const uint64x2_t l = vaddq_u64(vandq_u64(loa[k], low_bits),
-                                       vandq_u64(lob[k], low_bits));
-        /* hsum_lo < 2^58, plus at most 3 products < 2^61 */
+        uint64x2_t h = hi[k], l = vdupq_n_u64(0);
+        FGLM_NEON_UNROLL
+        for (c = 0; c < 4; c++) {
+            h = vaddq_u64(h, vshrq_n_u64(lo[k][c], __DOT_SPLIT_BITS));
+            l = vaddq_u64(l, vandq_u64(lo[k][c], low_bits));
+        }
+        /* hsum_lo < 2^59, plus at most 3 products < 2^61 */
         uint64_t hsum_lo = vaddvq_u64(l);
         uint64_t hsum_hi = vaddvq_u64(h);
         for (int64_t j = i; j < len; j++) {

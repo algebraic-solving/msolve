@@ -243,6 +243,30 @@ int64_t export_groebner_qq(
         const int32_t info_level
         );
 
+int64_t export_lex_groebner(
+        void *(*mallocp) (size_t),
+        /* return values */
+        int32_t *bld,   /* basis load, -1 in positive dimension */
+        int32_t **blen, /* length of each poly in basis */
+        int32_t **bexp, /* basis exponent vectors */
+        void **bcf,     /* coefficients: int32_t mod p, mpz_t over Q */
+        /* input values */
+        const int32_t *lens,
+        const int32_t *exps,
+        const void *cfs,
+        const uint32_t field_char,
+        const int32_t nr_vars,
+        const int32_t nr_gens,
+        const int32_t ht_size,
+        const int32_t nr_threads,
+        const int32_t max_nr_pairs,
+        const int32_t reset_ht,
+        const int32_t la_option,
+        const int32_t print_gb,    /* 1: leading ideal, 2: full basis */
+        const int32_t lift_matrix, /* 1: -L 1 over Q */
+        const int32_t info_level
+        );
+
 // Utility functions to init and deinit data structures
 void real_point_clear(real_point_t pt);
 void mpz_param_init(mpz_param_t param);

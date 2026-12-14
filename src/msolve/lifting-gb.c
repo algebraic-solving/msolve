@@ -678,16 +678,25 @@ typedef struct{
   int64_t lo;
 } out_chunk_t;
 
-static inline void display_gbmodpoly_cf_qq(FILE *file,
-                                           gb_modpoly_t modgbs,
-                                           data_gens_ff_t *gens,
-                                           const int nthreads){
-  int32_t p = modgbs->ld ;
-  if(p==0){
-    fprintf(file, "[0]:\n");
-    return;
-  }
-  fprintf(file, "[");
+/* formatting of the lex Gb over Q, see lifting-lexgb.c */
+static void lexgb_format_terms(strbuf_t *b, const fglm_lex_staircase_t *lex,
+                               gb_modpoly_t modgbs, const int32_t j,
+                               char **vnames, const int64_t hi,
+                               const int64_t lo);
+static void lexgb_write_leading_term(FILE *file,
+                                     const fglm_lex_staircase_t *lex,
+                                     gb_modpoly_t modgbs, const int32_t j,
+                                     char **vnames);
+
+/* writes the p polynomials of modgbs, the terms of index len-1, .., 0 of
+ * each one being formatted by chunks in parallel (see OUT_CHUNK): DRL
+ * basis if lex is NULL, else lex Gb over Q with staircase lex; sep is
+ * written between two polynomials, "]:\n" after the last one */
+static void display_modpolys_by_chunks(FILE *file, gb_modpoly_t modgbs,
+                                       const int32_t p, const int nthreads,
+                                       data_gens_ff_t *gens,
+                                       const fglm_lex_staircase_t *lex,
+                                       const char *sep){
   const int32_t nb = OUT_BLOCK * MAX(1, nthreads);
   out_chunk_t *c = (out_chunk_t *)malloc(nb * sizeof(out_chunk_t));
   strbuf_t *b = (strbuf_t *)calloc(nb, sizeof(strbuf_t));
@@ -721,18 +730,28 @@ static inline void display_gbmodpoly_cf_qq(FILE *file,
 #pragma omp parallel for num_threads(MAX(1, nthreads)) schedule(dynamic, 1)
     for(int32_t k = 0; k < n; k++){
       b[k].len = 0;
-      if(c[k].hi >= 0){
+      if(c[k].hi < 0){
+        continue;
+      }
+      if(lex == NULL){
         format_modpoly_terms(b + k, modgbs, c[k].pos, gens, c[k].hi, c[k].lo);
+      } else {
+        lexgb_format_terms(b + k, lex, modgbs, c[k].pos, gens->vnames,
+                           c[k].hi, c[k].lo);
       }
     }
     for(int32_t k = 0; k < n; k++){
       const int32_t i = c[k].pos;
       if(c[k].hi == (int64_t)modgbs->modpolys[i]->len - 1){
-        display_modpoly_head(file, modgbs, i, gens);
+        if(lex == NULL){
+          display_modpoly_head(file, modgbs, i, gens);
+        } else {
+          lexgb_write_leading_term(file, lex, modgbs, i, gens->vnames);
+        }
       }
       fwrite(b[k].s, 1, b[k].len, file);
       if(c[k].lo == 0){
-        fprintf(file, i < p - 1 ? ", \n" : "]:\n");
+        fprintf(file, "%s", i < p - 1 ? sep : "]:\n");
       }
     }
   }
@@ -741,6 +760,19 @@ static inline void display_gbmodpoly_cf_qq(FILE *file,
   }
   free(b);
   free(c);
+}
+
+static inline void display_gbmodpoly_cf_qq(FILE *file,
+                                           gb_modpoly_t modgbs,
+                                           data_gens_ff_t *gens,
+                                           const int nthreads){
+  int32_t p = modgbs->ld ;
+  if(p==0){
+    fprintf(file, "[0]:\n");
+    return;
+  }
+  fprintf(file, "[");
+  display_modpolys_by_chunks(file, modgbs, p, nthreads, gens, NULL, ", \n");
 }
 
 static inline void display_lm_gbmodpoly_cf_qq(FILE *file,

@@ -180,6 +180,9 @@ typedef struct{
                           * Boolean ring via the common zeros, see
                           * boolean-zeros.c */
   int32_t lex;     /* 1 for LEX instead of DRL, only with boolean_zeros */
+  /* if not NULL, the lex Gb (-x) is stored there instead of being
+   * printed, see export_lex_groebner */
+  struct lexgb_res_s *lexgb_res;
   int32_t elim_drl; /* DRL Groebner basis first for elimination orders,
                      * see md_t in neogb/data.h */
   /* number of generators at the end of the input file which come after
@@ -282,6 +285,15 @@ typedef struct{
   int32_t *exps;      // (sum of lens) * nvars
   CF_t *cfs;
 } fglm_gb_t;
+
+/* Lex Gb kept for export_lex_groebner: dim is -2 (nothing stored), 0 (gb
+ * set, the unit ideal included) or 1 (positive dimension, gb NULL); over Q
+ * the integer coefficients are in cfs_qq (gb->nterms of them) */
+typedef struct lexgb_res_s{
+  int32_t dim;
+  fglm_gb_t *gb;
+  mpz_t *cfs_qq;
+} lexgb_res_t;
 
 /* Result of the greedy phase of FGLM (fglm_classic_learn): the staircase
    S = (s_0 < ... < s_{D-1}) of the lex Gb and its leading monomials

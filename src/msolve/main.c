@@ -948,18 +948,7 @@ int main(int argc, char **argv){
     gens->gb_prime_bits = gb_prime_bits;
     gens->gb_local_threads = gb_local_threads;
 
-    if(field_char == 0 && la_option == 45){
-        /* the basis is only proven over prime fields */
-        la_option = 2;
-    }
     if(0 < field_char && field_char < pow(2, 15)){
-        if(la_option > 2){
-            if(info_level){
-                fprintf(ERRSTREAM, "Warning: characteristic is too low for choosing \nprobabilistic linear algebra\n");
-                fprintf(ERRSTREAM, "\t linear algebra option set to 2\n");
-            }
-            la_option = 2;
-        }
         if(get_param == 0 && print_gb == 0 && elim_block_len == 0
            && !saturate && !colon && !normal_form && !boolean
            && !boolean_zeros && !is_gf2_ext(field_char)){

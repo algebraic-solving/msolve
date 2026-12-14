@@ -4202,6 +4202,15 @@ static int sg_probe_gate(
         if (q < 0.0) {
             pmin = 100;
         }
+    } else if (!is_gf2_ext(md->fc)) {
+        /* the test was designed for the default run over GF(2^k), where
+         * the trial's pair figures separate the inputs on which the
+         * signature-based run pays from those where it does not. Over
+         * odd characteristic they misjudge the work left: on Katsura
+         * over F_31 the first probe hands over 8.5x before the
+         * signature-based run would have finished. There the run is
+         * left alone as on master, unless NEOGB_SIG_PROBE is set. */
+        return 0;
     }
     e = getenv("NEOGB_SIG_PROBE_MIN");
     if (e != NULL) {

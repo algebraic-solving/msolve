@@ -485,6 +485,14 @@ static inline void sparse_mat_fglm_mult_vec(CF_t *res, sp_matfglm_t *mat,
 
   _avx2_matrix_vector_product(vres, mat->dense_mat, vec, mat->dst,
                               ncols, nrows, mod, pow2_precomp, st);
+#elif defined(HAVE_FGLM_NEON)
+  nmod_t mod;
+  uint64_t pow2_precomp;
+  nmod_init(&mod, (uint64_t)prime);
+  NMOD_RED(pow2_precomp, (UINT64_C(1) << __DOT_SPLIT_BITS), mod);
+
+  _neon_matrix_vector_product(vres, mat->dense_mat, vec, mat->dst,
+                              ncols, nrows, mod, pow2_precomp, st);
 #else
   (void)st;
   non_avx_matrix_vector_product(vres, mat->dense_mat, vec,
@@ -540,6 +548,14 @@ static inline void sparse_mat_fglm_colon_mult_vec(CF_t *res, sp_matfglmcol_t *ma
   NMOD_RED(pow2_precomp, (UINT64_C(1) << __DOT_SPLIT_BITS), mod);
 
   _avx2_matrix_vector_product(vres, mat->dense_mat, vec, mat->dst,
+                              ncols, nrows, mod, pow2_precomp, st);
+#elif defined(HAVE_FGLM_NEON)
+  nmod_t mod;
+  uint64_t pow2_precomp;
+  nmod_init(&mod, (uint64_t)prime);
+  NMOD_RED(pow2_precomp, (UINT64_C(1) << __DOT_SPLIT_BITS), mod);
+
+  _neon_matrix_vector_product(vres, mat->dense_mat, vec, mat->dst,
                               ncols, nrows, mod, pow2_precomp, st);
 #else
   (void)st;

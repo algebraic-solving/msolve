@@ -28,6 +28,10 @@
 
 #if defined(HAVE_AVX2) || defined(HAVE_AVX512_F)
 #include <immintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+/* NEON dot products and matrix vector product, see the end of this file */
+#define HAVE_FGLM_NEON 1
+#include <arm_neon.h>
 #endif
 
 // for dot product, simultaneous dot products, and matrix-vector products,
@@ -1127,6 +1131,208 @@ static inline void _avx512_matrix_vector_product(uint32_t * vec_res,
     }
     else if (nrows - i == 1)
         vec_res[i] = _nmod32_vec_dot_split_avx512(vec, mat + i*ncols, ncols - dst[i], mod, pow2_precomp);
+}
+
+#endif
+
+/*-----------------------------------------*/
+/* vectorized (NEON) matrix vector product */
+/*-----------------------------------------*/
+
+#ifdef HAVE_FGLM_NEON
+
+#if defined(__clang__)
+#define FGLM_NEON_UNROLL _Pragma("unroll")
+#elif defined(__GNUC__)
+#define FGLM_NEON_UNROLL _Pragma("GCC unroll 8")
+#else
+#define FGLM_NEON_UNROLL
+#endif
+
+/* K simultaneous dot products of vec1 with the rows vec2[0..K-1] of length
+ * len, modulo mod.n <= DOT2_ACC8_MAX_MODULUS, len <= DOT2_ACC8_MAX_LEN.
+ * The products are 32 x 32 -> 64 bit multiply-accumulates (umlal) on two
+ * lanes. Each row has four independent accumulators lo[k][0..3], so that
+ * the latency of umlal is hidden. Each 64-bit lane of an accumulator starts
+ * below 2^56 and receives at most 8 products < (p-1)^2 before its bits from
+ * 2^56 on are moved to hi[k]: the bound on the modulus makes
+ * 2^56 + 8 (p-1)^2 fit in 64 bits, as in the AVX2 and AVX-512 versions
+ * above. */
+static inline __attribute__((always_inline))
+void _nmod32_vec_dotk_split_neon(uint32_t * res, const uint32_t * vec1,
+                                 const uint32_t * const * vec2, const int K,
+                                 int64_t len, nmod_t mod,
+                                 uint64_t pow2_precomp)
+{
+    const uint64x2_t low_bits = vdupq_n_u64(__DOT_SPLIT_MASK);
+    uint64x2_t lo[3][4], hi[3];
+    int k, c;
+    FGLM_NEON_UNROLL
+    for (k = 0; k < K; k++) {
+        FGLM_NEON_UNROLL
+        for (c = 0; c < 4; c++) {
+            lo[k][c] = vdupq_n_u64(0);
+        }
+        hi[k] = vdupq_n_u64(0);
+    }
+
+    /* 32 terms starting at vec1 + j: 4 products in each lane of each
+     * accumulator */
+#define FGLM_NEON_DOT32(j)                                                  \
+    do {                                                                    \
+        FGLM_NEON_UNROLL                                                    \
+        for (c = 0; c < 8; c++) {                                           \
+            const uint32x4_t a = vld1q_u32(vec1 + (j) + 4*c);               \
+            FGLM_NEON_UNROLL                                                \
+            for (k = 0; k < K; k++) {                                       \
+                const uint32x4_t b = vld1q_u32(vec2[k] + (j) + 4*c);        \
+                lo[k][c&3] = vmlal_u32(lo[k][c&3], vget_low_u32(a),         \
+                                       vget_low_u32(b));                    \
+                lo[k][c&3] = vmlal_high_u32(lo[k][c&3], a, b);              \
+            }                                                               \
+        }                                                                   \
+    } while (0)
+#define FGLM_NEON_SPLIT()                                                   \
+    do {                                                                    \
+        FGLM_NEON_UNROLL                                                    \
+        for (k = 0; k < K; k++) {                                           \
+            const uint64x2_t h01 = vaddq_u64(                               \
+                    vshrq_n_u64(lo[k][0], __DOT_SPLIT_BITS),                \
+                    vshrq_n_u64(lo[k][1], __DOT_SPLIT_BITS));               \
+            const uint64x2_t h23 = vaddq_u64(                               \
+                    vshrq_n_u64(lo[k][2], __DOT_SPLIT_BITS),                \
+                    vshrq_n_u64(lo[k][3], __DOT_SPLIT_BITS));               \
+            hi[k] = vaddq_u64(hi[k], vaddq_u64(h01, h23));                  \
+            FGLM_NEON_UNROLL                                                \
+            for (c = 0; c < 4; c++) {                                       \
+                lo[k][c] = vandq_u64(lo[k][c], low_bits);                   \
+            }                                                               \
+        }                                                                   \
+    } while (0)
+
+    int64_t i = 0;
+    /* 64 terms: 8 products in each lane of each accumulator */
+    for ( ; i+63 < len; i+=64) {
+        FGLM_NEON_DOT32(i);
+        FGLM_NEON_DOT32(i+32);
+        FGLM_NEON_SPLIT();
+    }
+    if (i+31 < len) {
+        FGLM_NEON_DOT32(i);
+        FGLM_NEON_SPLIT();
+        i += 32;
+    }
+#undef FGLM_NEON_DOT32
+#undef FGLM_NEON_SPLIT
+
+    /* fewer than 32 terms left: at most 7 groups of 4 terms, alternately
+     * in lo[k][0] and lo[k][1], i.e. at most 8 products in each lane */
+    int sel = 0;
+    for ( ; i+3 < len; i+=4, sel ^= 1)
+    {
+        const uint32x4_t a = vld1q_u32(vec1+i);
+        FGLM_NEON_UNROLL
+        for (k = 0; k < K; k++) {
+            const uint32x4_t b = vld1q_u32(vec2[k]+i);
+            uint64x2_t x = sel ? lo[k][1] : lo[k][0];
+            x = vmlal_u32(x, vget_low_u32(a), vget_low_u32(b));
+            x = vmlal_high_u32(x, a, b);
+            if (sel) {
+                lo[k][1] = x;
+            } else {
+                lo[k][0] = x;
+            }
+        }
+    }
+    FGLM_NEON_UNROLL
+    for (k = 0; k < K; k++) {
+        uint64x2_t h = hi[k], l = vdupq_n_u64(0);
+        FGLM_NEON_UNROLL
+        for (c = 0; c < 4; c++) {
+            h = vaddq_u64(h, vshrq_n_u64(lo[k][c], __DOT_SPLIT_BITS));
+            l = vaddq_u64(l, vandq_u64(lo[k][c], low_bits));
+        }
+        /* hsum_lo < 2^59, plus at most 3 products < 2^61 */
+        uint64_t hsum_lo = vaddvq_u64(l);
+        uint64_t hsum_hi = vaddvq_u64(h);
+        for (int64_t j = i; j < len; j++) {
+            hsum_lo += (uint64_t)vec1[j] * vec2[k][j];
+        }
+        hsum_hi += hsum_lo >> __DOT_SPLIT_BITS;
+        hsum_lo &= __DOT_SPLIT_MASK;
+        /* the requirement "len <= DOT2_ACC8_MAX_LEN"
+         * ensures pow2_precomp * hsum_hi + hsum_lo fits in 64 bits */
+        uint64_t r;
+        NMOD_RED(r, pow2_precomp * hsum_hi + hsum_lo, mod);
+        res[k] = (uint32_t)r;
+    }
+}
+
+uint32_t _nmod32_vec_dot_split_neon(const uint32_t * vec1, const uint32_t * vec2,
+                                    int64_t len, nmod_t mod, uint64_t pow2_precomp)
+{
+    uint32_t res;
+    const uint32_t *v[1] = {vec2};
+    _nmod32_vec_dotk_split_neon(&res, vec1, v, 1, len, mod, pow2_precomp);
+    return res;
+}
+
+void _nmod32_vec_dot2_split_neon(uint32_t * res0, uint32_t * res1,
+                                 const uint32_t * vec1, const uint32_t * vec2_0,
+                                 const uint32_t * vec2_1, int64_t len,
+                                 nmod_t mod, uint64_t pow2_precomp)
+{
+    uint32_t res[2];
+    const uint32_t *v[2] = {vec2_0, vec2_1};
+    _nmod32_vec_dotk_split_neon(res, vec1, v, 2, len, mod, pow2_precomp);
+    *res0 = res[0];
+    *res1 = res[1];
+}
+
+void _nmod32_vec_dot3_split_neon(uint32_t * res, const uint32_t * vec1,
+                                 const uint32_t * vec2_0, const uint32_t * vec2_1,
+                                 const uint32_t * vec2_2, int64_t len,
+                                 nmod_t mod, uint64_t pow2_precomp)
+{
+    const uint32_t *v[3] = {vec2_0, vec2_1, vec2_2};
+    _nmod32_vec_dotk_split_neon(res, vec1, v, 3, len, mod, pow2_precomp);
+}
+
+static inline void _neon_matrix_vector_product(uint32_t * vec_res,
+                                               const uint32_t * mat,
+                                               const uint32_t * vec,
+                                               const uint32_t * dst,
+                                               const uint32_t ncols,
+                                               const uint32_t nrows,
+                                               const nmod_t mod,
+                                               const uint64_t pow2_precomp,
+                                               md_t *st)
+{
+    slong i = 0;
+
+    if (nrows > 2)
+    {
+#pragma omp parallel for num_threads (st->nthrds) lastprivate(i)
+        for (i=0; i < nrows-2; i+=3)
+        {
+            int64_t len = ncols - MIN(dst[i], MIN(dst[i+1], dst[i+2]));
+            _nmod32_vec_dot3_split_neon(vec_res+i, vec,
+                                        mat + i*ncols,
+                                        mat + (i+1)*ncols,
+                                        mat + (i+2)*ncols,
+                                        len, mod, pow2_precomp);
+        }
+    }
+
+    if (nrows - i == 2)
+    {
+        int64_t len = ncols - MIN(dst[i], dst[i+1]);
+        _nmod32_vec_dot2_split_neon(vec_res+i, vec_res+i+1,
+                                    vec, mat + i*ncols, mat + (i+1)*ncols,
+                                    len, mod, pow2_precomp);
+    }
+    else if (nrows - i == 1)
+        vec_res[i] = _nmod32_vec_dot_split_neon(vec, mat + i*ncols, ncols - dst[i], mod, pow2_precomp);
 }
 
 #endif

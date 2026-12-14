@@ -5867,6 +5867,18 @@ int core_msolve(
     int oldminpolydeg = -1;
     int is0dim = -1;
 
+    if(gens->field_char == 0 && la_option == 45){
+        /* the basis is only proven over prime fields */
+        la_option = 2;
+    }
+    if(0 < gens->field_char && gens->field_char < (1 << 15) && la_option > 2){
+        if(info_level){
+            fprintf(ERRSTREAM, "Warning: characteristic is too low for choosing \nprobabilistic linear algebra\n");
+            fprintf(ERRSTREAM, "\t linear algebra option set to 2\n");
+        }
+        la_option = 2;
+    }
+
 restart:
 
     param = NULL;

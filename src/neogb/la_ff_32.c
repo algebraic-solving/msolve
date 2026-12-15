@@ -1842,6 +1842,12 @@ static cf32_t *reduce_dense_row_by_all_pivots_31_bit(
     return row;
 }
 
+/* Switch rows to the 32 bit Shoup kernel after the lazy kernel has swept
+ * this many multiples of ncr entries: the switch cost (one reduction pass
+ * into a thread-local buffer, one copy-back pass at the end) is amortized
+ * over the remaining sweeps, while rows with few pivots never pay it. */
+#define MSOLVE_FF32_SHOUP_WORK 2
+
 static cf32_t *reduce_dense_row_by_dense_new_pivots_31_bit(
         int64_t *dr,
         len_t *pc,
@@ -1856,11 +1862,154 @@ static cf32_t *reduce_dense_row_by_dense_new_pivots_31_bit(
     const uint64_t bm = barrett_multiplier(mod);
     const int64_t mod2  = (int64_t)fc * fc;
 
+    /* Rows start with the 64 bit lazy kernel: dr is updated in place and
+     * the entries stay in (-p^2, p^2) until they are reduced at the
+     * extraction.  A row that is reduced by many pivots instead switches
+     * to Shoup's method in 32 bit lanes, 16 coefficients per vector
+     * register, which halves the memory traffic of the dense row.  The
+     * reduced entries are copied back to dr before returning, so dr can
+     * be reduced again from the new *pc on if another thread added a
+     * pivot in this column in the meantime, as in la_ff_small_prime.c.
+     * The 32 bit buffer is thread-local and persistent and grows with
+     * the largest ncr a thread sees; it is only allocated when a row
+     * switches. */
+    static _Thread_local uint32_t *d32_buf = NULL;
+    static _Thread_local size_t d32_len = 0;
+    uint32_t *d32 = NULL;
+    uint64_t lazy_work = 0;
+    int switched = 0;
+    const len_t pc0 = *pc;
+
+    /* pinv and the Shoup multipliers mp = floor(mul*2^MS/p), corrected so
+     * that floor(mp*c/2^MS) is floor(mul*c/p) up to one for c < p, see
+     * LA_FF(submul_interleaved_rows) in la_ff_common.c.  NEON gets the
+     * 2^31 variant with one vqdmulh. */
+    const uint64_t pinv = UINT64_MAX / (uint64_t)fc;
+    const uint32_t p32  = (uint32_t)fc;
+#if defined __aarch64__ && !defined HAVE_AVX2 && !defined HAVE_AVX512_F
+    const unsigned mp_shift = 31;
+#else
+    const unsigned mp_shift = 32;
+#endif
+
     for (k = 0, i = *pc; i < ncr; ++i) {
-        if (dr[i] != 0) {
-            dr[i] = (int64_t)barrett_reduce((uint64_t)dr[i], mod, bm);
+        if (!switched) {
+            if (dr[i] != 0) {
+                dr[i] = (int64_t)barrett_reduce((uint64_t)dr[i], mod, bm);
+            }
+            if (dr[i] == 0) {
+                continue;
+            }
+            if (pivs[i] == NULL) {
+                if (np == -1) {
+                    np  = i;
+                }
+                k++;
+                continue;
+            }
+
+            const int64_t mul = (int64_t)dr[i];
+#if defined HAVE_AVX512_F
+            const len_t os    = (ncr - i) % 8;
+            for (l = 0, j = i; l < os; ++l, ++j) {
+                dr[j] -=  mul * pivs[i][l];
+                dr[j] +=  (dr[j] >> 63) & mod2;
+            }
+            const __m512i mulv  = _mm512_set1_epi64(mul);
+            const __m512i zerov = _mm512_setzero_si512();
+            const __m512i mod2v = _mm512_set1_epi64(mod2);
+            for (; j < ncr; l += 8, j += 8) {
+                const __m512i prodv = _mm512_mul_epu32(mulv, _mm512_cvtepu32_epi64(
+                            _mm256_loadu_si256((__m256i *)(pivs[i]+l))));
+                __m512i resv  = _mm512_sub_epi64(
+                        _mm512_loadu_si512((void *)(dr+j)), prodv);
+                const __mmask8 cmpv = _mm512_cmpgt_epi64_mask(zerov, resv);
+                resv  = _mm512_mask_add_epi64(resv, cmpv, resv, mod2v);
+                _mm512_storeu_si512((void *)(dr+j), resv);
+            }
+#elif defined HAVE_AVX2
+            const len_t os    = (ncr - i) % 8;
+            for (l = 0, j = i; l < os; ++l, ++j) {
+                dr[j] -=  mul * pivs[i][l];
+                dr[j] +=  (dr[j] >> 63) & mod2;
+            }
+            const __m256i mulv  = _mm256_set1_epi32((uint32_t)mul);
+            const __m256i zerov = _mm256_setzero_si256();
+            const __m256i mod2v = _mm256_set1_epi64x(mod2);
+            for (; j < ncr; l += 8, j += 8) {
+                __m256i prodv = _mm256_mul_epu32(mulv, _mm256_cvtepu32_epi64(
+                            _mm_loadu_si128((__m128i *)(pivs[i]+l))));
+                __m256i resv  = _mm256_sub_epi64(
+                        _mm256_loadu_si256((__m256i *)(dr+j)), prodv);
+                resv  = _mm256_add_epi64(resv, _mm256_and_si256(
+                            _mm256_cmpgt_epi64(zerov, resv), mod2v));
+                _mm256_storeu_si256((__m256i *)(dr+j), resv);
+                prodv = _mm256_mul_epu32(mulv, _mm256_cvtepu32_epi64(
+                            _mm_loadu_si128((__m128i *)(pivs[i]+l+4))));
+                resv  = _mm256_sub_epi64(
+                        _mm256_loadu_si256((__m256i *)(dr+j+4)), prodv);
+                resv  = _mm256_add_epi64(resv, _mm256_and_si256(
+                            _mm256_cmpgt_epi64(zerov, resv), mod2v));
+                _mm256_storeu_si256((__m256i *)(dr+j+4), resv);
+            }
+#elif defined __aarch64__
+            const len_t os    = (ncr - i) % 4;
+            for (l = 0, j = i; l < os; ++l, ++j) {
+                dr[j] -=  mul * pivs[i][l];
+                dr[j] +=  (dr[j] >> 63) & mod2;
+            }
+            const uint32x2_t mulv = vdup_n_u32((uint32_t)mul);
+            const int64x2_t mod2v = vdupq_n_s64(mod2);
+            for (; j < ncr; l += 4, j += 4) {
+                const uint32x4_t cfv  = vld1q_u32(pivs[i]+l);
+                int64x2_t resv  = vsubq_s64(vld1q_s64(dr+j),
+                        vreinterpretq_s64_u64(vmull_u32(mulv, vget_low_u32(cfv))));
+                int64x2_t mask  = vreinterpretq_s64_u64(vcltzq_s64(resv));
+                resv  = vaddq_s64(resv, vandq_s64(mask, mod2v));
+                vst1q_s64(dr+j, resv);
+                resv  = vsubq_s64(vld1q_s64(dr+j+2),
+                        vreinterpretq_s64_u64(vmull_u32(mulv, vget_high_u32(cfv))));
+                mask  = vreinterpretq_s64_u64(vcltzq_s64(resv));
+                resv  = vaddq_s64(resv, vandq_s64(mask, mod2v));
+                vst1q_s64(dr+j+2, resv);
+            }
+#else
+            const len_t os    = (ncr - i) % UNROLL;
+            for (l = 0, j = i; l < os; ++l, ++j) {
+                dr[j] -=  mul * pivs[i][l];
+                dr[j] +=  (dr[j] >> 63) & mod2;
+            }
+            for (; j < ncr; l+=4, j += UNROLL) {
+                dr[j]   -=  mul * pivs[i][l];
+                dr[j+1] -=  mul * pivs[i][l+1];
+                dr[j+2] -=  mul * pivs[i][l+2];
+                dr[j+3] -=  mul * pivs[i][l+3];
+                dr[j]   +=  (dr[j] >> 63) & mod2;
+                dr[j+1] +=  (dr[j+1] >> 63) & mod2;
+                dr[j+2] +=  (dr[j+2] >> 63) & mod2;
+                dr[j+3] +=  (dr[j+3] >> 63) & mod2;
+            }
+#endif
+            lazy_work += (uint64_t)(ncr - i);
+            if (lazy_work >= (uint64_t)MSOLVE_FF32_SHOUP_WORK * (uint64_t)ncr) {
+                /* reduce the row to [0,p) in the 32 bit buffer and switch */
+                if ((size_t)ncr > d32_len) {
+                    free(d32_buf);
+                    d32_buf = (uint32_t *)calloc((uint64_t)ncr, sizeof(uint32_t));
+                    d32_len  = (size_t)ncr;
+                }
+                d32 = d32_buf;
+                for (j = pc0; j < ncr; ++j) {
+                    d32[j] = dr[j] != 0
+                            ? (uint32_t)barrett_reduce((uint64_t)dr[j], mod, bm)
+                            : 0;
+                }
+                switched = 1;
+            }
+            continue;
         }
-        if (dr[i] == 0) {
+
+        if (d32[i] == 0) {
             continue;
         }
         if (pivs[i] == NULL) {
@@ -1871,86 +2020,107 @@ static cf32_t *reduce_dense_row_by_dense_new_pivots_31_bit(
             continue;
         }
 
-        const int64_t mul = (int64_t)dr[i];
-#if defined HAVE_AVX512_F
-        const len_t os    = (ncr - i) % 8;
-        for (l = 0, j = i; l < os; ++l, ++j) {
-            dr[j] -=  mul * pivs[i][l];
-            dr[j] +=  (dr[j] >> 63) & mod2;
+        const uint32_t mul = d32[i];
+        const uint64_t x   = (uint64_t)mul << mp_shift;
+        uint64_t q = (uint64_t)(((__uint128_t)x * pinv) >> 64);
+        while (x - q * (uint64_t)fc >= (uint64_t)fc) {
+            q++;
         }
-        const __m512i mulv  = _mm512_set1_epi64(mul);
-        const __m512i zerov = _mm512_setzero_si512();
-        const __m512i mod2v = _mm512_set1_epi64(mod2);
-        for (; j < ncr; l += 8, j += 8) {
-            const __m512i prodv = _mm512_mul_epu32(mulv, _mm512_cvtepu32_epi64(
-                        _mm256_loadu_si256((__m256i *)(pivs[i]+l))));
-            __m512i resv  = _mm512_sub_epi64(
-                    _mm512_loadu_si512((void *)(dr+j)), prodv);
-            const __mmask8 cmpv = _mm512_cmpgt_epi64_mask(zerov, resv);
-            resv  = _mm512_mask_add_epi64(resv, cmpv, resv, mod2v);
-            _mm512_storeu_si512((void *)(dr+j), resv);
+        const uint32_t mp = (uint32_t)q;
+
+#if defined HAVE_AVX512_F
+        const __m512i mpv  = _mm512_set1_epi64((int64_t)mp);
+        const __m512i mulv = _mm512_set1_epi32((int32_t)mul);
+        const __m512i pv   = _mm512_set1_epi32((int32_t)p32);
+        /* gathers the high halves of the products of the even and of the
+         * odd 32 bit lanes, see LA_FF(submul_interleaved_rows) */
+        const __m512i qi   = _mm512_setr_epi32(1, 17, 3, 19, 5, 21, 7, 23,
+                9, 25, 11, 27, 13, 29, 15, 31);
+        const len_t os    = (ncr - i) % 16;
+        for (l = 0, j = i; l < os; ++l, ++j) {
+            const uint32_t c      = pivs[i][l];
+            const uint32_t qq     = (uint32_t)(((uint64_t)mp * c) >> mp_shift);
+            uint32_t prod         = mul * c - qq * p32;
+            prod -= prod >= p32 ? p32 : 0;
+            const uint32_t t      = d32[j];
+            d32[j] = t - prod + (t < prod ? p32 : 0);
+        }
+        for (; j < ncr; l += 16, j += 16) {
+            const __m512i cfv  = _mm512_loadu_si512((void *)(pivs[i]+l));
+            const __m512i qv   = _mm512_permutex2var_epi32(
+                    _mm512_mul_epu32(mpv, cfv), qi,
+                    _mm512_mul_epu32(mpv, _mm512_srli_epi64(cfv, 32)));
+            __m512i prodv      = _mm512_sub_epi32(
+                    _mm512_mullo_epi32(mulv, cfv),
+                    _mm512_mullo_epi32(qv, pv));
+            prodv = _mm512_min_epu32(prodv, _mm512_sub_epi32(prodv, pv));
+            __m512i tv         = _mm512_sub_epi32(
+                    _mm512_loadu_si512((void *)(d32+j)), prodv);
+            tv    = _mm512_min_epu32(tv, _mm512_add_epi32(tv, pv));
+            _mm512_storeu_si512((void *)(d32+j), tv);
         }
 #elif defined HAVE_AVX2
+        const __m256i mpv  = _mm256_set1_epi64x((int64_t)mp);
+        const __m256i mulv = _mm256_set1_epi32((int32_t)mul);
+        const __m256i pv   = _mm256_set1_epi32((int32_t)p32);
         const len_t os    = (ncr - i) % 8;
         for (l = 0, j = i; l < os; ++l, ++j) {
-            dr[j] -=  mul * pivs[i][l];
-            dr[j] +=  (dr[j] >> 63) & mod2;
+            const uint32_t c      = pivs[i][l];
+            const uint32_t qq     = (uint32_t)(((uint64_t)mp * c) >> mp_shift);
+            uint32_t prod         = mul * c - qq * p32;
+            prod -= prod >= p32 ? p32 : 0;
+            const uint32_t t      = d32[j];
+            d32[j] = t - prod + (t < prod ? p32 : 0);
         }
-        const __m256i mulv  = _mm256_set1_epi32((uint32_t)mul);
-        const __m256i zerov = _mm256_setzero_si256();
-        const __m256i mod2v = _mm256_set1_epi64x(mod2);
         for (; j < ncr; l += 8, j += 8) {
-            __m256i prodv = _mm256_mul_epu32(mulv, _mm256_cvtepu32_epi64(
-                        _mm_loadu_si128((__m128i *)(pivs[i]+l))));
-            __m256i resv  = _mm256_sub_epi64(
-                    _mm256_loadu_si256((__m256i *)(dr+j)), prodv);
-            resv  = _mm256_add_epi64(resv, _mm256_and_si256(
-                        _mm256_cmpgt_epi64(zerov, resv), mod2v));
-            _mm256_storeu_si256((__m256i *)(dr+j), resv);
-            prodv = _mm256_mul_epu32(mulv, _mm256_cvtepu32_epi64(
-                        _mm_loadu_si128((__m128i *)(pivs[i]+l+4))));
-            resv  = _mm256_sub_epi64(
-                    _mm256_loadu_si256((__m256i *)(dr+j+4)), prodv);
-            resv  = _mm256_add_epi64(resv, _mm256_and_si256(
-                        _mm256_cmpgt_epi64(zerov, resv), mod2v));
-            _mm256_storeu_si256((__m256i *)(dr+j+4), resv);
+            const __m256i cfv  = _mm256_loadu_si256((__m256i *)(pivs[i]+l));
+            /* q = floor(mp*c/2^32) for the even and the odd lanes */
+            const __m256i qv   = _mm256_blend_epi32(_mm256_srli_epi64(
+                        _mm256_mul_epu32(mpv, cfv), 32),
+                    _mm256_mul_epu32(mpv, _mm256_srli_epi64(cfv, 32)), 0xAA);
+            __m256i prodv      = _mm256_sub_epi32(
+                    _mm256_mullo_epi32(mulv, cfv),
+                    _mm256_mullo_epi32(qv, pv));
+            prodv = _mm256_min_epu32(prodv, _mm256_sub_epi32(prodv, pv));
+            __m256i tv         = _mm256_sub_epi32(
+                    _mm256_loadu_si256((__m256i *)(d32+j)), prodv);
+            tv    = _mm256_min_epu32(tv, _mm256_add_epi32(tv, pv));
+            _mm256_storeu_si256((__m256i *)(d32+j), tv);
         }
 #elif defined __aarch64__
+        const uint32x4_t mpv  = vdupq_n_u32(mp);
+        const uint32x4_t mulv = vdupq_n_u32(mul);
+        const uint32x4_t pv   = vdupq_n_u32(p32);
         const len_t os    = (ncr - i) % 4;
         for (l = 0, j = i; l < os; ++l, ++j) {
-            dr[j] -=  mul * pivs[i][l];
-            dr[j] +=  (dr[j] >> 63) & mod2;
+            const uint32_t c      = pivs[i][l];
+            const uint32_t qq     = (uint32_t)(((uint64_t)mp * c) >> mp_shift);
+            uint32_t prod         = mul * c - qq * p32;
+            prod -= prod >= p32 ? p32 : 0;
+            const uint32_t t      = d32[j];
+            d32[j] = t - prod + (t < prod ? p32 : 0);
         }
-        const uint32x2_t mulv = vdup_n_u32((uint32_t)mul);
-        const int64x2_t mod2v = vdupq_n_s64(mod2);
         for (; j < ncr; l += 4, j += 4) {
+            /* q = floor(2*mp*c/2^32) = floor(mp*c/2^31): mp and c are
+             * smaller than 2^31, so vqdmulh does not saturate */
             const uint32x4_t cfv  = vld1q_u32(pivs[i]+l);
-            int64x2_t resv  = vsubq_s64(vld1q_s64(dr+j),
-                    vreinterpretq_s64_u64(vmull_u32(mulv, vget_low_u32(cfv))));
-            int64x2_t mask  = vreinterpretq_s64_u64(vcltzq_s64(resv));
-            resv  = vaddq_s64(resv, vandq_s64(mask, mod2v));
-            vst1q_s64(dr+j, resv);
-            resv  = vsubq_s64(vld1q_s64(dr+j+2),
-                    vreinterpretq_s64_u64(vmull_u32(mulv, vget_high_u32(cfv))));
-            mask  = vreinterpretq_s64_u64(vcltzq_s64(resv));
-            resv  = vaddq_s64(resv, vandq_s64(mask, mod2v));
-            vst1q_s64(dr+j+2, resv);
+            const uint32x4_t qv   = vreinterpretq_u32_s32(vqdmulhq_s32(
+                        vreinterpretq_s32_u32(mpv),
+                        vreinterpretq_s32_u32(cfv)));
+            uint32x4_t prodv      = vmlsq_u32(vmulq_u32(mulv, cfv), qv, pv);
+            prodv = vminq_u32(prodv, vsubq_u32(prodv, pv));
+            uint32x4_t tv         = vsubq_u32(vld1q_u32(d32+j), prodv);
+            tv    = vminq_u32(tv, vaddq_u32(tv, pv));
+            vst1q_u32(d32+j, tv);
         }
 #else
-        const len_t os    = (ncr - i) % UNROLL;
-        for (l = 0, j = i; l < os; ++l, ++j) {
-            dr[j] -=  mul * pivs[i][l];
-            dr[j] +=  (dr[j] >> 63) & mod2;
-        }
-        for (; j < ncr; l+=4, j += UNROLL) {
-            dr[j]   -=  mul * pivs[i][l];
-            dr[j+1] -=  mul * pivs[i][l+1];
-            dr[j+2] -=  mul * pivs[i][l+2];
-            dr[j+3] -=  mul * pivs[i][l+3];
-            dr[j]   +=  (dr[j] >> 63) & mod2;
-            dr[j+1] +=  (dr[j+1] >> 63) & mod2;
-            dr[j+2] +=  (dr[j+2] >> 63) & mod2;
-            dr[j+3] +=  (dr[j+3] >> 63) & mod2;
+        for (l = 0, j = i; j < ncr; ++l, ++j) {
+            const uint32_t c      = pivs[i][l];
+            const uint32_t qq     = (uint32_t)(((uint64_t)mp * c) >> mp_shift);
+            uint32_t prod         = mul * c - qq * p32;
+            prod -= prod >= p32 ? p32 : 0;
+            const uint32_t t      = d32[j];
+            d32[j] = t - prod + (t < prod ? p32 : 0);
         }
 #endif
     }
@@ -1959,10 +2129,18 @@ static cf32_t *reduce_dense_row_by_dense_new_pivots_31_bit(
         return NULL;
     }
 
+    if (switched) {
+        /* copy the reduced entries back to dr */
+        for (i = pc0; i < ncr; ++i) {
+            dr[i] = (int64_t)d32[i];
+        }
+    }
     cf32_t *row = (cf32_t *)calloc((uint64_t)(ncr-np), sizeof(cf32_t));
     for (i = next_nonzero_column(dr, np, ncr); i < ncr;
             i = next_nonzero_column(dr, i+1, ncr)) {
-        dr[i] = (int64_t)barrett_reduce((uint64_t)dr[i], mod, bm);
+        if (!switched) {
+            dr[i] = (int64_t)barrett_reduce((uint64_t)dr[i], mod, bm);
+        }
         row[i-np]  = (cf32_t)dr[i];
     }
     if (row[0] != 1) {

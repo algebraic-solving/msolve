@@ -159,6 +159,10 @@ static hm_t *reduce_dense_row_by_pivots_gf2x(
     return row;
 }
 
+/* distance in terms for prefetching the scattered column words of dm in
+ * the GF(2^k) reductions: see GF2_PF_DIST in la_gf2.c */
+#define GF2_PF_DIST 4
+
 /* Reduces the GF_NR interleaved dense rows dm, dm[GF_NR*c+r] being the
  * entry of row r in column c, by the known pivots pivs[sc],...,
  * pivs[ncl-1]. For each pivot the multipliers of all rows are split into
@@ -195,11 +199,21 @@ static void reduce_dense_rows_by_known_pivots_gf2x(
         memset(d, 0, GF_NR);
         if (q16) {
             for (j = 1; j < len; ++j) {
+                /* prefetch the scattered column word of a term a few
+                 * iterations ahead, see GF2_PF_DIST in la_gf2.c */
+                if (j + GF2_PF_DIST < len) {
+                    __builtin_prefetch(
+                            dm + (uint64_t)GF_NR * ds[j + GF2_PF_DIST]);
+                }
                 gf2x_lanes_axpy(dm + (uint64_t)GF_NR * ds[j], ml, mh,
                         cf[j], t, 1);
             }
         } else {
             for (j = 1; j < len; ++j) {
+                if (j + GF2_PF_DIST < len) {
+                    __builtin_prefetch(
+                            dm + (uint64_t)GF_NR * ds[j + GF2_PF_DIST]);
+                }
                 gf2x_lanes_axpy(dm + (uint64_t)GF_NR * ds[j], ml, mh,
                         cf[j], t, 0);
             }

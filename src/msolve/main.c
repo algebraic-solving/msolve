@@ -291,7 +291,8 @@ static inline void display_help(char *str){
   display_option_help_noopt("0 - no (default).\n");
   display_option_help_noopt("1 - yes.\n");
   display_option_help(0, "signature-f4", "SIG", "Computes Groebner bases in DRL over prime fields\n");
-  display_option_help_noopt("below 2^31 by a signature-based F4 first, which\n");
+  display_option_help_noopt("below 2^62 by a signature-based F4 first (from\n");
+  display_option_help_noopt("2^31 on only where no trace is learned), which\n");
   display_option_help_noopt("hands over to F4 where it does not pay off.\n");
   display_option_help_noopt("Over GF(16) resp. GF(256) it also hands over\n");
   display_option_help_noopt("from 30000 pending signatures on if they are\n");

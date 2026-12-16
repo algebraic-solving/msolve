@@ -184,7 +184,8 @@ The default is `-1`; for Groebner bases over the rationals it is `3` with the
 default lifting `--gb-lifting 2`, and `1` with `--gb-lifting 0` or `1`. The
 signature-based F4 is only used for the graded reverse lexicographical
 order, i.e. not with elimination orders (`-e`), not in the boolean ring, and
-only for prime fields below 2^31. Where it does not pay off it *hands over*:
+only for prime fields below 2^62 (for characteristics of at least 2^31 only
+where no trace is learned). Where it does not pay off it *hands over*:
 the run is stopped and the plain F4 starts again from the input generators.
 The reason is printed with `-v 1` as `signature-based F4 hands over to F4
 (...)`: e.g. the S-pairs of an update become too many compared to the work
@@ -202,7 +203,8 @@ on.
 
 ### Prime fields, GF(16) and GF(256)
 
-Over prime fields below 2^31 the signature-based F4 is on by default. It is
+Over prime fields the signature-based F4 is on by default (for
+characteristics of at least 2^31 only where no trace is learned). It is
 also on by default over the binary extension fields GF(16) and GF(256), where
 it hands over to F4 with one more test: once at least 30000 signatures are
 pending, the run counts the S-pairs which F4's own criteria (Gebauer and

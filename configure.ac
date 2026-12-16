@@ -437,6 +437,9 @@ AC_CONFIG_LINKS([
  input_files/lexgb-shape-qq.ms:input_files/lexgb-shape-qq.ms
  output_files/lexgb-shape-qq.x2.res:output_files/lexgb-shape-qq.x2.res
  test/diff/diff_lexgb-shape-qq.sh:test/diff/diff_lexgb-shape-qq.sh
+ input_files/lifted-matrix-dst-qq.ms:input_files/lifted-matrix-dst-qq.ms
+ output_files/lifted-matrix-dst-qq.P2.res:output_files/lifted-matrix-dst-qq.P2.res
+ test/diff/diff_lifted-matrix-dst-qq.sh:test/diff/diff_lifted-matrix-dst-qq.sh
  input_files/lifting-single-point.ms:input_files/lifting-single-point.ms
  output_files/lifting-single-point.p128.res:output_files/lifting-single-point.p128.res
  output_files/lifting-single-point.p1024.res:output_files/lifting-single-point.p1024.res

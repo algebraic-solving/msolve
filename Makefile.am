@@ -106,6 +106,7 @@ checkdiff       = \
 			  test/diff/diff_lexgb-nonshape-qq.sh \
 			  test/diff/diff_lexgb-shape-31.sh \
 			  test/diff/diff_lexgb-shape-qq.sh \
+			  test/diff/diff_lifted-matrix-dst-qq.sh \
 			  test/diff/diff_lifting-single-point.sh \
 			  test/diff/diff_line-endings.sh \
 			  test/diff/diff_linear0-qq.sh \

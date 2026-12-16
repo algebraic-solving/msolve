@@ -4110,6 +4110,13 @@ static uint64_t sg_f4_pairs(
     md_t tmp = *md;
     tmp.num_redundant = 0;
     tmp.num_gb_crit   = 0;
+    /* the update keeps the variable masks and exponents of the lead
+     * monomials of the elements in md_t: tmp gets its own for the elements
+     * of bs0, which are freed below */
+    tmp.vm   = NULL;
+    tmp.vmn  = 0;
+    tmp.lev8 = NULL;
+    tmp.ltd  = NULL;
     ps_t *ps = initialize_pairset();
     insert_and_update_spairs(ps, bs0, pht, &tmp, n);
     uint64_t kept = 0;
@@ -4171,6 +4178,9 @@ static uint64_t sg_f4_pairs(
     free(bs0->lm);
     free(bs0);
     free_hash_table(&pht);
+    free(tmp.vm);
+    free(tmp.lev8);
+    free(tmp.ltd);
     return kept;
 }
 

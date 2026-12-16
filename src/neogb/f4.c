@@ -2934,6 +2934,14 @@ static bs_t *run_f4(
     } else {
         print_round_information_footer(VERBSTREAM, md);
 
+        /* the deadline of the first turn over GF(2), see core_f4(), bounds
+         * the rounds only: past it, the final reduction would stop building
+         * its matrix and leave its rows unreduced, which drops elements of
+         * the basis */
+        md->run_deadline = 0;
+        mat->deadline    = 0;
+        mat->work_stop   = 0;
+
         /* remove possible redudant elements */
         process_redundant_elements(bs, md);
 

@@ -3345,8 +3345,9 @@ static int64_t sg_round(
     /* A round whose reductions take many more multiply-adds than the
      * ones of the round before, see SG_WORK_GROWTH, is stopped and the
      * run hands over to F4: the elements of the new degree are dense,
-     * which F4 reduces with its dense linear algebra. */
-    const uint64_t wmax = sg->psubs == 0 ? UINT64_MAX
+     * which F4 reduces with its dense linear algebra. With
+     * --signature-f4 2 the run does not hand over. */
+    const uint64_t wmax = (sg->psubs == 0 || md->sig_f4 == 2) ? UINT64_MAX
         : (sg->psubs * SG_WORK_GROWTH > SG_WORK_MIN
                 ? sg->psubs * SG_WORK_GROWTH : SG_WORK_MIN);
     int stopped = 0;

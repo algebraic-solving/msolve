@@ -7544,13 +7544,23 @@ void export_julia_rational_parametrization_qq(
   /* check existence of linear form */
   if (gens->linear_form_base_coef > 0) {
     cf_lf = (mpz_t *)(*mallocp)((unsigned long)(gens->nvars) * sizeof(mpz_t));
-    int64_t len = 0;
-    for (i = 0; i < gens->ngens - 1; ++i) {
-      len += 2 * gens->lens[i]; /* numerator plus denominator, thus "2*" */
-    }
-    j = 0;
-    for (i = 0; i < 2 * gens->nvars; i += 2) {
-      mpz_init_set(cf_lf[j++], *(gens->mpz_cfs[i + len]));
+    if (gens->sep_form != NULL) {
+      /* the terms of a separating linear form are not in the order of the
+       * variables in gens->mpz_cfs, see compact_linear_form */
+      for (i = 0; i < gens->nvars - 1; ++i) {
+        mpz_init_set_si(cf_lf[i], gens->sep_form[i]);
+      }
+      /* coefficient of the new variable */
+      mpz_init_set_ui(cf_lf[gens->nvars - 1], 1);
+    } else {
+      int64_t len = 0;
+      for (i = 0; i < gens->ngens - 1; ++i) {
+        len += 2 * gens->lens[i]; /* numerator plus denominator, thus "2*" */
+      }
+      j = 0;
+      for (i = 0; i < 2 * gens->nvars; i += 2) {
+        mpz_init_set(cf_lf[j++], *(gens->mpz_cfs[i + len]));
+      }
     }
   }
 

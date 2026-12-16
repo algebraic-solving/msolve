@@ -5701,18 +5701,21 @@ static int32_t zz_lift_intermediate_basis(
  * computation over the rationals, checking modulo every prime used that all
  * new pivots have lead coefficients +-1, see st->zz_unit.
  * bs, bht and st are the input data initialized for the integers, they are
- * freed. Returns 1 if the basis has been computed and printed, 0 if some
- * lead coefficient is not +-1 and F4 over the integers has to be used.
+ * freed. Returns 1 if the basis has been computed, then it is given by
+ * modgbspp and has to be freed with gb_modpoly_clear, which also frees the
+ * hash table of bs. Returns 0 if some lead coefficient is not +-1 and F4
+ * over the integers has to be used.
  * If this happens only after some rounds, the basis after these rounds is
  * lifted to lb, then 2 is returned and F4 over the integers starts with
  * the elements of lb. */
 static int zz_modular_groebner_basis(
         zz_lifted_t *lb,
+        gb_modpoly_t **modgbspp,
         bs_t *bs,
         ht_t *bht,
         md_t *st,
-        const files_gb * const files,
-        data_gens_ff_t *gens,
+        const int32_t gb_prime_bits,
+        const int32_t gb_local_threads,
         const int32_t info_level
         )
 {
@@ -5748,7 +5751,7 @@ static int zz_modular_groebner_basis(
          * (option --gb-prime-bits); the check of the lead coefficients
          * is done by the same linear algebra for all sizes */
         modgbsp = core_groebner_qq(modgbsp, bs, msd, st, &err, 0, 2,
-                gens->gb_prime_bits, gens->gb_local_threads);
+                gb_prime_bits, gb_local_threads);
         if (err == 3 || st->zz_nonunit != 0) {
             ok = 0;
             if (st->zz_rd > 0) {
@@ -5794,26 +5797,25 @@ static int zz_modular_groebner_basis(
             fprintf(VERBSTREAM, "\nSome lead coefficient is not +-1, ");
             fprintf(VERBSTREAM, "switching to F4 over the integers.\n");
         }
-        if (ok == 1) {
-            if (files->out_file != NULL) {
-                FILE *ofile = fopen(files->out_file, "ab");
-                print_zz_modular_basis(ofile, (*modgbsp), gens);
-                fclose(ofile);
-            } else {
-                print_zz_modular_basis(OUTSTREAM, (*modgbsp), gens);
-            }
-        }
         if (modgbsp != NULL) {
             free_mstrace(msd, st);
             free_trace(&st->tr);
-            if ((*modgbsp)->modpolys != NULL) {
-                gb_modpoly_without_hash_table_clear((*modgbsp));
+            if (ok != 1) {
+                if ((*modgbsp)->modpolys != NULL) {
+                    gb_modpoly_without_hash_table_clear((*modgbsp));
+                }
+                free(modgbsp);
             }
-            free(modgbsp);
         }
     }
-    free_shared_hash_data(bht);
-    free_basis(&bs);
+    if (ok == 1) {
+        /* the result uses the hash table of bs, so this is kept */
+        free_basis_without_hash_table(&bs);
+        *modgbspp = modgbsp;
+    } else {
+        free_shared_hash_data(bht);
+        free_basis(&bs);
+    }
     free(st);
 
     return ok;
@@ -5930,9 +5932,20 @@ restart:
         }
         if (print_gb == 2 && elim_block_len == 0) {
             zz_lifted_t lb;
-            const int mod = zz_modular_groebner_basis(&lb, bs, bht, st,
-                    files, gens, info_level);
+            gb_modpoly_t *modgbsp = NULL;
+            const int mod = zz_modular_groebner_basis(&lb, &modgbsp, bs, bht,
+                    st, gens->gb_prime_bits, gens->gb_local_threads,
+                    info_level);
             if (mod == 1) {
+                if (files->out_file != NULL) {
+                    FILE *ofile = fopen(files->out_file, "ab");
+                    print_zz_modular_basis(ofile, (*modgbsp), gens);
+                    fclose(ofile);
+                } else {
+                    print_zz_modular_basis(OUTSTREAM, (*modgbsp), gens);
+                }
+                gb_modpoly_clear((*modgbsp));
+                free(modgbsp);
                 free(bld);
                 free(blen);
                 free(bexp);
@@ -8053,6 +8066,159 @@ int64_t export_lex_groebner(
     lexgb_res_set(&res, NULL, NULL, -2);
     gens->lexgb_res = NULL;
     free_data_gens(gens);
+    return nterms;
+}
+
+/* Keeps only the leading terms of the ld polynomials given by lens, exps and
+ * cfs, in the layout of export_groebner_zz. Returns the new number of terms,
+ * which is ld. */
+static int64_t keep_leading_terms(
+        const int32_t ld,
+        int32_t *lens,
+        int32_t *exps,
+        mpz_t *cfs,
+        const int32_t nr_vars
+        )
+{
+    /* position of the leading term of the i-th polynomial, at least i */
+    int64_t pos = 0;
+    for (int32_t i = 0; i < ld; ++i) {
+        memmove(exps + (int64_t)i * nr_vars, exps + pos * nr_vars,
+                (unsigned long)nr_vars * sizeof(int32_t));
+        mpz_swap(cfs[i], cfs[pos]);
+        pos += lens[i];
+        lens[i] = 1;
+    }
+    /* now pos is the old number of terms */
+    for (int64_t i = ld; i < pos; ++i) {
+        mpz_clear(cfs[i]);
+    }
+    return ld;
+}
+
+/* Reduced strong Groebner basis over the integers, as printed by msolve -g.
+ *
+ * Input as for export_groebner_qq over Q: cfs contains pointers to the
+ * numerator and the denominator of each coefficient. All denominators have
+ * to be 1, this is not checked.
+ *
+ * Output as for export_groebner_qq: *bld polynomials by increasing leading
+ * monomials, (*blen)[i] terms each, the leading one first; nr_vars exponents
+ * per term in *bexp; coefficients of type mpz_t in *bcf. With print_gb = 2
+ * the full basis is returned, with print_gb = 1 only the leading terms,
+ * including their coefficients, which generate the leading ideal over the
+ * integers. If elim_block_len > 0 this is the basis w.r.t. the elimination
+ * order, not only the part in the elimination ideal. The arrays are
+ * allocated by mallocp, free_f4_julia_result_data with field_char = 0 frees
+ * them.
+ *
+ * Returns the number of terms, or -1 if the input is not valid (also if all
+ * generators are zero) or the computation fails; then nothing is allocated. */
+int64_t export_groebner_zz(
+        void *(*mallocp) (size_t),
+        /* return values */
+        int32_t *bld,
+        int32_t **blen,
+        int32_t **bexp,
+        void **bcf,
+        /* input values */
+        const int32_t *lens,
+        const int32_t *exps,
+        const void *cfs,
+        const int32_t elim_block_len,
+        const int32_t nr_vars,
+        const int32_t nr_gens,
+        const int32_t ht_size,
+        const int32_t nr_threads,
+        const int32_t max_nr_pairs,
+        const int32_t reset_ht,
+        const int32_t la_option,
+        const int32_t print_gb,
+        const int32_t info_level
+        )
+{
+    *bld  = 0;
+    *blen = NULL;
+    *bexp = NULL;
+    *bcf  = NULL;
+
+    if (print_gb != 1 && print_gb != 2) {
+        fprintf(ERRSTREAM, "export_groebner_zz: print_gb must be 1 or 2.\n");
+        return -1;
+    }
+
+    /* the computation is the one of core_msolve over the integers */
+    bs_t *bs    = NULL;
+    ht_t *bht   = NULL;
+    md_t *st    = NULL;
+    int32_t err = 0;
+
+    int success = initialize_gba_input_data_zz(&bs, &bht, &st,
+            lens, exps, cfs,
+            0, 0 /* DRL order */, elim_block_len,
+            nr_vars, nr_gens, 0 /* # normal forms */,
+            ht_size, nr_threads, max_nr_pairs, reset_ht, la_option,
+            0 /* use_signatures */, 1 /* reduce_gb */, 0 /* pbm_file */,
+            0 /* truncate_lifting */, info_level);
+    if (success != 1) {
+        fprintf(ERRSTREAM, "Bad input data, stopped computation.\n");
+        return -1;
+    }
+
+    if (print_gb == 2 && elim_block_len == 0) {
+        zz_lifted_t lb;
+        gb_modpoly_t *modgbsp = NULL;
+        const int mod = zz_modular_groebner_basis(&lb, &modgbsp, bs, bht, st,
+                0 /* default size of the primes */, 1 /* local threads */,
+                info_level);
+        if (mod == 1) {
+            const int64_t nterms = export_results_from_groebner_qq(bld, blen,
+                    bexp, bcf, mallocp, print_gb, (*modgbsp));
+            gb_modpoly_clear((*modgbsp));
+            free(modgbsp);
+            return nterms;
+        }
+        /* F4 over the integers starts with the lifted basis or with the
+         * input generators */
+        success = initialize_gba_input_data_zz(&bs, &bht, &st,
+                mod == 2 ? lb.lens : lens,
+                mod == 2 ? lb.exps : exps,
+                mod == 2 ? (const void *)lb.cfs : cfs,
+                0, 0 /* DRL order */, elim_block_len,
+                nr_vars, mod == 2 ? lb.ngens : nr_gens,
+                0 /* # normal forms */,
+                ht_size, nr_threads, max_nr_pairs, reset_ht, la_option,
+                0 /* use_signatures */, 1 /* reduce_gb */, 0 /* pbm_file */,
+                0 /* truncate_lifting */, info_level);
+        if (mod == 2) {
+            free_zz_lifted(&lb);
+        }
+        if (success != 1) {
+            fprintf(ERRSTREAM, "Bad input data, stopped computation.\n");
+            return -1;
+        }
+    }
+
+    bs = core_gba(bs, st, &err, 0);
+    if (err) {
+        /* the basis has already been freed, but not its hash table */
+        fprintf(ERRSTREAM, "Problem with F4, stopped computation.\n");
+        full_free_hash_table(&bht);
+        free(st);
+        return -1;
+    }
+
+    int64_t nterms = export_results_from_f4(bld, blen, bexp, bcf, mallocp,
+            &bs, &(bs->ht), &st);
+    if (print_gb == 1) {
+        nterms = keep_leading_terms(*bld, *blen, *bexp, (mpz_t *)(*bcf),
+                nr_vars);
+    }
+
+    free_shared_hash_data(bht);
+    free_basis(&bs);
+    free(st);
+
     return nterms;
 }
 

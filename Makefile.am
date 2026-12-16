@@ -24,8 +24,9 @@ if REQUIRE_OPENMP
 ctests += openmp_threads
 endif
 
-# julia_param is not a test by itself, it is run by diff_julia-param.sh
-check_PROGRAMS  = $(ctests) julia_param
+# julia_param and julia_zz are not tests by themselves, they are run by
+# diff_julia-param.sh and diff_julia-zz.sh
+check_PROGRAMS  = $(ctests) julia_param julia_zz
 
 openmp_threads_SOURCES = test/openmp_threads.c
 openmp_threads_LDADD =
@@ -89,6 +90,7 @@ checkdiff       = \
 			  test/diff/diff_issue-230-squared.sh \
 			  test/diff/diff_issue-310-bivariate.sh \
 			  test/diff/diff_julia-param.sh \
+			  test/diff/diff_julia-zz.sh \
 			  test/diff/diff_kat6-31.sh \
 			  test/diff/diff_kat6-32.sh \
 			  test/diff/diff_kat6-52.sh \
@@ -169,6 +171,7 @@ fglm_build_matrixn_nonradical_radicalshape_31_SOURCES = test/fglm/build_matrixn_
 line_endings_support_SOURCES = test/msolve/line_endings_support.c
 hensel_lifting_SOURCES = test/msolve/hensel_lifting.c
 julia_param_SOURCES = test/msolve/julia_param.c
+julia_zz_SOURCES = test/msolve/julia_zz.c
 
 TESTS = $(ctests) $(checkdiff)
 

@@ -1850,7 +1850,6 @@ static inline int crt_ratrecon_lift_modgbs(gb_modpoly_t modgbs, data_lift_t dl,
       int ok = 1;
       int nfail = 0;
       int32_t ndone = 0;
-      int used_lll = 0;
       for(int32_t l = 0; l < polys[k]->len; l++){
         rt = realtime();
         /* When the denominator of the coefficient u divides the guess g,
@@ -1937,7 +1936,6 @@ static inline int crt_ratrecon_lift_modgbs(gb_modpoly_t modgbs, data_lift_t dl,
            || (nfail > 0 && l == (int32_t)polys[k]->len - 1)){
           b = lll_full_block(modgbs, dl, k, fail, nfail, zf, done, ndone,
                              mod_p, rd1, rden, dens, pcost);
-          used_lll = 1;
           gvalid = 0; gver++;
           for(int j = 0; j < nfail && b; j++){
             if(mpz_sgn(polys[k]->cf_qq[fail[j]])){
@@ -1990,9 +1988,15 @@ static inline int crt_ratrecon_lift_modgbs(gb_modpoly_t modgbs, data_lift_t dl,
         const double f = (b - mpz_sizeinbase(rden, 2)) / b;
         dl->infl = MAX(dl->infl, f);
       }
-      if(used_lll){
-        /* the factor found by LLL may be a multiple of the missing part of
-           the denominator: the content is removed */
+      {
+        /* the content is removed: the factor found by LLL in
+           lll_full_block may be a multiple of the missing part of the
+           denominator, and the witness denominators which start the lift
+           may carry factors of the guess foreign to it, coming from the
+           witnesses of lll_witnesses which are not checked (their
+           numerators are wrong when their denominators do not divide the
+           guess times the factor found). The loop stops at the first
+           gcd equal to 1, which mostly comes at once. */
         mpz_set(rden, polys[k]->lm);
         for(int32_t l = 0; l < polys[k]->len && mpz_cmp_ui(rden, 1); l++){
           mpz_gcd(rden, rden, polys[k]->cf_qq[l]);

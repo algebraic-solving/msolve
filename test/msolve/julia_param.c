@@ -1,8 +1,10 @@
 /* Checks msolve_julia, which returns rational parametrizations to
  * AlgebraicSolving.jl. On each input file below, it is called, and so is
- * core_msolve as msolve -P 2 -d 0 calls it, with the same random seed; the
+ * core_msolve as msolve -P 1 -d 0 calls it, with the same random seed; the
  * variables, the linear form, the parametrization and the real roots
  * returned by msolve_julia are compared with those computed by core_msolve.
+ * Over Q, also checks that msolve_julia_real_roots_param computes the same
+ * real roots from the parametrization returned by msolve_julia.
  * Also checks that msolve_julia rejects the characteristics it does not
  * support. The seed is the one of the environment variable SEED, if any.
  * If a check fails, the exit code is 10 * k + s for the first case k which
@@ -13,7 +15,7 @@
  * 4  number or names of the variables;
  * 5  linear form;
  * 6  parametrization;
- * 8  real roots;
+ * 8  real roots, of msolve_julia or of msolve_julia_real_roots_param;
  * 7 and 9 are not used, so that 77 and 99 never mean skip or hard error. */
 
 #include "../../src/msolve/libmsolve.c"
@@ -111,12 +113,65 @@ static int poly_equals(const void *cfs, const int64_t pos, const int32_t len,
     return 1;
 }
 
+/* checks that msolve_julia_real_roots_param computes the nr_sols real roots
+ * returned by msolve_julia, given by sols_num and sols_den, from the
+ * parametrization over Q returned by msolve_julia, given by nvars, lens and
+ * cfs. last_var_added is 1 if the last variable was added for a linear form,
+ * 0 otherwise. */
+static int check_real_roots_param(const char *file, const int32_t nvars,
+        const int32_t *lens, mpz_t *cfs, const int32_t last_var_added,
+        const int32_t nr_sols, mpz_t *sols_num, const int32_t *sols_den)
+{
+    int ret = 0;
+
+    /* the coefficients are passed as pointers, as julia does */
+    int64_t nterms = 0;
+    for (int32_t i = 0; i < nvars + 1; ++i) {
+        nterms += lens[i];
+    }
+    mpz_t **cf_ptrs = malloc(nterms * sizeof(mpz_t *));
+    for (int64_t i = 0; i < nterms; ++i) {
+        cf_ptrs[i] = &cfs[i];
+    }
+
+    int32_t nr_roots = 0;
+    void *roots_num = NULL;
+    int32_t *roots_den = NULL;
+    const int32_t err = msolve_julia_real_roots_param(malloc, &nr_roots,
+            &roots_num, &roots_den, nvars, lens, cf_ptrs, last_var_added,
+            PRECISION, 1 /* nr_threads */, 0 /* info_level */);
+
+    /* number of coordinates of each root, without an added variable */
+    const int32_t nr_sol_vars = last_var_added ? nvars - 1 : nvars;
+
+    if (err != 0) {
+        ret = fail(file, 8, "msolve_julia_real_roots_param failed");
+    } else if (nr_roots != nr_sols) {
+        ret = fail(file, 8, "wrong number of real roots from the parametrization");
+    } else {
+        /* each coordinate has a lower and an upper bound */
+        const int64_t nbounds = 2 * (int64_t)nr_roots * nr_sol_vars;
+        for (int64_t k = 0; ret == 0 && k < nbounds; ++k) {
+            if (mpz_cmp(((mpz_t *)roots_num)[k], sols_num[k]) != 0
+                    || roots_den[k] != sols_den[k]) {
+                ret = fail(file, 8, "wrong real roots from the parametrization");
+            }
+        }
+    }
+
+    free_msolve_julia_real_roots(free, &roots_num, &roots_den, nr_roots,
+            nr_sol_vars);
+    free(cf_ptrs);
+
+    return ret;
+}
+
 static int check_param(const char *file)
 {
     int64_t field_char;
     int ret = 0;
 
-    /* core_msolve as msolve -P 2 -d 0 calls it, see main.c */
+    /* core_msolve as msolve -P 1 -d 0 calls it, see main.c */
     data_gens_ff_t *gens = read_gens(file, &field_char);
     gens->random_linear_form = malloc(sizeof(int32_t) * gens->nvars);
     gens->split_global = 1;
@@ -135,7 +190,7 @@ static int check_param(const char *file)
             1 /* nr_threads */, 0 /* info_level */, 17 /* initial_hts */,
             0 /* max_pairs */, 0 /* elim_block_len */, 0 /* update_ht */,
             0 /* generate_pbm */, 1 /* reduce_gb */, 0 /* print_gb */,
-            0 /* truncate_lifting */, 2 /* get_param */,
+            0 /* truncate_lifting */, 1 /* get_param */,
             2 /* genericity_handling */, 0 /* unstable_staircase */,
             0 /* saturate */, 0 /* colon */, 0 /* normal_form */,
             0 /* normal_form_matrix */, 0 /* is_gb */, 0 /* lift_matrix */,
@@ -158,7 +213,7 @@ static int check_param(const char *file)
             0 /* elim_block_len */, jgens->nvars, jgens->ngens,
             17 /* initial_hts */, 1 /* nr_threads */, 0 /* max_nr_pairs */,
             0 /* reset_ht */, 2 /* la_option */, 0 /* use_signatures */,
-            0 /* print_gb */, 2 /* get_param */,
+            0 /* print_gb */, 1 /* get_param */,
             2 /* genericity_handling */, PRECISION, 0 /* info_level */);
 
     if (mpz_param->dim < 0) {
@@ -211,7 +266,12 @@ static int check_param(const char *file)
             }
             pos += lens[i + 2];
         }
-        /* real roots over Q, isolating intervals: lower then upper bounds */
+        /* real roots over Q, isolating intervals: lower then upper bounds;
+         * all the inputs over Q below have real roots, without any there
+         * would be nothing to compare */
+        if (ret == 0 && field_char == 0 && nb_real_roots == 0) {
+            ret = fail(file, 8, "no real roots computed");
+        }
         if (ret == 0 && nr_sols != nb_real_roots) {
             ret = fail(file, 8, "wrong number of real roots");
         }
@@ -227,6 +287,12 @@ static int check_param(const char *file)
                 }
                 k += 2;
             }
+        }
+        /* msolve_julia returns a linear form if it added a variable */
+        if (ret == 0 && field_char == 0) {
+            ret = check_real_roots_param(file, nvars, lens, (mpz_t *)cfs,
+                    linear_form != NULL, nr_sols, (mpz_t *)sols_num,
+                    sols_den);
         }
     }
 
@@ -291,7 +357,7 @@ int main(void)
 {
     /* the cases k = 1, 2, ..., in this order */
     static const char *params[] = {
-        /* over Q */
+        /* over Q, all with real roots */
         "eco6-qq",
         "nonradical-shape-qq",
         /* a linear form with zero coefficients is added */

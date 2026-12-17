@@ -268,6 +268,8 @@ struct mat_t
                          * matrix does not own them */
     cf8_t **cf_8;       /* coefficients for finite fields (8 bit) */
     cf16_t **cf_16;     /* coefficients for finite fields (16 bit) */
+    cf16_t **dnp;       /* dense copies of new pivots, indexed as cf_16, only
+                         * during the probabilistic reduction */
     cf32_t **cf_32;     /* coefficients for finite fields (32 bit) */
     cf64_t **cf_64;     /* coefficients for finite fields (64 bit) */
     mpz_t **cf_qq;      /* coefficients for rationals */
@@ -282,6 +284,9 @@ struct mat_t
     len_t ncr;          /* number of right columns (in ABCD splicing) */
     len_t rbal;         /* length of reducer binary array */
     deg_t cd;           /* current degree */
+    double deadline;    /* the CPU time after which the linear algebra stops,
+                         * 0 for none */
+    int32_t work_stop;  /* 1 if the deadline is passed */
 };
 
 /* signature matrix stuff, stores information from previous and current step */
@@ -443,6 +448,37 @@ struct trace_t
 
 
 /* meta data stuff */
+/* rows kept between the rounds of F4: the row of the multiple of the basis
+ * element bi by the monomial em, its terms are positions in the hash table
+ * of the basis, which keeps them over the rounds, see symbolic_preprocessing() */
+typedef struct
+{
+    uint32_t *slot;     /* hash map, entry index + 1 or 0 */
+    uint64_t smask;     /* size of slot - 1 */
+    uint64_t *key;
+    hm_t **ids;         /* terms of the rows */
+    len_t *bi;
+    exp_t *em;          /* evl entries per row */
+    uint64_t nr;        /* number of rows */
+    uint64_t esz;       /* allocated rows */
+    uint64_t bytes;     /* memory used by the terms */
+    uint64_t hits;
+    uint64_t tries;
+    uint64_t wtries;    /* tries and hits at the last check of the hit rate */
+    uint64_t whits;
+    int off;            /* the hit rate is too low to keep rows */
+    int nbad;           /* the windows of tries in a row with a low hit rate */
+} rc_t;
+
+/* The rows kept between the rounds of F4 pay off from about this
+ * percentage of hits on: the hit rate is judged in windows of RC_WINDOW
+ * tries, and the rows are given up after RC_BAD_WINDOWS windows in a row
+ * below it. The tries of the first windows may all be new rows, while
+ * the later rounds use most of them again. */
+#define RC_WINDOW       100000
+#define RC_MIN_PERCENT  45
+#define RC_BAD_WINDOWS  2
+
 typedef struct md_t md_t;
 struct md_t
 {
@@ -543,6 +579,47 @@ struct md_t
     int32_t laopt;
     int32_t sig_f4;   /* 1 if the signature-based F4 is tried first */
     int32_t sig_legend; /* 1 if the legend of the rounds is printed already */
+    /* splitting of a degree with many pairs over GF(2), see
+     * select_spairs_by_minimal_degree(): the degree of the last split piece
+     * (0 if there is none), the number of its pairs, and the degree closed
+     * for further splitting */
+    int32_t split_deg;
+    int32_t split_sel;
+    int32_t split_closed;
+    int32_t split_pend;   /* the last round was a piece, its new elements
+                           * are not read yet */
+    int32_t split_cont;   /* the last piece asks for another one */
+    uint64_t **sg_keep;   /* the S-pairs of the elements a signature-based
+                           * run hands over which F4 still has to reduce:
+                           * bit b of row a, b < a, see sg_keep_pairs() */
+    len_t sg_nkeep;       /* number of rows of sg_keep */
+    /* the CPU time after which the run stops with the error 5, 0 for none,
+     * see core_f4() */
+    double run_deadline;
+    double round_base;    /* if > 0 a round may take at most this many
+                           * seconds of CPU time or the double of the time of
+                           * the run so far, see run_f4() */
+    int32_t deadline_hit;
+    /* over GF(2): an element is also redundant if the lead monomial of an
+     * earlier new element divides its own, see insert_and_update_spairs() */
+    int32_t crit_early;
+    rc_t *rc;             /* rows kept between rounds, NULL if none */
+    uint32_t *rdc_stamp;  /* per monomial of the basis hash table, the number of
+                           * basis elements when its reducer was found, plus
+                           * one, 0 if not found yet, see rdc_lookup() */
+    len_t *rdc_red;       /* the basis element of the reducer plus one, 0 if the
+                           * monomial has none */
+    hl_t rdc_sz;          /* size of the two */
+    /* variable masks of the lead monomials of the first vmn basis elements,
+     * see insert_and_update_spairs() */
+    uint64_t *vm;
+    len_t vmn;
+    /* the exponents of the variables of the same lead monomials in bytes,
+     * padded to a multiple of 64 bytes, and their total degrees; NULL if
+     * lev8_off: an exponent is too large or the order is not graded */
+    uint8_t *lev8;
+    deg_t *ltd;
+    int lev8_off;
     /* if not NULL, F4 is guided by a known reduced Groebner basis: its
      * ngref lead terms are in gref, gcov marks the ones divisible by the
      * lead term of an element of the basis of F4 among the first gchk

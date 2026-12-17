@@ -536,6 +536,9 @@ AC_CONFIG_LINKS([
  input_files/random8-gf2.ms:input_files/random8-gf2.ms
  output_files/random8-gf2.g2.res:output_files/random8-gf2.g2.res
  test/diff/diff_random8-gf2.sh:test/diff/diff_random8-gf2.sh
+ input_files/gf2-final-reduction.ms:input_files/gf2-final-reduction.ms
+ output_files/gf2-final-reduction.g2.res:output_files/gf2-final-reduction.g2.res
+ test/diff/diff_gf2-final-reduction.sh:test/diff/diff_gf2-final-reduction.sh
  input_files/realroot1.ms:input_files/realroot1.ms
  output_files/realroot1.p0.res:output_files/realroot1.p0.res
  output_files/realroot1.p128.res:output_files/realroot1.p128.res

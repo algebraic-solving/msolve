@@ -337,7 +337,7 @@ source files are provided.
   coefficients and finitely many complex solutions;
 \item compute Gr\"obner bases of polynomial systems with coefficients which are
   either rational numbers or in a prime field $\mathbb{Z}/p\mathbb{Z}$ with $p <
-  2^{52}$ or in one of the fields $\mathbb{F}_{16}$ and $\mathbb{F}_{256}$
+  2^{62}$ or in one of the fields $\mathbb{F}_{16}$ and $\mathbb{F}_{256}$
   (\verb+2^4+ resp.\ \verb+2^8+ in the second line of the input file, the
   field elements are written in hexadecimal notation as the byte
   representations of the elements of $\mathbb{F}_2[t]/(t^4+t+1)$ resp.\
@@ -748,7 +748,8 @@ The computed reduced Gr\"obner basis is the same as with F4.
 
 The signature-based F4 is only used for the grevlex order (not for
 elimination orders, option \verb+-e+, and not in the boolean ring) and for
-prime fields below $2^{31}$. Where it does not pay off it \emph{hands over}: the
+prime fields below $2^{62}$ (for characteristics of at least $2^{31}$ only where
+no trace is learned). Where it does not pay off it \emph{hands over}: the
 run is stopped and F4 starts again from the input generators. With
 \verb+-v 1+ \msolve prints the reason as \verb+signature-based F4 hands over to F4+
 followed by it, e.g.\ too many S-pairs of an update compared to the work done,
@@ -762,11 +763,13 @@ legend for the signature-based F4 and the F4 rounds after a hand-over: the colum
 of pending signatures. Details of each round are printed from \verb+-v 3+ on.
 
 \paragraph{Prime fields, $\mathbb{F}_{16}$ and $\mathbb{F}_{256}$.}
-Over prime fields below $2^{31}$ the signature-based F4 is used by default. Over
-$\mathbb{F}_{16}$ and $\mathbb{F}_{256}$ F4 is about as fast on average and much
-faster on some inputs, so the signature-based F4 is only run there with
-\verb+--signature-f4 1+ or \verb+2+. Over $\mathbb{F}_2$ and in the boolean ring
-it is not available.
+Over prime fields the signature-based F4 is used by default (for
+characteristics of at least $2^{31}$ only where no trace is learned). It is also
+used by default over $\mathbb{F}_{16}$ and $\mathbb{F}_{256}$, where it hands
+over to F4 with one more test: once at least $30000$ signatures are pending, it
+hands over if they are at least as many as the S-pairs F4 would have for the
+elements found so far. Over $\mathbb{F}_2$ and in the boolean ring it is not
+available.
 
 \paragraph{Over the rationals.}
 \msolve computes the Gr\"obner basis modulo primes: the computation at a first

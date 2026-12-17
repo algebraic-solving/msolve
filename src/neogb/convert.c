@@ -385,6 +385,146 @@ static void sort_columns_by_keys(
     free(t);
 }
 
+/* The words of the keys of sort_columns_by_wide_keys() */
+#define SK_MAXW 4
+
+/* DRL: sorts the columns by keys of up to SK_MAXW words of 64 bits, in the
+ * order of hcm_cmp with the known pivots first if split: the key of a column
+ * has a bit for the pivot, then its degree complemented, then the exponents
+ * from the last variable on, each in as many bits as the largest one needs.
+ * The fields do not cross the words, a word of the key is the sum of its
+ * fields, shifted, which is computed for all its variables at once. The keys
+ * hold the whole order of the columns, so the sort is a radix sort on them
+ * with digits of 16 bits for many columns, else of 8, where the passes with
+ * the same digit in all columns are skipped. Returns 0 if the columns are
+ * sorted, 1 if the keys need more than SK_MAXW words, then hcm is as it
+ * was. */
+static int sort_columns_by_wide_keys(
+        hi_t *hcm,
+        const len_t n,
+        ht_t *sht,
+        const int split
+        )
+{
+    len_t i, j, t;
+    const len_t evl = sht->evl;
+    exp_t orx[evl];
+    exp_t mxd = 0;
+    memset(orx, 0, (unsigned long)evl * sizeof(exp_t));
+    for (i = 0; i < n; ++i) {
+        const exp_t * const e = sht->ev[hcm[i]];
+#pragma omp simd
+        for (j = 0; j < evl; ++j) {
+            orx[j] |= e[j];
+        }
+        mxd = e[0] > mxd ? e[0] : mxd;
+    }
+    /* the bits of the fields: the largest exponent and the or of the
+     * exponents need the same number of bits */
+    unsigned w[evl];
+    for (j = 1; j < evl; ++j) {
+        w[j] = orx[j] == 0 ? 0 : 64 - (unsigned)__builtin_clzll((uint64_t)orx[j]);
+    }
+    const unsigned wd = mxd == 0 ? 0 : 64 - (unsigned)__builtin_clzll((uint64_t)mxd);
+    /* the fields from the most significant one: pivot, degree, variables
+     * evl-1, ..., 1, in the words from the first one on */
+    unsigned sh[evl];
+    len_t jlo[SK_MAXW], jhi[SK_MAXW];
+    unsigned used[SK_MAXW];
+    unsigned shp = 0, shd = 0;
+    memset(used, 0, sizeof(used));
+    for (t = 0; t < SK_MAXW; ++t) {
+        jlo[t] = 1;
+        jhi[t] = 0;
+    }
+    len_t nw = 0;
+    /* the pivot bit and the degree are in the first word */
+    used[0] = 1 + wd;
+    shp = 64 - 1;
+    shd = 64 - 1 - wd;
+    for (j = 1; j < evl; ++j) {
+        sh[j] = 0;
+    }
+    for (j = evl - 1; j > 0; --j) {
+        if (w[j] == 0) {
+            continue;
+        }
+        if (used[nw] + w[j] > 64) {
+            ++nw;
+            if (nw == SK_MAXW) {
+                return 1;
+            }
+        }
+        sh[j] = 64 - used[nw] - w[j];
+        used[nw] += w[j];
+        if (jhi[nw] < jlo[nw]) {
+            jhi[nw] = jlo[nw] = j;
+        } else {
+            jlo[nw] = j;
+        }
+    }
+    ++nw;
+    const len_t sz = nw + 1;
+    uint64_t *k = (uint64_t *)malloc((unsigned long)n * sz * sizeof(uint64_t));
+    uint64_t *u = (uint64_t *)malloc((unsigned long)n * sz * sizeof(uint64_t));
+    for (i = 0; i < n; ++i) {
+        const exp_t * const e = sht->ev[hcm[i]];
+        uint64_t * const r    = k + (unsigned long)i * sz;
+        for (t = 0; t < nw; ++t) {
+            uint64_t acc = 0;
+#pragma omp simd reduction(|:acc)
+            for (j = jlo[t]; j <= jhi[t]; ++j) {
+                acc |= (uint64_t)e[j] << sh[j];
+            }
+            r[t] = acc;
+        }
+        r[0] |= ((uint64_t)(split && sht->hd[hcm[i]].idx != 2) << shp)
+            | ((uint64_t)(mxd - e[0]) << shd);
+        r[nw] = hcm[i];
+    }
+    /* LSD radix sort, the least significant word and digit first */
+    const unsigned db = n >= 4096 ? 16 : 8;
+    const uint64_t dm = ((uint64_t)1 << db) - 1;
+    len_t *cnt = (len_t *)malloc(((unsigned long)1 << db) * sizeof(len_t) + sizeof(len_t));
+    for (t = nw; t-- > 0; ) {
+        unsigned sb;
+        for (sb = 64 - used[t]; sb < 64; sb += db) {
+            memset(cnt, 0, (((unsigned long)1 << db) + 1) * sizeof(len_t));
+            for (i = 0; i < n; ++i) {
+                cnt[((k[(unsigned long)i * sz + t] >> sb) & dm) + 1]++;
+            }
+            int same = 0;
+            for (j = 0; j <= dm; ++j) {
+                if (cnt[j+1] == n) {
+                    same = 1;
+                    break;
+                }
+            }
+            if (same) {
+                continue;
+            }
+            for (j = 0; j < dm; ++j) {
+                cnt[j+1] += cnt[j];
+            }
+            for (i = 0; i < n; ++i) {
+                const uint64_t * const r = k + (unsigned long)i * sz;
+                memcpy(u + (unsigned long)cnt[(r[t] >> sb) & dm]++ * sz, r,
+                        (unsigned long)sz * sizeof(uint64_t));
+            }
+            uint64_t *x = k;
+            k = u;
+            u = x;
+        }
+    }
+    free(cnt);
+    for (i = 0; i < n; ++i) {
+        hcm[i] = (hi_t)k[(unsigned long)i * sz + nw];
+    }
+    free(k);
+    free(u);
+    return 0;
+}
+
 static void sort_columns(
         hi_t *hcm,
         const len_t n,
@@ -394,10 +534,15 @@ static void sort_columns(
 {
     len_t i;
 
-    if (sht->ebl == 0 && sht->mo == 0 && !sht->boolean && n >= 4096
+    if (sht->ebl == 0 && sht->mo == 0 && !sht->boolean && n >= 128
             && (nthrds == 1 || n < 8192)) {
-        sort_columns_by_keys(hcm, n, sht, 1, hcm_cmp);
-        return;
+        if (sort_columns_by_wide_keys(hcm, n, sht, 1) == 0) {
+            return;
+        }
+        if (n >= 4096) {
+            sort_columns_by_keys(hcm, n, sht, 1, hcm_cmp);
+            return;
+        }
     }
     if (nthrds == 1 || n < 8192) {
         sort_r(hcm, (uint64_t)n, sizeof(hi_t), hcm_cmp, sht);

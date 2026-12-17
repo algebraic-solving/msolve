@@ -969,8 +969,8 @@ static void get_characteristic(FILE *fh, char * line, int max_line_size,
     }
     if(tmp_mod >= 0){
       *field_char = tmp_mod;
-      if(tmp_mod >= ((int64_t)1 << 52)){
-        fprintf(ERRSTREAM, "Warning: characteristic must be < 2^52\n");
+      if(tmp_mod >= ((int64_t)1 << 62)){
+        fprintf(ERRSTREAM, "Warning: characteristic must be < 2^62\n");
         free(vnames);
         free(line);
         fclose(fh);
@@ -1397,6 +1397,27 @@ static int duplicate_vnames(char **vnames, int32_t nvars) {
   return 0;
 }
 
+/* the size of a buffer holding each of the first two lines of the file
+ * (the variable names and the characteristic) with its terminating zero */
+static int first_lines_buffer_size(const char *fn){
+  FILE *fh = fopen(fn, "r");
+  if (fh == NULL) {
+    return 64;
+  }
+  char *line  = NULL;
+  size_t size = 0;
+  ssize_t len;
+  ssize_t max = 62;
+  for (int i = 0; i < 2 && (len = getline(&line, &size, fh)) != -1; ++i) {
+    if (len > max) {
+      max = len;
+    }
+  }
+  free(line);
+  fclose(fh);
+  return (int)max + 2;
+}
+
 //nr_gens is a pointer to the number of generators
 static inline void get_data_from_file(char *fn, int32_t *nr_vars,
                                       int64_t *field_char,
@@ -1409,7 +1430,7 @@ static inline void get_data_from_file(char *fn, int32_t *nr_vars,
   if (*nr_gens == -1)
     fprintf(ERRSTREAM,"Bad file format (generators).\n");
 
-  const int max_line_size  = 1073741824;
+  const int max_line_size  = first_lines_buffer_size(fn);
   char *line  = (char *)malloc((nelts_t)max_line_size * sizeof(char));
 
   FILE *fh  = fopen(fn,"r");

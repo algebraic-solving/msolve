@@ -180,6 +180,14 @@ static void allocate_reducer_bit_arrays(
     mat->rbal = mat->nrl;
     mat->rba  = (rba_t **)malloc((uint64_t)mat->rbal * sizeof(rba_t *));
     mat->rbb  = (rba_t *)calloc((uint64_t)mat->rbal * len + 1, sizeof(rba_t));
+    if (mat->rba == NULL || mat->rbb == NULL) {
+        fprintf(ERRSTREAM, "Not enough memory for the bit arrays of the reducers "
+                "used when learning the trace: %u rows to be reduced, %u "
+                "reducer rows, %llu bytes\n", (unsigned)mat->nrl,
+                (unsigned)mat->nru,
+                (unsigned long long)(((uint64_t)mat->rbal * len + 1) * sizeof(rba_t)));
+        exit(1);
+    }
     for (i = 0; i < mat->rbal; ++i) {
         mat->rba[i] = mat->rbb + (uint64_t)i * len;
     }

@@ -483,6 +483,116 @@ static void enlarge_hash_table(
     }
 }
 
+/* mask of the variables of the monomial with exponents e, the variable of
+ * index i, i.e. exponent e[i], gives bit (i-1) mod 64, the exponent at ebl
+ * is not a variable */
+static inline uint64_t exp_variable_mask(
+        const exp_t * const e,
+        const len_t evl,
+        const len_t ebl
+        )
+{
+    len_t i;
+    uint64_t m = 0;
+#if defined(__AVX512BW__) && !defined(EXP32)
+    for (i = 1; i < evl; i += 32) {
+        const len_t n = evl - i < 32 ? evl - i : 32;
+        __mmask32 lm  = n == 32 ? 0xFFFFFFFFu : ((1u << n) - 1);
+        if (ebl >= i && ebl < i + 32) {
+            lm &= ~(1u << (ebl - i));
+        }
+        const __mmask32 nz = _mm512_mask_test_epi16_mask(lm,
+                _mm512_maskz_loadu_epi16(lm, e + i),
+                _mm512_maskz_loadu_epi16(lm, e + i));
+        m |= (uint64_t)nz << ((i - 1) & 63);
+    }
+#else
+    i = 1;
+#if defined(__AVX2__) && !defined(EXP32)
+    /* eight exponents at a time: the lanes which are zero, packed to bytes */
+    const __m128i zv = _mm_setzero_si128();
+    for (; i + 8 <= evl; i += 8) {
+        const __m128i v = _mm_loadu_si128((const __m128i *)(e + i));
+        uint32_t bits = ~(uint32_t)_mm_movemask_epi8(_mm_packs_epi16(
+                    _mm_cmpeq_epi16(v, zv), zv)) & 0xFFu;
+        if (ebl >= i && ebl < i + 8) {
+            bits &= ~(1u << (ebl - i));
+        }
+        m |= (uint64_t)bits << ((i - 1) & 63);
+    }
+#elif defined(__aarch64__) && !defined(EXP32)
+    /* eight exponents at a time, the bit of each lane by the weights */
+    static const uint16_t wt[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+    const uint16x8_t w = vld1q_u16(wt);
+    for (; i + 8 <= evl; i += 8) {
+        const uint16x8_t v = vld1q_u16(e + i);
+        uint32_t bits = vaddvq_u16(vandq_u16(vtstq_u16(v, v), w));
+        if (ebl >= i && ebl < i + 8) {
+            bits &= ~(1u << (ebl - i));
+        }
+        m |= (uint64_t)bits << ((i - 1) & 63);
+    }
+#endif
+    for (; i < evl; ++i) {
+        if (e[i] != 0 && i != ebl) {
+            m |= (uint64_t)1 << ((i - 1) & 63);
+        }
+    }
+#endif
+    return m;
+}
+
+/* 1 if e[k] >= f[k] for all 0 <= k < evl */
+static inline int exp_is_multiple(
+        const exp_t * const e,
+        const exp_t * const f,
+        const len_t evl
+        )
+{
+    len_t k = 0;
+#if defined(__AVX512BW__) && !defined(EXP32)
+    for (; k + 32 <= evl; k += 32) {
+        if (_mm512_cmplt_epu16_mask(_mm512_loadu_si512((const void *)(e + k)),
+                    _mm512_loadu_si512((const void *)(f + k))) != 0) {
+            return 0;
+        }
+    }
+    if (k < evl) {
+        const __mmask32 lm = (1u << (evl - k)) - 1;
+        if (_mm512_mask_cmplt_epu16_mask(lm,
+                    _mm512_maskz_loadu_epi16(lm, e + k),
+                    _mm512_maskz_loadu_epi16(lm, f + k)) != 0) {
+            return 0;
+        }
+    }
+    return 1;
+#else
+#if defined(__AVX2__) && !defined(EXP32)
+    /* e[k] >= f[k] where the minimum of the two is f[k] */
+    for (; k + 16 <= evl; k += 16) {
+        const __m256i fv = _mm256_loadu_si256((const __m256i *)(f + k));
+        const __m256i mn = _mm256_min_epu16(
+                _mm256_loadu_si256((const __m256i *)(e + k)), fv);
+        if (_mm256_movemask_epi8(_mm256_cmpeq_epi16(mn, fv)) != -1) {
+            return 0;
+        }
+    }
+#elif defined(__aarch64__) && !defined(EXP32)
+    for (; k + 8 <= evl; k += 8) {
+        if (vmaxvq_u16(vcltq_u16(vld1q_u16(e + k), vld1q_u16(f + k))) != 0) {
+            return 0;
+        }
+    }
+#endif
+    for (; k < evl; ++k) {
+        if (e[k] < f[k]) {
+            return 0;
+        }
+    }
+    return 1;
+#endif
+}
+
 static inline sdm_t generate_short_divmask(
     const exp_t * const a,
     const ht_t *ht
@@ -496,7 +606,49 @@ static inline sdm_t generate_short_divmask(
   const len_t bpv         = ht->bpv;
 
   if (ndv > CHAR_BIT * sizeof(sdm_t)) {
-    for (i = 0; i < ndv; ++i) {
+#if defined(__AVX512BW__) && defined(__AVX512VL__) && !defined(EXP32)
+    if (ht->ebl == 0) {
+      /* the variables are the exponents a[1], ..., a[ndv] */
+      for (i = 0; i < ndv; i += 16) {
+        const len_t n   = ndv - i < 16 ? ndv - i : 16;
+        const __mmask16 lm  = (__mmask16)((1u << n) - 1);
+        const __m512i av  = _mm512_cvtepu16_epi32(
+                _mm256_maskz_loadu_epi16(lm, a + 1 + i));
+        const __m512i dmv = _mm512_maskz_loadu_epi32(lm, ht->dm + i);
+        res |= (int32_t)((uint32_t)_mm512_mask_cmpge_epu32_mask(lm, av, dmv)
+                << (i & 31));
+      }
+      return res;
+    }
+#endif
+    i = 0;
+#if defined(__AVX2__) && !defined(EXP32)
+    if (ht->ebl == 0) {
+      /* the variables are the exponents a[1], ..., a[ndv]: eight at a
+       * time, 8 divides 32 */
+      for (; i + 8 <= ndv; i += 8) {
+        const __m256i av = _mm256_cvtepu16_epi32(
+                _mm_loadu_si128((const __m128i *)(a + 1 + i)));
+        const __m256i dv8 = _mm256_loadu_si256((const __m256i *)(ht->dm + i));
+        const __m256i ge = _mm256_cmpeq_epi32(_mm256_max_epu32(av, dv8), av);
+        res |= (int32_t)((uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(ge))
+                << (i & 31));
+      }
+    }
+#elif defined(__aarch64__) && !defined(EXP32)
+    if (ht->ebl == 0) {
+      /* the variables are the exponents a[1], ..., a[ndv]: four at a
+       * time, the bits of the lanes by the weights, 4 divides 32 */
+      static const uint32_t wt[4] = {1, 2, 4, 8};
+      const uint32x4_t w = vld1q_u32(wt);
+      for (; i + 4 <= ndv; i += 4) {
+        const uint32x4_t av = vmovl_u16(vld1_u16(a + 1 + i));
+        const uint32x4_t c  = vcgeq_u32(av, vld1q_u32(ht->dm + i));
+        res |= (int32_t)(vaddvq_u32(vandq_u32(c, w)) << (i & 31));
+      }
+    }
+#endif
+    for (; i < ndv; ++i) {
       if ((sdm_t)a[dv[i]] >= ht->dm[i]) {
         res |= (uint32_t)(1u) << (i % (CHAR_BIT * sizeof(sdm_t)));
       }
@@ -1037,8 +1189,36 @@ static inline void clean_hash_table(
         ht_t *ht
     )
 {
-    memset(ht->hd, 0, ht->esz * sizeof(hd_t));
-    memset(ht->hmap, 0, ht->hsz * sizeof(hi_t));
+    const hl_t eld = ht->eld < ht->esz ? ht->eld : ht->esz;
+    /* few entries: clear their slots in the map one by one, found as in the
+     * lookups, instead of the whole map, the last one first as it may have
+     * been placed behind an earlier one. Where an entry is not found the
+     * map is cleared at all */
+    int all = 128 * eld >= ht->hsz;
+    if (!all) {
+        const hi_t mod = (hi_t)(ht->hsz - 1);
+        for (hl_t i = eld; i-- > 1 && !all; ) {
+            hi_t k = (hi_t)ht->hd[i].val;
+            hl_t j;
+            for (j = 0; j < ht->hsz; ++j) {
+                k = (hi_t)((k + j) & mod);
+                const hi_t hs = ht->hmap[k];
+                if (hs == 0) {
+                    all = 1;
+                    break;
+                }
+                if ((hs & mod) == i) {
+                    ht->hmap[k] = 0;
+                    break;
+                }
+            }
+            all = all || j == ht->hsz;
+        }
+    }
+    if (all) {
+        memset(ht->hmap, 0, ht->hsz * sizeof(hi_t));
+    }
+    memset(ht->hd, 0, eld * sizeof(hd_t));
 
     ht->eld  = 1;
     ht->bvl  = 0;
@@ -1789,6 +1969,9 @@ static void reset_hash_table(
       }
     }
     for (i = 0; i < pld; ++i) {
+        if (ps[i].lcm == 0) {
+            continue;
+        }
         e = oev[ps[i].lcm];
 #if PARALLEL_HASHING
         ps[i].lcm = check_insert_in_hash_table(e, 0, ht);

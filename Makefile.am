@@ -133,6 +133,7 @@ checkdiff       = \
 			  test/diff/diff_radical-shape-qq.sh \
 			  test/diff/diff_random6-gf256-int.sh \
 			  test/diff/diff_random8-gf2.sh \
+			  test/diff/diff_gf2-final-reduction.sh \
 			  test/diff/diff_realroot1.sh \
 			  test/diff/diff_realroot-extraction-exact-root.sh \
 			  test/diff/diff_reals-close-components.sh \

@@ -323,6 +323,79 @@ static len_t zz_equal_lcm_criterion(
     return nrm;
 }
 
+/* the splitting of a degree over GF(2) */
+#define GF2_SPLIT_LEAST 4096
+#define GF2_SPLIT_TAKE  512
+#define GFP_SPLIT_LEAST 2048
+
+/* order of the pairs of one degree for the partial selection: by lcm, the
+ * pairs of equal lcms by their generators */
+static int spair_cmp_select(
+        const void *a,
+        const void *b,
+        void *htp
+        )
+{
+    const spair_t *pa = (const spair_t *)a;
+    const spair_t *pb = (const spair_t *)b;
+    if (pa->lcm == pb->lcm) {
+        if (pa->gen2 != pb->gen2) {
+            return pa->gen2 < pb->gen2 ? -1 : 1;
+        }
+        return pa->gen1 < pb->gen1 ? -1 : pa->gen1 > pb->gen1;
+    }
+    return spair_cmp(a, b, htp);
+}
+
+/* moves the k-th least of the n pairs ps by spair_cmp_select() to the
+ * position k, the lesser ones in front of it and the greater ones behind */
+static void select_least_pairs(
+        spair_t *ps,
+        const len_t n,
+        const len_t k,
+        ht_t *bht
+        )
+{
+    len_t lo = 0, hi = n - 1;
+    while (lo < hi) {
+        const len_t mid = lo + (hi - lo) / 2;
+        spair_t a = ps[lo], b = ps[mid], c = ps[hi], pv;
+        if (spair_cmp_select(&a, &b, bht) < 0) {
+            pv = spair_cmp_select(&b, &c, bht) < 0 ? b
+                : (spair_cmp_select(&a, &c, bht) < 0 ? c : a);
+        } else {
+            pv = spair_cmp_select(&a, &c, bht) < 0 ? a
+                : (spair_cmp_select(&b, &c, bht) < 0 ? c : b);
+        }
+        len_t i = lo, j = hi;
+        while (i <= j) {
+            while (spair_cmp_select(ps + i, &pv, bht) < 0) {
+                i++;
+            }
+            while (spair_cmp_select(ps + j, &pv, bht) > 0) {
+                j--;
+            }
+            if (i <= j) {
+                spair_t t = ps[i];
+                ps[i]     = ps[j];
+                ps[j]     = t;
+                i++;
+                if (j == 0) {
+                    break;
+                }
+                j--;
+            }
+        }
+        if (k <= j) {
+            hi = j;
+        } else if (k >= i) {
+            lo = i;
+        } else {
+            break;
+        }
+    }
+}
+
 /* selection of spairs, at the moment only selection
 by minial degree of the spairs is supported
 
@@ -368,7 +441,25 @@ static int32_t select_spairs_by_minimal_degree(
             ps[j++]     = tmp;
         }
     }
-    sort_r(ps, (unsigned long)j, sizeof(spair_t), spair_cmp, bht);
+    /* the pairs are kept without their lcm in the hash table, it is made
+     * for the pairs selected */
+    for (i = 0, k = 0; i < j; ++i) {
+        k += ps[i].lcm == 0;
+    }
+    while (bht->esz - bht->eld < k) {
+        enlarge_hash_table(bht);
+    }
+    for (i = 0; i < j; ++i) {
+        if (ps[i].lcm == 0) {
+            ps[i].lcm = get_lcm(bs->hm[ps[i].gen1][OFFSET],
+                    bs->hm[ps[i].gen2][OFFSET], bht, bht);
+        }
+    }
+    /* with a guide the pairs are sorted now, else where the selection is
+     * smaller than the pairs of the degree only the least ones are */
+    if (md->glcm != NULL) {
+        sort_r(ps, (unsigned long)j, sizeof(spair_t), spair_cmp, bht);
+    }
 
     /* compute a truncated GB? Check maximal degree. */
     if (md->max_gb_degree < mdeg) {
@@ -443,15 +534,96 @@ static int32_t select_spairs_by_minimal_degree(
 
     /* if we stopped due to maximal selection size we still get the following
      * pairs of the same lcm in this matrix */
-    if (npd > md->mnsel) {
-        nps = md->mnsel;
+    len_t msel = (len_t)md->mnsel;
+    const int odd = (md->fc & (md->fc - 1)) != 0;
+    if (md->mnsel == 2147483647 && (md->fc == 2 || (odd
+            && md->trace_level == NO_TRACER && md->zz == 0
+            && md->ff_bits >= 8 && md->ff_bits <= 32)) && md->nev == 0
+            && bs->ht->mo == 0 && !bs->ht->boolean) {
+        const len_t least = odd ? GFP_SPLIT_LEAST : GF2_SPLIT_LEAST;
+        /* Over GF(2) a degree with more than GF2_SPLIT_LEAST pairs is
+         * reduced in pieces of the GF2_SPLIT_TAKE pairs of least lcms, the
+         * other pairs stay in the pair set, where the new elements may
+         * remove them before a later round takes them. The next piece is
+         * taken while the degree holds more than GF2_SPLIT_TAKE pairs and
+         * at least half of the pair set, and the last piece made new
+         * elements from less than half of its pairs (most rows of the
+         * degree would reduce to zero) or an element of lower degree (the
+         * pairs of its degree will remove most of the rest). Otherwise the
+         * rest is taken whole, and the degree is not split again. Only
+         * degrees of many pairs are split: where most pairs make new
+         * elements (more than 80% of the 3000 pairs of a round of
+         * bivium-114 do), the pieces lose the criteria between the new
+         * elements of one matrix and the pair set grows by a factor of 30. */
+        /* the new elements of the last piece, which the rounds of other
+         * degrees in between may have followed */
+        if (md->split_pend) {
+            int fell = 0;
+            const bl_t nn = md->np;
+            for (bl_t q = bs->ld - nn; q < bs->ld; ++q) {
+                if (bht->hd[bs->hm[q][OFFSET]].deg < md->split_deg) {
+                    fell = 1;
+                    break;
+                }
+            }
+            md->split_cont = (2 * (int32_t)nn < md->split_sel || fell)
+                && !odd;
+            md->split_pend = 0;
+        }
+        /* no pair of the degree split before is left */
+        if (md->split_deg != 0 && mdeg > md->split_deg) {
+            md->split_deg = 0;
+        }
+        int split = 0;
+        if (md->split_closed != mdeg) {
+            if (md->split_deg == mdeg) {
+                /* the degree is being split */
+                if (npd > GF2_SPLIT_TAKE && 2 * npd >= psl->ld
+                        && md->split_cont) {
+                    split = 1;
+                } else {
+                    md->split_closed = mdeg;
+                    md->split_deg    = 0;
+                }
+            } else if (md->split_deg == 0 && npd > least) {
+                split = 1;
+            }
+        }
+        if (split) {
+            msel           = GF2_SPLIT_TAKE;
+            md->split_deg  = mdeg;
+            md->split_pend = 1;
+        }
+    }
+    if (npd > msel) {
+        if (md->glcm == NULL) {
+            select_least_pairs(ps, npd, msel, bht);
+            /* the pairs of the lcm of the last one come next */
+            len_t t = msel + 1;
+            for (i = msel + 1; i < npd; ++i) {
+                if (ps[i].lcm == ps[msel].lcm) {
+                    spair_t tmp = ps[t];
+                    ps[t++]     = ps[i];
+                    ps[i]       = tmp;
+                }
+            }
+        }
+        nps = msel;
         lcm = ps[nps].lcm;
         while (nps < npd && ps[nps+1].lcm == lcm) {
             nps++;
         }
+        if (md->glcm == NULL) {
+            sort_r(ps, (unsigned long)nps, sizeof(spair_t),
+                    spair_cmp_select, bht);
+        }
     } else {
         nps = npd;
+        if (md->glcm == NULL) {
+            sort_r(ps, (unsigned long)npd, sizeof(spair_t), spair_cmp, bht);
+        }
     }
+    md->split_sel = (int32_t)nps;
     if (md->info_level > 1) {
         fprintf(VERBSTREAM, "%3d  %6d %7d", mdeg, nps, psl->ld);
         fflush(VERBSTREAM);
@@ -749,29 +921,15 @@ typedef struct
     sdm_t *sdm;         /* short divisor masks */
     uint64_t *vm;       /* masks of the variables, folded to 64 bits */
     len_t *pos;         /* positions of the lead monomials in bs->lm */
+    len_t *rend;        /* the end of the run of the entries of the same
+                         * length as the one of the entry */
     exp_t *ev;          /* exponent vectors of the lead monomials */
     len_t n;
     len_t evl;
     len_t ebl;
 } fr_red_idx_t;
 
-/* mask of the variables of the monomial with exponents e, the variable
- * of index i, i.e. exponent e[i], gives bit (i-1) mod 64 */
-static inline uint64_t fr_reducer_variable_mask(
-        const exp_t * const e,
-        const len_t evl,
-        const len_t ebl
-        )
-{
-    len_t i;
-    uint64_t m = 0;
-    for (i = 1; i < evl; ++i) {
-        if (e[i] != 0 && i != ebl) {
-            m |= (uint64_t)1 << ((i - 1) & 63);
-        }
-    }
-    return m;
-}
+#define fr_reducer_variable_mask exp_variable_mask
 
 typedef struct
 {
@@ -808,6 +966,7 @@ static void fr_initialize_reducer_index(
     ri->sdm = (sdm_t *)malloc((unsigned long)(n + 1) * sizeof(sdm_t));
     ri->vm  = (uint64_t *)malloc((unsigned long)(n + 1) * sizeof(uint64_t));
     ri->pos = (len_t *)malloc((unsigned long)(n + 1) * sizeof(len_t));
+    ri->rend = (len_t *)malloc((unsigned long)(n + 1) * sizeof(len_t));
     ri->ev  = (exp_t *)malloc((unsigned long)(n + 1) * evl * sizeof(exp_t));
     fr_red_key_t *k = (fr_red_key_t *)malloc((unsigned long)(n + 1) * sizeof(fr_red_key_t));
     for (i = 0; i < n; ++i) {
@@ -817,6 +976,9 @@ static void fr_initialize_reducer_index(
         k[i].pos = i;
     }
     qsort(k, (unsigned long)n, sizeof(fr_red_key_t), fr_red_key_cmp);
+    for (i = n; i > 0; --i) {
+        ri->rend[i-1] = i == n || k[i].len != k[i-1].len ? i : ri->rend[i];
+    }
     for (i = 0; i < n; ++i) {
         const exp_t * const e = bs->ht->ev[bs->hm[k[i].idx][OFFSET]];
         ri->pos[i] = k[i].pos;
@@ -835,10 +997,12 @@ static void fr_free_reducer_index(
     free(ri->sdm);
     free(ri->vm);
     free(ri->pos);
+    free(ri->rend);
     free(ri->ev);
     ri->sdm = NULL;
     ri->vm  = NULL;
     ri->pos = NULL;
+    ri->rend = NULL;
     ri->ev  = NULL;
     ri->n   = 0;
 }
@@ -866,6 +1030,39 @@ static inline uint64_t fr_reducer_candidates(
                 _mm256_loadu_si256((const __m256i *)(ri->sdm + l)), vs);
         bits |= (uint64_t)(a & c) << (l - l0);
     }
+#elif defined(__AVX2__)
+    /* eight entries at a time: the masks of the variables in two halves of
+     * four 64-bit lanes, the divisor masks in 32-bit lanes */
+    const __m256i vv = _mm256_set1_epi64x((long long)nv);
+    const __m256i vs = _mm256_set1_epi32((int)ns);
+    const __m256i z  = _mm256_setzero_si256();
+    for (; l + 8 <= l1; l += 8) {
+        const uint32_t a0 = (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(
+                    _mm256_cmpeq_epi64(_mm256_and_si256(_mm256_loadu_si256(
+                                (const __m256i *)(ri->vm + l)), vv), z)));
+        const uint32_t a1 = (uint32_t)_mm256_movemask_pd(_mm256_castsi256_pd(
+                    _mm256_cmpeq_epi64(_mm256_and_si256(_mm256_loadu_si256(
+                                (const __m256i *)(ri->vm + l + 4)), vv), z)));
+        const uint32_t c = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(
+                    _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_loadu_si256(
+                                (const __m256i *)(ri->sdm + l)), vs), z)));
+        bits |= (uint64_t)((a0 | (a1 << 4)) & c) << (l - l0);
+    }
+#elif defined(__aarch64__)
+    const uint64x2_t vv = vdupq_n_u64(nv);
+    const uint32x4_t vs = vdupq_n_u32(ns);
+    const uint64x2_t z2 = vdupq_n_u64(0);
+    const uint32x4_t z4 = vdupq_n_u32(0);
+    static const uint32_t wt[4] = {1, 2, 4, 8};
+    const uint32x4_t w  = vld1q_u32(wt);
+    for (; l + 4 <= l1; l += 4) {
+        const uint32x4_t a = vcombine_u32(
+                vmovn_u64(vceqq_u64(vandq_u64(vld1q_u64(ri->vm + l), vv), z2)),
+                vmovn_u64(vceqq_u64(vandq_u64(vld1q_u64(ri->vm + l + 2), vv), z2)));
+        const uint32x4_t c = vceqq_u32(
+                vandq_u32(vld1q_u32(ri->sdm + l), vs), z4);
+        bits |= (uint64_t)vaddvq_u32(vandq_u32(vandq_u32(a, c), w)) << (l - l0);
+    }
 #endif
     for (; l < l1; ++l) {
         bits |= (uint64_t)(((ri->vm[l] & nv) | (ri->sdm[l] & ns)) == 0)
@@ -884,7 +1081,7 @@ static len_t fr_search_reducer(
         const exp_t * const e
         )
 {
-    len_t l0, k;
+    len_t l0;
 
     const len_t n     = ri->n;
     const len_t evl   = ri->evl;
@@ -898,12 +1095,7 @@ static len_t fr_search_reducer(
             const len_t l = l0 + (len_t)__builtin_ctzll(bits);
             bits &= bits - 1;
             const exp_t * const f = ri->ev + (unsigned long)l * evl;
-            for (k = 0; k < evl; ++k) {
-                if (e[k] < f[k]) {
-                    break;
-                }
-            }
-            if (k == evl) {
+            if (exp_is_multiple(e, f, evl)) {
                 return ri->pos[l] + 1;
             }
         }
@@ -937,8 +1129,11 @@ static len_t fr_new_terms_of_multiple(
     const len_t len = b[LENGTH] < RED_TERMS ? b[LENGTH] + OFFSET
         : RED_TERMS + OFFSET;
     for (k = OFFSET + 1; k < len && n < bound; ++k) {
-        if (find_multiplied_in_hash_table(h + bht->hd[b[k]].val, em,
-                    bht->ev[b[k]], sht) == 0) {
+        const hi_t c = find_multiplied_in_hash_table(h + bht->hd[b[k]].val, em,
+                bht->ev[b[k]], sht);
+        /* if sht keeps its terms over the rounds, the terms which are no
+         * columns of the matrix yet are new, too */
+        if (c == 0 || (sht->cl != NULL && sht->hd[c].idx == 0)) {
             n++;
         }
     }
@@ -956,9 +1151,6 @@ static inline len_t fr_find_reducer(
         const ht_t * const sht
         )
 {
-    if (sht->cl != NULL) {
-        return fr_search_reducer(ri, sht->hd[m].sdm, sht->ev[m]);
-    }
     /* the divisors of the shortest length, up to FR_TIES of them; of
      * these the one whose multiple adds the fewest monomials new to the
      * matrix, ties to the newest one. Which of equally short reducers is
@@ -972,23 +1164,24 @@ static inline len_t fr_find_reducer(
     const uint64_t nv = ~fr_reducer_variable_mask(e, evl, ri->ebl);
     len_t cand[FR_TIES];
     len_t nc = 0, clen = 0;
-    for (l0 = 0; l0 < n && nc < FR_TIES; l0 += 64) {
+    /* the entries are sorted by the length of their elements: past the
+     * run of the length of the first divisor there is no tie */
+    len_t lim = n;
+    for (l0 = 0; l0 < lim && nc < FR_TIES; l0 += 64) {
         uint64_t bits = fr_reducer_candidates(ri, l0,
-                n - l0 < 64 ? n : l0 + 64, ns, nv);
+                lim - l0 < 64 ? lim : l0 + 64, ns, nv);
         while (bits != 0 && nc < FR_TIES) {
             const len_t l = l0 + (len_t)__builtin_ctzll(bits);
             bits &= bits - 1;
             const exp_t * const f = ri->ev + (unsigned long)l * evl;
-            for (k = 0; k < evl; ++k) {
-                if (e[k] < f[k]) {
-                    break;
-                }
-            }
-            if (k == evl) {
+            if (exp_is_multiple(e, f, evl)) {
                 const len_t len = bs->hm[bs->lmps[ri->pos[l]]][LENGTH];
                 if (nc > 0 && len != clen) {
-                    l0 = n;
+                    l0 = lim;
                     break;
+                }
+                if (nc == 0) {
+                    lim = ri->rend[l];
                 }
                 clen = len;
                 cand[nc++] = ri->pos[l];
@@ -1239,6 +1432,396 @@ static inline len_t find_reducer(
     return search_reducer(ri, sht->hd[m].sdm, sht->ev[m], bs);
 }
 
+/* the rows of the multiples of basis elements are the same in many
+ * rounds of F4. If the terms of the rows are kept in the hash table of the
+ * basis, rows already made are copied from a cache instead of looking up
+ * their terms in the hash table. */
+#define RC_MAX_BYTES (1ULL << 29)
+
+static inline uint64_t rc_key(
+        const len_t bi,
+        const exp_t * const em,
+        const len_t evl
+        )
+{
+    uint64_t h = 0x9E3779B97F4A7C15ULL * ((uint64_t)bi + 1);
+    for (len_t k = 0; k < evl; ++k) {
+        h = (h ^ em[k]) * 0x100000001B3ULL;
+        h ^= h >> 29;
+    }
+    return h;
+}
+
+/* returns the entry of the row of em * bs->hm[bi] or -1 */
+static inline int64_t rc_find(
+        const rc_t * const rc,
+        const uint64_t key,
+        const len_t bi,
+        const exp_t * const em,
+        const len_t evl
+        )
+{
+    uint64_t p = key & rc->smask;
+    while (rc->slot[p] != 0) {
+        const uint64_t e = rc->slot[p] - 1;
+        if (rc->key[e] == key && rc->bi[e] == bi
+                && memcmp(rc->em + e * evl, em, evl * sizeof(exp_t)) == 0) {
+            return (int64_t)e;
+        }
+        p = (p + 1) & rc->smask;
+    }
+    return -1;
+}
+
+static void rc_insert(
+        rc_t *rc,
+        const uint64_t key,
+        const len_t bi,
+        const exp_t * const em,
+        const len_t evl,
+        const hm_t * const row
+        )
+{
+    if (rc->bytes > RC_MAX_BYTES) {
+        return;
+    }
+    if (rc->nr == rc->esz) {
+        rc->esz *= 2;
+        rc->key = realloc(rc->key, rc->esz * sizeof(uint64_t));
+        rc->ids = realloc(rc->ids, rc->esz * sizeof(hm_t *));
+        rc->bi  = realloc(rc->bi, rc->esz * sizeof(len_t));
+        rc->em  = realloc(rc->em, rc->esz * evl * sizeof(exp_t));
+    }
+    if (2 * (rc->nr + 1) > rc->smask) {
+        const uint64_t ns = 2 * (rc->smask + 1);
+        free(rc->slot);
+        rc->slot  = calloc(ns, sizeof(uint32_t));
+        rc->smask = ns - 1;
+        for (uint64_t e = 0; e < rc->nr; ++e) {
+            uint64_t p = rc->key[e] & rc->smask;
+            while (rc->slot[p] != 0) {
+                p = (p + 1) & rc->smask;
+            }
+            rc->slot[p] = (uint32_t)(e + 1);
+        }
+    }
+    const uint64_t e = rc->nr++;
+    const len_t len  = row[LENGTH];
+    hm_t *ids = (hm_t *)malloc((unsigned long)len * sizeof(hm_t));
+    memcpy(ids, row + OFFSET, (unsigned long)len * sizeof(hm_t));
+    rc->bytes += (uint64_t)len * sizeof(hm_t);
+    rc->key[e] = key;
+    rc->ids[e] = ids;
+    rc->bi[e]  = bi;
+    memcpy(rc->em + e * evl, em, evl * sizeof(exp_t));
+    uint64_t p = key & rc->smask;
+    while (rc->slot[p] != 0) {
+        p = (p + 1) & rc->smask;
+    }
+    rc->slot[p] = (uint32_t)(e + 1);
+}
+
+/* as multiplied_polys_to_matrix_rows() for the multiples of the basis
+ * elements bi[i] if sht keeps its terms over the rounds */
+static void cached_multiplied_polys_to_matrix_rows(
+        md_t *md,
+        hm_t **rows,
+        const len_t nr,
+        const len_t * const bi,
+        val_t *hs,
+        exp_t *ems,
+        hm_t **polys,
+        ht_t *sht,
+        const ht_t * const bht
+        )
+{
+    len_t i, nm = 0;
+    const len_t evl = bht->evl;
+    if (md->rc == NULL) {
+        rc_t *rc  = (rc_t *)calloc(1, sizeof(rc_t));
+        rc->esz   = 1024;
+        rc->smask = 4095;
+        rc->slot  = (uint32_t *)calloc(rc->smask + 1, sizeof(uint32_t));
+        rc->key   = (uint64_t *)malloc(rc->esz * sizeof(uint64_t));
+        rc->ids   = (hm_t **)malloc(rc->esz * sizeof(hm_t *));
+        rc->bi    = (len_t *)malloc(rc->esz * sizeof(len_t));
+        rc->em    = (exp_t *)malloc(rc->esz * evl * sizeof(exp_t));
+        md->rc    = rc;
+    }
+    rc_t *rc = md->rc;
+    uint64_t *keys  = (uint64_t *)malloc((unsigned long)nr * sizeof(uint64_t));
+    len_t *miss     = (len_t *)malloc((unsigned long)nr * sizeof(len_t));
+    hm_t **hrows    = (hm_t **)malloc((unsigned long)nr * sizeof(hm_t *));
+    len_t nh = 0;
+    for (i = 0; i < nr; ++i) {
+        keys[i] = rc_key(bi[i], ems + (unsigned long)i * evl, evl);
+        const int64_t e = rc_find(rc, keys[i], bi[i],
+                ems + (unsigned long)i * evl, evl);
+        rc->tries++;
+        if (e < 0) {
+            miss[nm++] = i;
+            continue;
+        }
+        rc->hits++;
+        const hm_t *poly = polys[i];
+        hm_t *row = (hm_t *)malloc((unsigned long)(poly[LENGTH] + OFFSET)
+                * sizeof(hm_t));
+        row[COEFFS]  = poly[COEFFS];
+        row[PRELOOP] = poly[PRELOOP];
+        row[LENGTH]  = poly[LENGTH];
+        memcpy(row + OFFSET, rc->ids[e], (unsigned long)poly[LENGTH]
+                * sizeof(hm_t));
+        rows[i]      = row;
+        hrows[nh++]  = row;
+    }
+    add_matrix_columns(sht, hrows, nh);
+    free(hrows);
+    if (nm > 0) {
+        hm_t **mrows  = (hm_t **)malloc((unsigned long)nm * sizeof(hm_t *));
+        val_t *mhs    = (val_t *)malloc((unsigned long)nm * sizeof(val_t));
+        exp_t *mems   = (exp_t *)malloc((unsigned long)nm * evl * sizeof(exp_t));
+        hm_t **mpolys = (hm_t **)malloc((unsigned long)nm * sizeof(hm_t *));
+        for (i = 0; i < nm; ++i) {
+            mhs[i] = hs[miss[i]];
+            memcpy(mems + (unsigned long)i * evl,
+                    ems + (unsigned long)miss[i] * evl, evl * sizeof(exp_t));
+            mpolys[i] = polys[miss[i]];
+        }
+        multiplied_polys_to_matrix_rows(mrows, nm, mhs, mems, mpolys, sht,
+                bht, md->nthrds);
+        for (i = 0; i < nm; ++i) {
+            rows[miss[i]] = mrows[i];
+            rc_insert(rc, keys[miss[i]], bi[miss[i]],
+                    ems + (unsigned long)miss[i] * evl, evl, mrows[i]);
+        }
+        free(mrows);
+        free(mhs);
+        free(mems);
+        free(mpolys);
+    }
+    free(keys);
+    free(miss);
+}
+
+/* rows shorter than this are not kept, see sig_cached_multiplied_polys() */
+#define RC_SIG_MIN_LEN 64
+
+/* as multiplied_polys_to_matrix_rows() for the signature-based rounds.
+ * Their symbolic hash table sht is emptied after each round, so the rows are
+ * kept with the terms in cht, a hash table which keeps its terms over the
+ * rounds. map[c] is the position in sht of the term c of cht in this round,
+ * 0 if it is not in sht yet, so a row of the cache is copied through map
+ * without looking up its terms in sht. map has to be zeroed in each round, it
+ * grows with cht */
+static void sig_cached_multiplied_polys(
+        md_t *md,
+        hm_t **rows,
+        const len_t nr,
+        const len_t * const bi,
+        val_t *hs,
+        exp_t *ems,
+        hm_t **polys,
+        ht_t *sht,
+        const ht_t * const bht,
+        ht_t *cht,
+        hi_t **map,
+        hl_t *msz
+        )
+{
+    len_t i;
+    const len_t evl = bht->evl;
+    if (md->rc == NULL) {
+        rc_t *rc  = (rc_t *)calloc(1, sizeof(rc_t));
+        rc->esz   = 1024;
+        rc->smask = 4095;
+        rc->slot  = (uint32_t *)calloc(rc->smask + 1, sizeof(uint32_t));
+        rc->key   = (uint64_t *)malloc(rc->esz * sizeof(uint64_t));
+        rc->ids   = (hm_t **)malloc(rc->esz * sizeof(hm_t *));
+        rc->bi    = (len_t *)malloc(rc->esz * sizeof(len_t));
+        rc->em    = (exp_t *)malloc(rc->esz * evl * sizeof(exp_t));
+        md->rc    = rc;
+    }
+    rc_t *rc = md->rc;
+    /* the rows made in the last 1000 tries are hit less than 4 of 10 times:
+     * the terms are not kept any more, looking them up in cht and copying
+     * them costs more than it saves */
+    if (rc->tries - rc->wtries >= 1000) {
+        rc->off = rc->off || (rc->tries >= 3000
+                && 10 * (rc->hits - rc->whits) < 4 * (rc->tries - rc->wtries));
+        rc->wtries = rc->tries;
+        rc->whits  = rc->hits;
+    }
+    /* rows made in cht (miss) or in sht directly */
+    len_t *miss     = (len_t *)malloc((unsigned long)nr * sizeof(len_t));
+    len_t *direct   = (len_t *)malloc((unsigned long)nr * sizeof(len_t));
+    uint64_t *keys  = (uint64_t *)malloc((unsigned long)nr * sizeof(uint64_t));
+    /* the terms in cht of the rows made, NULL for the direct ones */
+    const hm_t **src = (const hm_t **)calloc((unsigned long)nr, sizeof(hm_t *));
+    len_t nm = 0, nd = 0;
+    for (i = 0; i < nr; ++i) {
+        const exp_t * const em = ems + (unsigned long)i * evl;
+        if (polys[i][LENGTH] < RC_SIG_MIN_LEN || rc->bytes > RC_MAX_BYTES
+                || rc->off) {
+            direct[nd++] = i;
+            continue;
+        }
+        keys[i] = rc_key(bi[i], em, evl);
+        const int64_t e = rc_find(rc, keys[i], bi[i], em, evl);
+        rc->tries++;
+        if (e < 0) {
+            miss[nm++] = i;
+        } else {
+            rc->hits++;
+            src[i] = rc->ids[e];
+        }
+    }
+    hm_t **mrows = NULL;
+    if (nm > 0) {
+        mrows         = (hm_t **)malloc((unsigned long)nm * sizeof(hm_t *));
+        val_t *mhs    = (val_t *)malloc((unsigned long)nm * sizeof(val_t));
+        exp_t *mems   = (exp_t *)malloc((unsigned long)nm * evl * sizeof(exp_t));
+        hm_t **mpolys = (hm_t **)malloc((unsigned long)nm * sizeof(hm_t *));
+        for (i = 0; i < nm; ++i) {
+            mhs[i] = hs[miss[i]];
+            memcpy(mems + (unsigned long)i * evl,
+                    ems + (unsigned long)miss[i] * evl, evl * sizeof(exp_t));
+            mpolys[i] = polys[miss[i]];
+        }
+        multiplied_polys_to_matrix_rows(mrows, nm, mhs, mems, mpolys, cht,
+                bht, md->nthrds);
+        for (i = 0; i < nm; ++i) {
+            const uint64_t nr0 = rc->nr;
+            rc_insert(rc, keys[miss[i]], bi[miss[i]],
+                    ems + (unsigned long)miss[i] * evl, evl, mrows[i]);
+            /* the cache may be full, then the row made is used and freed */
+            src[miss[i]] = rc->nr > nr0 ? rc->ids[nr0] : mrows[i] + OFFSET;
+        }
+        free(mhs);
+        free(mems);
+        free(mpolys);
+    }
+    if (*msz < cht->eld) {
+        const hl_t nsz = 2 * cht->eld;
+        *map = (hi_t *)realloc(*map, (unsigned long)nsz * sizeof(hi_t));
+        memset(*map + *msz, 0, (unsigned long)(nsz - *msz) * sizeof(hi_t));
+        *msz = nsz;
+    }
+    hi_t *mp = *map;
+    for (i = 0; i < nr; ++i) {
+        if (src[i] == NULL) {
+            continue;
+        }
+        const hm_t *poly = polys[i];
+        const len_t len  = poly[LENGTH];
+        hm_t *row = (hm_t *)malloc((unsigned long)(len + OFFSET)
+                * sizeof(hm_t));
+        row[COEFFS]  = poly[COEFFS];
+        row[PRELOOP] = poly[PRELOOP];
+        row[LENGTH]  = len;
+        const hm_t * const ids = src[i];
+        for (len_t l = 0; l < len; ++l) {
+            hi_t c = mp[ids[l]];
+            if (c == 0) {
+                if (sht->eld >= sht->esz) {
+                    enlarge_hash_table(sht);
+                }
+                c = insert_in_hash_table(cht->ev[ids[l]], sht);
+                mp[ids[l]] = c;
+            }
+            row[OFFSET + l] = c;
+        }
+        rows[i] = row;
+    }
+    for (i = 0; i < nm; ++i) {
+        free(mrows[i]);
+    }
+    free(mrows);
+    free(keys);
+    free(src);
+    free(miss);
+    if (nd > 0) {
+        hm_t **drows  = (hm_t **)malloc((unsigned long)nd * sizeof(hm_t *));
+        val_t *dhs    = (val_t *)malloc((unsigned long)nd * sizeof(val_t));
+        exp_t *dems   = (exp_t *)malloc((unsigned long)nd * evl * sizeof(exp_t));
+        hm_t **dpolys = (hm_t **)malloc((unsigned long)nd * sizeof(hm_t *));
+        for (i = 0; i < nd; ++i) {
+            dhs[i] = hs[direct[i]];
+            memcpy(dems + (unsigned long)i * evl,
+                    ems + (unsigned long)direct[i] * evl, evl * sizeof(exp_t));
+            dpolys[i] = polys[direct[i]];
+        }
+        multiplied_polys_to_matrix_rows(drows, nd, dhs, dems, dpolys, sht, bht,
+                md->nthrds);
+        for (i = 0; i < nd; ++i) {
+            rows[direct[i]] = drows[i];
+        }
+        free(drows);
+        free(dhs);
+        free(dems);
+        free(dpolys);
+    }
+    free(direct);
+}
+
+
+/* The reducer of a monomial found in an earlier round, if the hash table of
+ * the basis keeps the monomials over the rounds (sht == bht): it stays
+ * the one of the search unless its element is redundant by now or an
+ * element made since divides the monomial and is not longer, the elements
+ * made since are the last ones in bs->lmps. Returns the position of the
+ * reducer in bs->lm plus 1, 0 if there is none, and -1 if the search has
+ * to be done again. posof[e] is that position plus 1 of the element e. */
+static inline int64_t rdc_lookup(
+        const bs_t * const bs,
+        const md_t * const md,
+        const hm_t m,
+        const ht_t * const sht,
+        const len_t * const posof
+        )
+{
+    if (m >= md->rdc_sz || md->rdc_stamp[m] == 0) {
+        return -1;
+    }
+    const len_t stamp = md->rdc_stamp[m] - 1;
+    const len_t ent   = md->rdc_red[m];
+    len_t clen        = (len_t)-1;
+    int64_t ret       = 0;
+    if (ent != 0) {
+        if (posof[ent-1] == 0) {
+            return -1;
+        }
+        ret  = posof[ent-1];
+        clen = bs->hm[ent-1][LENGTH];
+    }
+    /* the first of the elements made since */
+    len_t lo = 0, hi = bs->lml;
+    while (lo < hi) {
+        const len_t mid = lo + (hi - lo) / 2;
+        if (bs->lmps[mid] < stamp) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo == bs->lml) {
+        return ret;
+    }
+    const sdm_t ns = ~sht->hd[m].sdm;
+    const exp_t * const e = sht->ev[m];
+    const len_t evl = bs->ht->evl;
+    for (len_t i = lo; i < bs->lml; ++i) {
+        if (bs->lm[i] & ns) {
+            continue;
+        }
+        const hm_t * const b = bs->hm[bs->lmps[i]];
+        if (b[LENGTH] <= clen
+                && exp_is_multiple(e, bs->ht->ev[b[OFFSET]], evl)) {
+            return -1;
+        }
+    }
+    return ret;
+}
+
 static void symbolic_preprocessing(
         mat_t *mat,
         bs_t *bs,
@@ -1303,6 +1886,25 @@ static void symbolic_preprocessing(
         fr_initialize_reducer_index(&fri, bs);
     }
 
+    /* the reducers of the monomials found in earlier rounds */
+    const int use_rdc = md->zz == 0 && sht == bht && sht->cl != NULL
+        && md->trace_level == NO_TRACER && !md->in_final_reduction_step;
+    len_t *posof = NULL;
+    if (use_rdc) {
+        if (md->rdc_sz < sht->esz + 1) {
+            const hl_t ns = sht->esz + 1;
+            md->rdc_stamp = (uint32_t *)realloc(md->rdc_stamp, (unsigned long)ns * sizeof(uint32_t));
+            md->rdc_red   = (len_t *)realloc(md->rdc_red, (unsigned long)ns * sizeof(len_t));
+            memset(md->rdc_stamp + md->rdc_sz, 0, (unsigned long)(ns - md->rdc_sz) * sizeof(uint32_t));
+            memset(md->rdc_red + md->rdc_sz, 0, (unsigned long)(ns - md->rdc_sz) * sizeof(len_t));
+            md->rdc_sz = ns;
+        }
+        posof = (len_t *)calloc((unsigned long)bs->ld + 1, sizeof(len_t));
+        for (len_t q = 0; q < bs->lml; ++q) {
+            posof[bs->lmps[q]] = q + 1;
+        }
+    }
+
     hl_t lo = ncl ? 0 : 1;
     while (lo < (ncl ? sht->cld : sht->eld)) {
         const hl_t hi = ncl ? sht->cld : sht->eld;
@@ -1319,7 +1921,7 @@ static void symbolic_preprocessing(
             /* the columns of the lcms have idx 2 */
             for (i = lo; i < hi; ++i) {
                 const hi_t m = sht->cl[i];
-                if (sht->hd[m].idx != 2) {
+                if (sht->hd[m].idx == 1) {
                     mat->nc++;
                     cols[nc++] = m;
                 }
@@ -1333,11 +1935,48 @@ static void symbolic_preprocessing(
                 }
             }
         }
+        if (md->run_deadline != 0 && cputime() > md->run_deadline) {
+            md->deadline_hit = 1;
+            break;
+        }
+        int hit = 0;
 #pragma omp parallel for num_threads(md->nthrds) \
         private(j) schedule(dynamic, 32) if (md->nthrds > 1 && nc > 64)
         for (j = 0; j < nc; ++j) {
+            if (md->run_deadline != 0) {
+                /* the run is given up past its deadline */
+                if (__atomic_load_n(&hit, __ATOMIC_RELAXED)) {
+                    red[j] = 0;
+                    continue;
+                }
+                if ((j & 255) == 0 && cputime() > md->run_deadline) {
+                    __atomic_store_n(&hit, 1, __ATOMIC_RELAXED);
+                    red[j] = 0;
+                    continue;
+                }
+            }
+            if (use_rdc) {
+                const int64_t r = rdc_lookup(bs, md, cols[j], sht, posof);
+                if (r >= 0) {
+                    red[j] = (len_t)r;
+                    continue;
+                }
+            }
             red[j]  = md->zz != 0 ? find_reducer(bs, &ri, cols[j], sht)
                 : fr_find_reducer(bs, &fri, cols[j], sht);
+        }
+        if (use_rdc && !hit) {
+            /* the reducers are checked against all elements made so far */
+            for (j = 0; j < nc; ++j) {
+                if (cols[j] < md->rdc_sz) {
+                    md->rdc_stamp[cols[j]] = (uint32_t)bs->ld + 1;
+                    md->rdc_red[cols[j]]   = red[j] == 0 ? 0 : bs->lmps[red[j]-1] + 1;
+                }
+            }
+        }
+        if (hit) {
+            md->deadline_hit = 1;
+            break;
         }
         len_t nr = 0;
         for (j = 0; j < nc; ++j) {
@@ -1385,12 +2024,28 @@ static void symbolic_preprocessing(
 #endif
             }
         }
-        multiplied_polys_to_matrix_rows(mat->rr + nrr, nr, hs, ems, polys,
-                sht, bht, md->nthrds);
+        if (md->run_deadline != 0 && cputime() > md->run_deadline) {
+            /* the wave is not built */
+            md->deadline_hit = 1;
+            break;
+        }
+        if (sht->cl != NULL && md->zz == 0 && !md->in_final_reduction_step
+                && md->trace_level == NO_TRACER && !bht->boolean) {
+            cached_multiplied_polys_to_matrix_rows(md, mat->rr + nrr, nr, red,
+                    hs, ems, polys, sht, bht);
+        } else {
+            multiplied_polys_to_matrix_rows(mat->rr + nrr, nr, hs, ems, polys,
+                    sht, bht, md->nthrds);
+        }
         if (md->zz != 0) {
             for (j = 0; j < nr; ++j) {
                 mat->rr[nrr+j][BINDEX]  = red[j];
             }
+        }
+        if (md->run_deadline != 0 && cputime() > md->run_deadline) {
+            md->deadline_hit = 1;
+            nrr += nr;
+            break;
         }
         if (md->trace_level == LEARN_TRACER) {
             for (j = 0; j < nr; ++j) {
@@ -1407,6 +2062,7 @@ static void symbolic_preprocessing(
     } else {
         fr_free_reducer_index(&fri);
     }
+    free(posof);
     free(cols);
     free(red);
     free(polys);

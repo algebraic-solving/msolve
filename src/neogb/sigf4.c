@@ -724,17 +724,41 @@ static inline int sg_is_syzygy(
     return 0;
 }
 
-/* sg_is_syzygy() without reordering the syzygies, for several threads */
+/* the syzygy signatures of each index that divided last in a thread,
+ * see sg_is_syzygy_ro() */
+#define SG_HITS 4
+
+/* sg_is_syzygy() without reordering the syzygies, for several threads.
+ * hit holds, for each index, the SG_HITS syzygies that divided last in
+ * the calling thread, the latest first: they are tried first, as
+ * sg_is_syzygy() tries the one that divided last and moves those that
+ * divide often to the front */
 static inline int sg_is_syzygy_ro(
         const sg_t * const sg,
         const len_t ix,
-        const uint64_t * const w
+        const uint64_t * const w,
+        len_t *hit
         )
 {
-    len_t i;
+    len_t i, c;
     const len_t nw  = sg->nw;
     const sg_syz_t * const s = sg->syz + ix;
+    if (s->ld == 0) {
+        return 0;
+    }
     const uint64_t nm = ~sg_mask(w, sg->bht->nv);
+    len_t * const hc = hit + (unsigned long)ix * SG_HITS;
+    for (c = 0; c < SG_HITS; ++c) {
+        const len_t h = hc[c] < s->ld ? hc[c] : 0;
+        if (!(s->m[h] & nm)
+                && sg_divides_packed(s->w + (unsigned long)h * nw, w, nw)) {
+            if (c > 0) {
+                hc[c]     = hc[c - 1];
+                hc[c - 1] = h;
+            }
+            return 1;
+        }
+    }
     len_t i0;
     for (i0 = 0; i0 < s->ld; i0 += 64) {
         uint64_t bits = sg_mask_pass(s->m + i0, s->ld - i0 < 64 ? s->ld - i0 : 64, nm);
@@ -742,6 +766,10 @@ static inline int sg_is_syzygy_ro(
             i = i0 + (len_t)__builtin_ctzll(bits);
             bits &= bits - 1;
             if (sg_divides_packed(s->w + (unsigned long)i * nw, w, nw)) {
+                for (c = SG_HITS - 1; c > 0; --c) {
+                    hc[c] = hc[c - 1];
+                }
+                hc[0] = i;
                 return 1;
             }
         }
@@ -1138,22 +1166,34 @@ static void sg_new_pairs_par(
     int8_t *cop  = (int8_t *)malloc((unsigned long)n * sizeof(int8_t));
     len_t *pix   = (len_t *)malloc((unsigned long)n * sizeof(len_t));
     uint64_t *pw = (uint64_t *)malloc((unsigned long)n * nw * sizeof(uint64_t));
-#pragma omp parallel for num_threads(sg->nthrds) schedule(dynamic, 256)
-    for (i = 0; i < n; ++i) {
-        uint64_t *sm = pw + (unsigned long)i * nw;
-        len_t ix;
-        int coprime;
-        if (sg_base_divisor_eliminates(sg, n, i, high, bd, v)) {
-            cls[i] = 0;
-        } else if (!sg_pair_signature(sg, n, i, &ix, sm, &coprime)) {
-            cls[i] = 1;
-        } else if (sg_is_syzygy_ro(sg, ix, sm)) {
-            cls[i] = 2;
-        } else {
-            cls[i] = 3;
-            cop[i] = (int8_t)coprime;
-            pix[i] = ix;
+#pragma omp parallel num_threads(sg->nthrds)
+    {
+        /* the syzygies that divided last in this thread, starting from
+         * the one of each index that divided last before */
+        len_t *hit = (len_t *)calloc((unsigned long)sg->ng * SG_HITS,
+                sizeof(len_t));
+        len_t k;
+        for (k = 0; k < sg->ng; ++k) {
+            hit[(unsigned long)k * SG_HITS] = sg->syzhit[k];
         }
+#pragma omp for schedule(dynamic, 256)
+        for (i = 0; i < n; ++i) {
+            uint64_t *sm = pw + (unsigned long)i * nw;
+            len_t ix;
+            int coprime;
+            if (sg_base_divisor_eliminates(sg, n, i, high, bd, v)) {
+                cls[i] = 0;
+            } else if (!sg_pair_signature(sg, n, i, &ix, sm, &coprime)) {
+                cls[i] = 1;
+            } else if (sg_is_syzygy_ro(sg, ix, sm, hit)) {
+                cls[i] = 2;
+            } else {
+                cls[i] = 3;
+                cop[i] = (int8_t)coprime;
+                pix[i] = ix;
+            }
+        }
+        free(hit);
     }
     /* the Koszul syzygy signatures entered here, by index */
     len_t nk = 0;

@@ -54,6 +54,12 @@
 /* the estimated cost of the calls to LLL is kept below LLL_WIT_BUDGET
    percent of the estimated cost of the primes used */
 #define LLL_WIT_BUDGET 10
+/* at most this number of calls to LLL for the witnesses of the next
+   polynomials follow a success with the same primes, see ratrecon_gb (8
+   keeps the gains of henrion7 with 8 threads, while Katsura systems, whose
+   polynomials are lifted early by LLL without saving primes, call LLL
+   little more than with one call per attempt) */
+#define LLL_WIT_CHAIN 8
 /* bits kept below the guessed denominator in the lattices of
    lll_common_den */
 #define LLL_TRUNC_SLACK 64
@@ -173,6 +179,9 @@ typedef struct{
   int *nlwit; /* number of LLL witnesses of each polynomial */
   int nthreads; /* number of threads for the CRT of the coefficients */
   int batch; /* number of primes of a batch, computed in parallel */
+  int par; /* number of primes computed at once: one per thread (or per
+              group of local threads), also in passes, where a thread
+              computes the GB_PASS_PRIMES primes of a pass together */
   int32_t lll_next; /* number of primes of the next LLL attempt */
   int32_t lll_fnext; /* same for the full lifting (see lll_full_block) */
   int32_t lll_ntries; /* number of calls to LLL */
@@ -252,6 +261,7 @@ static inline void data_lift_init(data_lift_t dl,
   dl->nlwit = calloc(npol, sizeof(int));
   dl->nthreads = 1;
   dl->batch = 1;
+  dl->par = 1;
   dl->lll_next = LLL_WIT_START;
   dl->lll_fnext = LLL_WIT_START;
   dl->lll_ntries = 0;
@@ -1531,7 +1541,7 @@ static int lll_common_den(gb_modpoly_t modgbs, data_lift_t dl, int32_t i,
 static inline double lll_guess_cost(const int k, const double bits);
 static inline int32_t lll_next_attempt(const int32_t nprimes,
                                        const double cost, const double pcost,
-                                       const int nthreads);
+                                       const int par);
 
 /*
   Coefficients of the k-th polynomial whose rational reconstruction failed
@@ -1576,7 +1586,7 @@ static int lll_full_block(gb_modpoly_t modgbs, data_lift_t dl, int32_t k,
   }
   int ok = lll_common_den(modgbs, dl, k, w, kk, np, mod_p, dl->tmp, d, num);
   dl->lll_fnext = ok ? (int32_t)np
-    : lll_next_attempt(np, cost, pcost, dl->batch);
+    : lll_next_attempt(np, cost, pcost, dl->par);
   if(ok){
     mpz_mul(dl->tmp, dl->tmp, d);
     set_recdata_guess(rd1, mod_p, dl->tmp);
@@ -2471,17 +2481,20 @@ static inline double lll_prime_cost(const md_t *st){
    the attempt to the cost of a prime), and trying again after a growth of
    g percent of the number of primes loses up to g * nprimes primes when
    LLL succeeds, hence the growth is about sqrt(2 A / nprimes), at least
-   LLL_WIT_GROWTH percent. With nthreads threads, the trace is applied to
-   nthreads primes at once while LLL runs on one thread: in elapsed time,
-   an attempt then costs nthreads times more primes. It only depends on the
-   trace, on the number of primes and on the number of threads, so that the
-   number of primes used is reproducible for a given number of threads. */
+   LLL_WIT_GROWTH percent. With par primes computed at once (one per
+   thread, see data_lift_t), LLL runs on one thread while the others wait:
+   in elapsed time, an attempt then costs par times more primes. The batch
+   is not the right factor in passes, where each thread computes
+   GB_PASS_PRIMES primes together in about the time of GB_PASS_PRIMES
+   primes (see GB_PASS_PCOST). It only depends on the trace, on the number
+   of primes and on the number of threads, so that the number of primes
+   used is reproducible for a given number of threads. */
 static inline int32_t lll_next_attempt(const int32_t nprimes,
                                        const double cost, const double pcost,
-                                       const int nthreads){
+                                       const int par){
   double g = LLL_WIT_GROWTH / 100.0;
   if(pcost > 0){
-    const double A = MAX(1, nthreads) * cost / pcost;
+    const double A = MAX(1, par) * cost / pcost;
     g = MAX(g, sqrt(2 * A / nprimes));
   }
   return MAX(nprimes + 1, (int32_t)(nprimes * (1 + g)));
@@ -2503,12 +2516,16 @@ static inline int32_t lll_next_attempt(const int32_t nprimes,
    verif_lifted_rational_wcoef and verif_lifted_basis), so that its
    checks do not need another batch. Most attempts fail, and they are made
    by a single thread while the others wait. */
+static inline int32_t witness_attempt_period(const data_lift_t dl){
+  return dl->batch <= WIT_BATCH_MIN ? dl->rr : MAX(dl->rr, dl->batch);
+}
+
 static inline int witness_attempt_due(const gb_modpoly_t modgbs,
                                       const data_lift_t dl){
   if(dl->batch <= WIT_BATCH_MIN){
     return modgbs->nprimes % dl->rr == 0;
   }
-  const int64_t period = MAX(dl->rr, dl->batch);
+  const int64_t period = witness_attempt_period(dl);
   return (dl->nall + WIT_BATCH_SLACK) % period == 0
     && (int32_t)modgbs->nprimes >= dl->rr_next;
 }
@@ -2522,11 +2539,12 @@ static inline double rr_attempt_cost(const double bits){
 }
 
 /* number of primes of the next attempt of reconstructing the witnesses,
-   with batches of nthreads primes, after an attempt with nprimes primes
+   with batches of primes, after an attempt with nprimes primes
    which reconstructed none: the polynomials are reconstructed in a few
    attempts (by groups of polynomials with coefficients of about the same
    size), the frontier polynomial failing in between. As for LLL (see
-   lll_next_attempt), an attempt costs about A primes of elapsed time, and
+   lll_next_attempt), an attempt costs about A primes of elapsed time with
+   par primes computed at once, and
    the next one is made after a growth of about sqrt(2 A / nprimes) of the
    number of primes. Delaying the attempts costs primes only for the last
    group of polynomials, but the cost of a prime (F4) does not include the
@@ -2537,11 +2555,11 @@ static inline double rr_attempt_cost(const double bits){
 
 static inline int32_t rr_next_attempt(const int32_t nprimes,
                                       const double cost, const double pcost,
-                                      const int nthreads){
+                                      const int par){
   if(pcost <= 0){
     return 0;
   }
-  const double A = MAX(1, nthreads) * cost / pcost;
+  const double A = MAX(1, par) * cost / pcost;
   const double g = MIN(RR_MAX_GROWTH / 100.0, sqrt(2 * A / nprimes));
   return (int32_t)(nprimes * (1 + g));
 }
@@ -2600,6 +2618,8 @@ static void ratrecon_gb(gb_modpoly_t modgbs, data_lift_t dl,
   st = realtime();
   if(witness_attempt_due(modgbs, dl)){
     int progress = 0;
+    int lll_found = 0; /* LLL found a polynomial with these primes */
+    int lll_chain = 0; /* calls of LLL after a success with these primes */
     for(int32_t i = dl->lstart; i < dl->lend; i++){
       if(modgbs->modpolys[i]->len==0){
           dl->check1[i]++;
@@ -2655,8 +2675,30 @@ static void ratrecon_gb(gb_modpoly_t modgbs, data_lift_t dl,
             b = lll_witnesses(modgbs, dl, i, mod_p, one, LLL_WIT_K1);
             mpz_clear(one);
           }
-          dl->lll_next = b ? (int32_t)modgbs->nprimes + 1
-            : lll_next_attempt(modgbs->nprimes, lcost, pcost, dl->batch);
+          /* after a success, LLL may be tried on the next polynomials
+             with the same primes when the attempts are spaced (passes,
+             threads, or many primes): otherwise, a polynomial which needs
+             LLL would wait for the next attempt after each one which needs
+             it too. When the attempts are made at each prime, the next
+             prime is awaited: trying LLL on the next polynomials then
+             costs much LLL for at most one prime per polynomial. A
+             failure right after a success does not delay the next
+             attempt, which is then made with the next primes, as without
+             this try. At most LLL_WIT_CHAIN calls follow a success with
+             the same primes. */
+          if(lll_found){
+            lll_chain++;
+          }
+          if(b){
+            lll_found = 1;
+            dl->lll_next = (int32_t)modgbs->nprimes
+              + (witness_attempt_period(dl) > 1 && lll_chain < LLL_WIT_CHAIN
+                 ? 0 : 1);
+          }
+          else{
+            dl->lll_next = lll_found ? (int32_t)modgbs->nprimes + 1
+              : lll_next_attempt(modgbs->nprimes, lcost, pcost, dl->par);
+          }
         }
         if(!b){
           dl->check1[i] = 0;
@@ -2672,7 +2714,7 @@ static void ratrecon_gb(gb_modpoly_t modgbs, data_lift_t dl,
       dl->rr_next = progress ? 0
         : rr_next_attempt(modgbs->nprimes,
                           rr_attempt_cost(mpz_sizeinbase(mod_p, 2)),
-                          pcost, dl->batch);
+                          pcost, dl->par);
     }
   }
   *st_rrec += realtime()-st;
@@ -2796,6 +2838,12 @@ static void *gb_apply_worker(void *p){
    for the rest of the lifting, which grows a little with the number of
    primes (passes need about 1.7 times as many primes as 52 bit ones) */
 #define GB_PASS_GAIN 0.85
+/* in passes, a prime costs about this share of a single application of
+   the trace (0.42 to 0.5 on bruno, zimmermann, chandra-13 and henrion7):
+   the cost of a prime estimated from the trace (see lll_prime_cost) is
+   multiplied by it for the schedules of the attempts of reconstruction
+   and for the budget of LLL, which are measured in primes */
+#define GB_PASS_PCOST 0.5
 
 /* a random prime of pbits bits */
 static uint64_t gb_random_prime(const int pbits){
@@ -3062,6 +3110,7 @@ restart:
     }
     const int nb = nthreads / lthrds;
     dlift->batch = nb;
+    dlift->par = nb;
     /* Passes at GB_PASS_PRIMES primes of 31 bits per thread, see
        GB_PASS_PRIMES, are taken after a trial pass following the batch
        GB_PASS_TRIAL_BATCH of single primes; a batch then holds
@@ -3466,7 +3515,7 @@ restart:
       if(!bad){
         ratrecon_gb((*modgbsp), dlift, msd->mod_p, msd->prod_p, recdata1, recdata2,
                     nthrds/* st->nthrds */, &st_crt, &st_rrec, &st_wit,
-                    lll_prime_cost(st));
+                    lll_prime_cost(st) * (passes ? GB_PASS_PCOST : 1.0));
       }
       /* the period depends only on the number of primes (not on timings)
          so that the number of primes used is reproducible */

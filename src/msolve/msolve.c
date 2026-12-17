@@ -8329,13 +8329,18 @@ static void set_mpz_upoly_from_julia(mpz_upoly_t p, mpz_t **in,
  * i < nr_vars - 1 and x_{nr_vars-1} = t. w has to be square-free and
  * coprime with d.
  *
+ * last_var_added tells whether the last variable x_{nr_vars-1} was added by
+ * msolve for a linear form (not 0), i.e. whether msolve_julia returned a
+ * linear form, or is a variable of the input system (0). The coordinate of
+ * an added variable is not returned, as in msolve_julia.
+ *
  * Only the real roots are isolated, to the precision msolve_julia uses for
  * the same value of precision. The *n_real_sols points are returned as in
- * msolve_julia, with nr_vars coordinates each, in the order of the
- * variables of the parametrization: a variable which msolve added for a
- * linear form is the last one and its coordinate is kept. The coordinate j
- * of the point i lies in the interval
- * [num[k] / 2^den[k], num[k+1] / 2^den[k+1]], k = 2 * (i * nr_vars + j),
+ * msolve_julia, with n coordinates each, where n = nr_vars - 1 if the last
+ * variable was added and n = nr_vars otherwise, in the order of the
+ * variables of the parametrization. The coordinate j of the point i lies in
+ * the interval [num[k] / 2^den[k], num[k+1] / 2^den[k+1]],
+ * k = 2 * (i * n + j),
  * where num and den are the arrays stored in *real_sols_num (mpz_t) and
  * *real_sols_den, which are allocated with mallocp, or NULL if there are no
  * real roots. They are freed by free_msolve_julia_real_roots.
@@ -8350,6 +8355,7 @@ int32_t msolve_julia_real_roots_param(
         const int32_t nr_vars,
         const int32_t *lens,
         const void *cfs,
+        const int32_t last_var_added,
         const int32_t precision,
         const int32_t nr_threads,
         const int32_t info_level
@@ -8362,6 +8368,9 @@ int32_t msolve_julia_real_roots_param(
   if (nr_vars < 1 || lens == NULL || lens[0] < 0 || lens[1] < 0) {
     return -1;
   }
+  /* number of coordinates returned for each root */
+  const int32_t nr_sol_vars = last_var_added ? nr_vars - 1 : nr_vars;
+  
   int64_t nterms = (int64_t)lens[0] + lens[1];
   for (int32_t i = 0; i < nr_vars - 1; ++i) {
     if (lens[i + 2] < 1) {
@@ -8417,12 +8426,12 @@ int32_t msolve_julia_real_roots_param(
                                         info_level, NULL);
 
   if (nb > 0) {
-    const int64_t len = 2 * (int64_t)nb * nr_vars;
+    const int64_t len = 2 * (int64_t)nb * nr_sol_vars;
     mpz_t *num = (*mallocp)(len * sizeof(mpz_t));
     int32_t *den = (*mallocp)(len * sizeof(int32_t));
     int64_t ctr = 0;
     for (long i = 0; i < nb; ++i) {
-      for (int32_t j = 0; j < nr_vars; ++j) {
+      for (int32_t j = 0; j < nr_sol_vars; ++j) {
         mpz_init_set(num[ctr], pts[i]->coords[j]->val_do);
         den[ctr++] = pts[i]->coords[j]->k_do;
         mpz_init_set(num[ctr], pts[i]->coords[j]->val_up);
@@ -8446,19 +8455,19 @@ int32_t msolve_julia_real_roots_param(
 }
 
 /* Frees what msolve_julia_real_roots_param stored in *real_sols_num and
- * *real_sols_den for nr_sols points with nr_vars coordinates each; the
- * pointers themselves belong to julia. */
+ * *real_sols_den for nr_sols points with nr_sol_vars coordinates each, an
+ * added variable is not counted; the pointers themselves belong to julia. */
 void free_msolve_julia_real_roots(
         void (*freep) (void *),
         void **real_sols_num,
         int32_t **real_sols_den,
         const int64_t nr_sols,
-        const int64_t nr_vars
+        const int64_t nr_sol_vars
         )
 {
   mpz_t *num = *real_sols_num;
   if (num != NULL) {
-    const int64_t len = 2 * nr_sols * nr_vars;
+    const int64_t len = 2 * nr_sols * nr_sol_vars;
     for (int64_t i = 0; i < len; ++i) {
       mpz_clear(num[i]);
     }

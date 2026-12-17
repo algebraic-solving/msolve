@@ -225,6 +225,9 @@ int32_t msolve_julia_real_roots_param(
         const int32_t nr_vars,
         const int32_t *lens,
         const void *cfs,
+        const int32_t last_var_added, /* 1: the last variable was added for
+                                       * a linear form, its coordinate is
+                                       * not returned; 0: it was not */
         const int32_t precision,
         const int32_t nr_threads,
         const int32_t info_level
@@ -235,7 +238,7 @@ void free_msolve_julia_real_roots(
         void **real_sols_num,
         int32_t **real_sols_den,
         const int64_t nr_sols,
-        const int64_t nr_vars
+        const int64_t nr_sol_vars /* not including an added variable */
         );
 
 int64_t export_groebner_qq(

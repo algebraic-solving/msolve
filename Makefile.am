@@ -7,7 +7,7 @@ LDADD 		= src/neogb/libneogb.la src/fglm/libfglm.la src/usolve/libusolve.la
 bin_PROGRAMS	= msolve
 msolve_SOURCES 	= src/msolve/main.c
 
-ctests          = \
+check_PROGRAMS  = \
 			  neogb_io \
 			  neogb_f4_52_bit \
 			  neogb_shoup_64 \
@@ -18,16 +18,13 @@ ctests          = \
 			  fglm_build_matrixn_nonradical-shape-31 \
 			  fglm_build_matrixn_nonradical-radicalshape-31 \
 			  line_endings_support \
-			  hensel_lifting
+			  hensel_lifting \
+			  julia_param \
+			  julia_zz
 
 if REQUIRE_OPENMP
-ctests += openmp_threads
+check_PROGRAMS += openmp_threads
 endif
-
-# julia_param and julia_zz are not tests by themselves, they are run by
-# diff_julia-param.sh and diff_julia-zz.sh
-check_PROGRAMS  = $(ctests) julia_param julia_zz
-
 openmp_threads_SOURCES = test/openmp_threads.c
 openmp_threads_LDADD =
 
@@ -89,8 +86,6 @@ checkdiff       = \
 			  test/diff/diff_issue-230.sh \
 			  test/diff/diff_issue-230-squared.sh \
 			  test/diff/diff_issue-310-bivariate.sh \
-			  test/diff/diff_julia-param.sh \
-			  test/diff/diff_julia-zz.sh \
 			  test/diff/diff_kat6-31.sh \
 			  test/diff/diff_kat6-32.sh \
 			  test/diff/diff_kat6-52.sh \
@@ -173,7 +168,7 @@ hensel_lifting_SOURCES = test/msolve/hensel_lifting.c
 julia_param_SOURCES = test/msolve/julia_param.c
 julia_zz_SOURCES = test/msolve/julia_zz.c
 
-TESTS = $(ctests) $(checkdiff)
+TESTS = $(check_PROGRAMS) $(checkdiff)
 
 pkgconfigdir = $(libdir)/pkgconfig
 pkgconfig_DATA = msolve.pc

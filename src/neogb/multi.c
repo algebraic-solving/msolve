@@ -76,7 +76,11 @@ static inline uint64_t ml_mod(
 
 /* multiplies the coefficients of all active lanes of the row by the
  * inverse of their first coefficient; a lane whose first coefficient is
- * zero is dropped */
+ * zero is dropped. The products are reduced by Shoup's method: with
+ * w = floor(inv 2^32 / p), for a < 2^32 the remainder
+ * a inv - floor(a w / 2^32) p lies in [0, 2p), and 2p < 2^32 as the
+ * primes are below 2^31, so it is computed modulo 2^32. The other lanes
+ * keep their coefficients. */
 static void ml_normalize(
         ml_t *ml,
         uint32_t *cf,
@@ -84,7 +88,12 @@ static void ml_normalize(
         )
 {
     len_t j, l;
+    uint32_t inv[ML], w[ML], p[ML], keep[ML];
     for (l = 0; l < ML; ++l) {
+        inv[l]  = 1;
+        w[l]    = 0;
+        p[l]    = 1;
+        keep[l] = 0;
         if (!(ml->act >> l & 1)) {
             continue;
         }
@@ -92,10 +101,19 @@ static void ml_normalize(
             ml->act &= ~((uint32_t)1 << l);
             continue;
         }
-        const uint64_t inv = mod_p_inverse_32((int64_t)cf[l], (int64_t)ml->p[l]);
-        for (j = 0; j < len; ++j) {
-            cf[(unsigned long)j*ML + l] = (uint32_t)
-                (((uint64_t)cf[(unsigned long)j*ML + l] * inv) % ml->p[l]);
+        inv[l]  = mod_p_inverse_32((int64_t)cf[l], (int64_t)ml->p[l]);
+        w[l]    = (uint32_t)(((uint64_t)inv[l] << 32) / ml->p[l]);
+        p[l]    = (uint32_t)ml->p[l];
+        keep[l] = UINT32_MAX;
+    }
+    for (j = 0; j < len; ++j) {
+        uint32_t * const c = cf + (unsigned long)j * ML;
+        for (l = 0; l < ML; ++l) {
+            const uint32_t a = c[l];
+            const uint32_t q = (uint32_t)(((uint64_t)a * w[l]) >> 32);
+            uint32_t r       = a * inv[l] - q * p[l];
+            r = r >= p[l] ? r - p[l] : r;
+            c[l] = (r & keep[l]) | (a & ~keep[l]);
         }
     }
 }

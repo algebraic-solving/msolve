@@ -1332,6 +1332,175 @@ static void record_final_reduction(
     tr->fin  = 1;
 }
 
+/* increasing lead monomials */
+static int final_lead_cmp(
+        const void *a,
+        const void *b,
+        void *htp
+        )
+{
+    const hm_t * const x = *(hm_t * const *)a;
+    const hm_t * const y = *(hm_t * const *)b;
+    return monomial_cmp(x[OFFSET], y[OFFSET], (const ht_t *)htp);
+}
+
+/* 1 if the final reduction of an application of the trace has nothing to
+ * reduce: its matrix has no reducer rows and no term of a minimal basis
+ * element but its lead term is the lead term of another one. Then the
+ * reduced basis is the minimal basis made monic, see
+ * skip_final_reduction(). The check is made for each prime: the supports
+ * of the basis elements may differ from those when the trace was
+ * learned. As long as the matrix of the final reduction has to be stored
+ * in the trace for the applications at several primes at once, see
+ * generate_matrix_from_trace(), it is not skipped. */
+static int final_reduction_is_trivial(
+        const bs_t * const bs,
+        const md_t * const md
+        )
+{
+    len_t i, j;
+
+    const trace_t * const tr = md->tr;
+    const td_t * const td    = tr->td + tr->ltd;
+    const ht_t * const bht   = bs->ht;
+
+    if (md->ff_bits == 0 || md->zz != 0 || bs->cf_qq != NULL
+            || td->rld != 0) {
+        return 0;
+    }
+    if (md->tcok != NULL && md->tcoff == 0 && __atomic_load_n(
+                tr->tc + tr->ltd, __ATOMIC_ACQUIRE) == NULL) {
+        return 0;
+    }
+    const len_t nr = td->tld / 2;
+    for (i = 0; i < nr; ++i) {
+        if (bht->hd[td->tri[2*i+1]].deg != 0) {
+            return 0;
+        }
+    }
+    /* the lead terms, by their positions in bht */
+    uint64_t *lead = (uint64_t *)calloc((unsigned long)bht->eld / 64 + 1,
+            sizeof(uint64_t));
+    for (i = 0; i < nr; ++i) {
+        const hm_t h = bs->hm[td->tri[2*i]][OFFSET];
+        lead[h / 64] |= (uint64_t)1 << (h % 64);
+    }
+    int triv = 1;
+    for (i = 0; i < nr && triv; ++i) {
+        const hm_t * const b = bs->hm[td->tri[2*i]] + OFFSET;
+        const len_t len      = bs->hm[td->tri[2*i]][LENGTH];
+        for (j = 1; j < len; ++j) {
+            if (lead[b[j] / 64] >> (b[j] % 64) & 1) {
+                triv = 0;
+                break;
+            }
+        }
+    }
+    free(lead);
+    return triv;
+}
+
+/* the reduced basis when the final reduction is trivial, see
+ * final_reduction_is_trivial(): the minimal basis elements made monic, by
+ * increasing lead monomials as the linear algebra leaves them, and the
+ * other elements are freed */
+static void skip_final_reduction(
+        bs_t *bs,
+        md_t *md
+        )
+{
+    len_t i, j;
+
+    const td_t * const td = md->tr->td + md->tr->ltd;
+    ht_t *bht             = bs->ht;
+    const len_t nr        = td->tld / 2;
+
+    hm_t **rows = (hm_t **)malloc((unsigned long)(nr + 1) * sizeof(hm_t *));
+    void **cfs  = (void **)malloc((unsigned long)(nr + 1) * sizeof(void *));
+    for (i = 0; i < nr; ++i) {
+        rows[i] = bs->hm[td->tri[2*i]];
+        bs->hm[td->tri[2*i]] = NULL;
+    }
+    sort_r(rows, (unsigned long)nr, sizeof(hm_t *), final_lead_cmp, bht);
+    /* the coefficients are taken over, the elements left are freed */
+    for (i = 0; i < nr; ++i) {
+        const len_t ci = rows[i][COEFFS];
+        switch (md->ff_bits) {
+            case 8:
+                cfs[i] = bs->cf_8[ci];
+                bs->cf_8[ci] = NULL;
+                break;
+            case 16:
+                cfs[i] = bs->cf_16[ci];
+                bs->cf_16[ci] = NULL;
+                break;
+            case 64:
+                cfs[i] = bs->cf_64[ci];
+                bs->cf_64[ci] = NULL;
+                break;
+            default:
+                cfs[i] = bs->cf_32[ci];
+                bs->cf_32[ci] = NULL;
+                break;
+        }
+    }
+    free_basis_elements(bs);
+
+    for (i = 0; i < nr; ++i) {
+        hm_t *row       = rows[i];
+        const len_t os  = row[PRELOOP];
+        const len_t len = row[LENGTH];
+        switch (md->ff_bits) {
+            case 8:
+                if (((cf8_t *)cfs[i])[0] != 1) {
+                    normalize_sparse_matrix_row_ff_8(cfs[i], os, len, md->fc);
+                }
+                bs->cf_8[i] = cfs[i];
+                break;
+            case 16:
+                if (((cf16_t *)cfs[i])[0] != 1) {
+                    normalize_sparse_matrix_row_ff_16(cfs[i], os, len, md->fc);
+                }
+                bs->cf_16[i] = cfs[i];
+                break;
+            case 64:
+                if (((cf64_t *)cfs[i])[0] != 1) {
+                    normalize_sparse_matrix_row_ff_64(cfs[i], os, len, md->fc);
+                }
+                bs->cf_64[i] = cfs[i];
+                break;
+            default:
+                if (((cf32_t *)cfs[i])[0] != 1) {
+                    normalize_sparse_matrix_row_ff_32(cfs[i], os, len, md->fc);
+                }
+                bs->cf_32[i] = cfs[i];
+                break;
+        }
+        /* the degree as convert_sparse_matrix_rows_to_basis_elements()
+         * sets it in the final reduction */
+        deg_t deg = bht->hd[row[OFFSET]].deg;
+        if (md->nev > 0) {
+            for (j = 1; j < len; ++j) {
+                if (deg < bht->hd[row[OFFSET+j]].deg) {
+                    deg = bht->hd[row[OFFSET+j]].deg;
+                }
+            }
+        }
+        if (bht->hd[row[OFFSET]].deg == 0) {
+            bs->constant = 1;
+        }
+        row[COEFFS] = i;
+        row[DEG]    = deg;
+        bs->hm[i]   = row;
+        bs->lmps[i] = i;
+        bs->lm[i]   = bht->hd[row[OFFSET]].sdm;
+    }
+    bs->ld = bs->lml = nr;
+    md->np = nr;
+    free(rows);
+    free(cfs);
+}
+
 static void reduce_final_basis(
         bs_t *bs,
         mat_t *mat,
@@ -1360,6 +1529,17 @@ static void reduce_final_basis(
         const int traced = md->trace_level == APPLY_TRACER
             && md->tr->fin && md->trace_rd == md->tr->ltd;
         md->tc_state = 0;
+        if (traced && final_reduction_is_trivial(bs, md)) {
+            if (md->info_level > 1) {
+                fprintf(VERBSTREAM, "reduce final basis (nothing to reduce)");
+                fflush(VERBSTREAM);
+            }
+            skip_final_reduction(bs, md);
+            md->in_final_reduction_step = 0;
+            print_round_timings(VERBSTREAM, md, rt, ct);
+            print_round_information_footer(VERBSTREAM, md);
+            return;
+        }
         if (traced) {
             generate_matrix_from_trace(mat, bs, md);
         } else {

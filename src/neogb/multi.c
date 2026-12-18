@@ -89,6 +89,15 @@ static void ml_normalize(
 {
     len_t j, l;
     uint32_t inv[ML], w[ML], p[ML], keep[ML];
+    /* monic in all active lanes already, as the reduced elements are */
+    for (l = 0; l < ML; ++l) {
+        if ((ml->act >> l & 1) && cf[l] != 1) {
+            break;
+        }
+    }
+    if (l == ML) {
+        return;
+    }
     for (l = 0; l < ML; ++l) {
         inv[l]  = 1;
         w[l]    = 0;
@@ -461,6 +470,134 @@ static len_t ml_reduce_row(
     return nr;
 }
 
+/* makes the remainder of nr terms, columns rc and coefficients rv (ML per
+ * term), a new pivot: the lanes without its lead term are the ones of bad
+ * primes and are dropped, the others are made monic. The row of the pivot
+ * goes to piv[] and pcf[] at its lead column and to np[], npc[] at *nnp.
+ * Returns 0 if no lane is left. */
+static int ml_new_pivot(
+        ml_t *ml,
+        const hm_t * const rc,
+        const uint32_t * const rv,
+        const len_t nr,
+        hm_t **piv,
+        uint32_t **pcf,
+        hm_t **np,
+        uint32_t **npc,
+        len_t *nnp
+        )
+{
+    len_t l;
+
+    if (nr == 0) {
+        /* reduces to zero in all lanes: no good prime */
+        return 0;
+    }
+    for (l = 0; l < ML; ++l) {
+        if ((ml->act >> l & 1) && rv[l] == 0) {
+            ml->act &= ~((uint32_t)1 << l);
+        }
+    }
+    if (ml->act == 0) {
+        return 0;
+    }
+    hm_t *row = (hm_t *)malloc((unsigned long)(nr + OFFSET) * sizeof(hm_t));
+    row[LENGTH]  = nr;
+    row[PRELOOP] = nr % UNROLL;
+    memcpy(row + OFFSET, rc, (unsigned long)nr * sizeof(hm_t));
+    uint32_t *pc = (uint32_t *)malloc((unsigned long)nr * ML * sizeof(uint32_t));
+    memcpy(pc, rv, (unsigned long)nr * ML * sizeof(uint32_t));
+    ml_normalize(ml, pc, nr);
+    piv[rc[0]] = row;
+    pcf[rc[0]] = pc;
+    np[*nnp]   = row;
+    npc[*nnp]  = pc;
+    (*nnp)++;
+    return 1;
+}
+
+/* In the final reduction the rows to be reduced are the minimal basis
+ * elements. A row none of whose terms but its lead one lies in the column
+ * of a known pivot or in the lead column of a row is reduced already, its
+ * remainder is the row itself. Returns the number of the rows to be
+ * reduced and writes their indices to ord, by increasing index: all rows
+ * if a lead term does not lie in a column of its own on the right or
+ * vanishes in all active lanes, so that it would not be the lead term of
+ * the remainder. */
+static len_t ml_final_rows_to_reduce(
+        const ml_t * const ml,
+        hm_t * const *rows,
+        const len_t nrl,
+        const len_t ncl,
+        const len_t nc,
+        len_t *ord
+        )
+{
+    len_t i, j, l, n = 0;
+
+    uint8_t *lead = (uint8_t *)calloc((unsigned long)nc + 1, sizeof(uint8_t));
+    int all = 0;
+    for (i = 0; i < nrl && !all; ++i) {
+        const hm_t * const r      = rows[i];
+        const uint32_t * const cf = ml->cf[r[COEFFS]];
+        uint32_t live = 0;
+        for (l = 0; l < ML; ++l) {
+            live |= (ml->act >> l & 1) && cf[l] != 0;
+        }
+        if (r[LENGTH] == 0 || r[OFFSET] < ncl || lead[r[OFFSET]] || !live) {
+            all = 1;
+            break;
+        }
+        lead[r[OFFSET]] = 1;
+    }
+    for (i = 0; i < nrl; ++i) {
+        const hm_t * const r = rows[i] + OFFSET;
+        const len_t len      = rows[i][LENGTH];
+        int red = all;
+        /* the columns of a row taken over have to increase */
+        for (j = 1; j < len && !red; ++j) {
+            red = r[j] <= r[j-1] || r[j] < ncl || lead[r[j]];
+        }
+        if (red) {
+            ord[n++] = i;
+        }
+    }
+    free(lead);
+    return n;
+}
+
+/* the remainder of the row r of the final reduction which is reduced
+ * already, see ml_final_rows_to_reduce(): its terms with a nonzero
+ * coefficient in an active lane, the other lanes are zero, as
+ * ml_reduce_row() leaves them. Returns their number. */
+static len_t ml_reduced_row(
+        const ml_t * const ml,
+        const hm_t * const r,
+        hm_t *rc,
+        uint32_t *rv
+        )
+{
+    len_t j, l, nr = 0;
+
+    const uint32_t * const cf = ml->cf[r[COEFFS]];
+    uint32_t keep[ML];
+    for (l = 0; l < ML; ++l) {
+        keep[l] = (ml->act >> l & 1) ? UINT32_MAX : 0;
+    }
+    for (j = 0; j < r[LENGTH]; ++j) {
+        uint32_t any = 0;
+        uint32_t * const v = rv + (unsigned long)nr * ML;
+        for (l = 0; l < ML; ++l) {
+            v[l] = cf[(unsigned long)j*ML + l] & keep[l];
+            any |= v[l];
+        }
+        if (any != 0) {
+            rc[nr++] = r[OFFSET+j];
+        }
+    }
+    return nr;
+}
+
 /* applies the matrix of round rd stored in the trace, the new elements get
  * the lead terms nlms[0], ..., nlms[nn-1] and are appended to the basis;
  * for the final reduction (nlms == NULL) the reduced basis elements are
@@ -515,6 +652,25 @@ static int64_t ml_round(
     uint32_t **npc  = (uint32_t **)malloc((unsigned long)(nrl + 1) * sizeof(uint32_t *));
     len_t nnp = 0;
     int ok = 1;
+    /* the rows to be reduced: in the final reduction the ones which are
+     * not reduced already, the others are new pivots as they are */
+    len_t *ord = (len_t *)malloc((unsigned long)(nrl + 1) * sizeof(len_t));
+    len_t nord = nrl;
+    if (nlms == NULL) {
+        nord = ml_final_rows_to_reduce(ml, rows + nru, nrl, ncl, nc, ord);
+        for (i = 0, k = 0; i < nrl && ok; ++i) {
+            if (k < nord && ord[k] == i) {
+                ++k;
+                continue;
+            }
+            const len_t nr = ml_reduced_row(ml, rows[nru+i], rc, rv);
+            ok = ml_new_pivot(ml, rc, rv, nr, piv, pcf, np, npc, &nnp);
+        }
+    } else {
+        for (i = 0; i < nrl; ++i) {
+            ord[i] = i;
+        }
+    }
     /* in large matrices the rows are reduced in pairs, the pivot rows are
      * read once for both; the second row of a pair does not see the new
      * pivot of the first, so its remainder is reduced further if it meets
@@ -523,11 +679,11 @@ static int64_t ml_round(
     uint64_t *dr2  = pairs ? (uint64_t *)calloc((unsigned long)nc * ML, sizeof(uint64_t)) : NULL;
     hm_t *rc2      = pairs ? (hm_t *)malloc((unsigned long)(nc + 1) * sizeof(hm_t)) : NULL;
     uint32_t *rv2  = pairs ? (uint32_t *)malloc((unsigned long)(nc + 1) * ML * sizeof(uint32_t)) : NULL;
-    for (i = 0; i < nrl && ok; i += pairs ? 2 : 1) {
-        const len_t np2 = pairs && i + 1 < nrl ? 2 : 1;
+    for (i = 0; i < nord && ok; i += pairs ? 2 : 1) {
+        const len_t np2 = pairs && i + 1 < nord ? 2 : 1;
         hm_t sc = nc;
         for (len_t q = 0; q < np2; ++q) {
-            const hm_t * const r      = rows[nru+i+q];
+            const hm_t * const r      = rows[nru+ord[i+q]];
             const uint32_t * const cf = ml->cf[r[COEFFS]];
             const len_t len           = r[LENGTH];
             uint64_t * const d        = q == 0 ? dr : dr2;
@@ -571,35 +727,10 @@ static int64_t ml_round(
                     rvq = rv;
                 }
             }
-            if (nr[q] == 0) {
-                /* reduces to zero in all lanes: no good prime */
-                ok = 0;
-                break;
-            }
-            /* lanes without the lead term of the remainder are bad */
-            for (l = 0; l < ML; ++l) {
-                if ((ml->act >> l & 1) && rvq[l] == 0) {
-                    ml->act &= ~((uint32_t)1 << l);
-                }
-            }
-            if (ml->act == 0) {
-                ok = 0;
-                break;
-            }
-            hm_t *row = (hm_t *)malloc((unsigned long)(nr[q] + OFFSET) * sizeof(hm_t));
-            row[LENGTH]  = nr[q];
-            row[PRELOOP] = nr[q] % UNROLL;
-            memcpy(row + OFFSET, rcq, (unsigned long)nr[q] * sizeof(hm_t));
-            uint32_t *pc = (uint32_t *)malloc((unsigned long)nr[q] * ML * sizeof(uint32_t));
-            memcpy(pc, rvq, (unsigned long)nr[q] * ML * sizeof(uint32_t));
-            ml_normalize(ml, pc, nr[q]);
-            piv[rcq[0]] = row;
-            pcf[rcq[0]] = pc;
-            np[nnp]  = row;
-            npc[nnp] = pc;
-            nnp++;
+            ok = ml_new_pivot(ml, rcq, rvq, nr[q], piv, pcf, np, npc, &nnp);
         }
     }
+    free(ord);
     free(dr2);
     free(rc2);
     free(rv2);
@@ -735,24 +866,24 @@ static int64_t ml_round(
         hm_t **fin    = (hm_t **)malloc((unsigned long)(nnp + 1) * sizeof(hm_t *));
         uint32_t **fc = (uint32_t **)malloc((unsigned long)(nnp + 1) * sizeof(uint32_t *));
         len_t nf = 0;
-        /* as sort_matrix_rows_increasing(): the largest column first */
-        for (k = nc; k > 0; --k) {
-            for (i = 0; i < nnp; ++i) {
-                if (np[i] != NULL && np[i][OFFSET] == k - 1) {
-                    break;
-                }
+        /* as sort_matrix_rows_increasing(): the largest column first. The
+         * new pivots are the ones of the columns from ncl on, those of the
+         * columns below are the known ones. */
+        for (k = nc; k > ncl; --k) {
+            hm_t *row = piv[k-1];
+            if (row == NULL) {
+                continue;
             }
-            if (i < nnp) {
-                hm_t *row = np[i];
-                for (j = 0; j < row[LENGTH]; ++j) {
-                    row[OFFSET+j] = row[OFFSET+j] < ncl ? 0
-                        : hc[row[OFFSET+j] - ncl];
-                }
-                fin[nf] = row;
-                fc[nf]  = npc[i];
-                np[i]   = NULL;
-                nf++;
+            for (j = 0; j < row[LENGTH]; ++j) {
+                row[OFFSET+j] = row[OFFSET+j] < ncl ? 0
+                    : hc[row[OFFSET+j] - ncl];
             }
+            fin[nf] = row;
+            fc[nf]  = pcf[k-1];
+            nf++;
+        }
+        for (i = 0; i < nnp; ++i) {
+            np[i] = NULL;
         }
         *finp = fin;
         *fcfp = fc;

@@ -2939,8 +2939,15 @@ static inline void compute_modular_matrix(sp_matfglm_t *matrix,
   for(uint32_t i = 0; i < len_xn; i++){
     matrix->dense_idx[i] = trace_det->dense_idx[i];
   }
+  /* trailing zeros modulo prime: they may differ from those of the first
+   * prime, whose counts are in trace_det->dst */
   for(uint32_t i = 0; i < len_xn; i++){
-    matrix->dst[i] = trace_det->dst[i];
+    const CF_t *row = matrix->dense_mat + (uint64_t)i * dquot;
+    szmat_t z = 0;
+    while(z < dquot && row[dquot - 1 - z] == 0){
+      z++;
+    }
+    matrix->dst[i] = z;
   }
 #ifdef DEBUGLIFTMAT
   fprintf(ERRSTREAM, "\nModular matrix (prime = %u)\n", prime);

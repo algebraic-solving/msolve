@@ -215,6 +215,32 @@ void free_msolve_julia_result_data(
         const int64_t field_char
         );
 
+/* real roots of a rational parametrization in the layout returned by
+ * msolve_julia, see msolve.c */
+int32_t msolve_julia_real_roots_param(
+        void *(*mallocp) (size_t),
+        int32_t *n_real_sols,
+        void **real_sols_num,
+        int32_t **real_sols_den,
+        const int32_t nr_vars,
+        const int32_t *lens,
+        const void *cfs,
+        const int32_t last_var_added, /* 1: the last variable was added for
+                                       * a linear form, its coordinate is
+                                       * not returned; 0: it was not */
+        const int32_t precision,
+        const int32_t nr_threads,
+        const int32_t info_level
+        );
+
+void free_msolve_julia_real_roots(
+        void (*freep) (void *),
+        void **real_sols_num,
+        int32_t **real_sols_den,
+        const int64_t nr_sols,
+        const int64_t nr_sol_vars /* not including an added variable */
+        );
+
 int64_t export_groebner_qq(
                 void *(*mallocp) (size_t),
         /* return values */
@@ -240,7 +266,9 @@ int64_t export_groebner_qq(
         const int32_t reduce_gb,
         const int32_t pbm_file,
         const int32_t truncate_lifting,
-        const int32_t info_level
+        const int32_t info_level,
+        const int32_t elim_full_basis, /* --elim-full-basis, see lifting-gb.c */
+        const int32_t elim_drl         /* --elim-drl, see lifting-gb.c */
         );
 
 int64_t export_lex_groebner(
@@ -264,6 +292,29 @@ int64_t export_lex_groebner(
         const int32_t la_option,
         const int32_t print_gb,    /* 1: leading ideal, 2: full basis */
         const int32_t lift_matrix, /* 1: -L 1 over Q */
+        const int32_t info_level
+        );
+
+int64_t export_groebner_zz(
+        void *(*mallocp) (size_t),
+        /* return values */
+        int32_t *bld,   /* basis load */
+        int32_t **blen, /* length of each poly in basis */
+        int32_t **bexp, /* basis exponent vectors */
+        void **bcf,     /* coefficients of basis elements, mpz_t */
+        /* input values */
+        const int32_t *lens,
+        const int32_t *exps,
+        const void *cfs, /* as over Q, all denominators have to be 1 */
+        const int32_t elim_block_len,
+        const int32_t nr_vars,
+        const int32_t nr_gens,
+        const int32_t ht_size,
+        const int32_t nr_threads,
+        const int32_t max_nr_pairs,
+        const int32_t reset_ht,
+        const int32_t la_option,
+        const int32_t print_gb, /* 1: leading terms, 2: full basis */
         const int32_t info_level
         );
 

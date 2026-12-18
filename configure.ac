@@ -625,6 +625,11 @@ AC_CONFIG_LINKS([
  input_files/zero-generator-last-p31.ms:input_files/zero-generator-last-p31.ms
  output_files/zero-coefficients-p7.g2.res:output_files/zero-coefficients-p7.g2.res
  output_files/kat7-qq.g2.res:output_files/kat7-qq.g2.res
+ input_files/param-char-32749.ms:input_files/param-char-32749.ms
+ input_files/param-char-32771.ms:input_files/param-char-32771.ms
+ input_files/separating-form-qq.ms:input_files/separating-form-qq.ms
+ input_files/unit-zz.ms:input_files/unit-zz.ms
+ input_files/univariate-16.ms:input_files/univariate-16.ms
 ])
 AC_OUTPUT
 AC_MSG_NOTICE([SIMD kernels:${msolve_simd_kernels:- none}])

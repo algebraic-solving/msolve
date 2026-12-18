@@ -392,7 +392,7 @@ data_gens_ff_t *allocate_data_gens() {
 void free_data_gens(data_gens_ff_t *gens) {
   /* gens->vnames may already be NULL if ownership of the variable names
    * was transferred to the caller (see msolve_julia /
-   * export_julia_rational_parametrization_qq, which sets gens->vnames =
+   * export_julia_rational_parametrization, which sets gens->vnames =
    * NULL after handing the names off to Julia). */
   if (gens->vnames != NULL) {
     for (long i = 0; i < gens->nvars; i++) {
@@ -5701,18 +5701,21 @@ static int32_t zz_lift_intermediate_basis(
  * computation over the rationals, checking modulo every prime used that all
  * new pivots have lead coefficients +-1, see st->zz_unit.
  * bs, bht and st are the input data initialized for the integers, they are
- * freed. Returns 1 if the basis has been computed and printed, 0 if some
- * lead coefficient is not +-1 and F4 over the integers has to be used.
+ * freed. Returns 1 if the basis has been computed, then it is given by
+ * modgbspp and has to be freed with gb_modpoly_clear, which also frees the
+ * hash table of bs. Returns 0 if some lead coefficient is not +-1 and F4
+ * over the integers has to be used.
  * If this happens only after some rounds, the basis after these rounds is
  * lifted to lb, then 2 is returned and F4 over the integers starts with
  * the elements of lb. */
 static int zz_modular_groebner_basis(
         zz_lifted_t *lb,
+        gb_modpoly_t **modgbspp,
         bs_t *bs,
         ht_t *bht,
         md_t *st,
-        const files_gb * const files,
-        data_gens_ff_t *gens,
+        const int32_t gb_prime_bits,
+        const int32_t gb_local_threads,
         const int32_t info_level
         )
 {
@@ -5748,7 +5751,7 @@ static int zz_modular_groebner_basis(
          * (option --gb-prime-bits); the check of the lead coefficients
          * is done by the same linear algebra for all sizes */
         modgbsp = core_groebner_qq(modgbsp, bs, msd, st, &err, 0, 2,
-                gens->gb_prime_bits, gens->gb_local_threads);
+                gb_prime_bits, gb_local_threads);
         if (err == 3 || st->zz_nonunit != 0) {
             ok = 0;
             if (st->zz_rd > 0) {
@@ -5794,26 +5797,25 @@ static int zz_modular_groebner_basis(
             fprintf(VERBSTREAM, "\nSome lead coefficient is not +-1, ");
             fprintf(VERBSTREAM, "switching to F4 over the integers.\n");
         }
-        if (ok == 1) {
-            if (files->out_file != NULL) {
-                FILE *ofile = fopen(files->out_file, "ab");
-                print_zz_modular_basis(ofile, (*modgbsp), gens);
-                fclose(ofile);
-            } else {
-                print_zz_modular_basis(OUTSTREAM, (*modgbsp), gens);
-            }
-        }
         if (modgbsp != NULL) {
             free_mstrace(msd, st);
             free_trace(&st->tr);
-            if ((*modgbsp)->modpolys != NULL) {
-                gb_modpoly_without_hash_table_clear((*modgbsp));
+            if (ok != 1) {
+                if ((*modgbsp)->modpolys != NULL) {
+                    gb_modpoly_without_hash_table_clear((*modgbsp));
+                }
+                free(modgbsp);
             }
-            free(modgbsp);
         }
     }
-    free_shared_hash_data(bht);
-    free_basis(&bs);
+    if (ok == 1) {
+        /* the result uses the hash table of bs, so this is kept */
+        free_basis_without_hash_table(&bs);
+        *modgbspp = modgbsp;
+    } else {
+        free_shared_hash_data(bht);
+        free_basis(&bs);
+    }
     free(st);
 
     return ok;
@@ -5930,9 +5932,20 @@ restart:
         }
         if (print_gb == 2 && elim_block_len == 0) {
             zz_lifted_t lb;
-            const int mod = zz_modular_groebner_basis(&lb, bs, bht, st,
-                    files, gens, info_level);
+            gb_modpoly_t *modgbsp = NULL;
+            const int mod = zz_modular_groebner_basis(&lb, &modgbsp, bs, bht,
+                    st, gens->gb_prime_bits, gens->gb_local_threads,
+                    info_level);
             if (mod == 1) {
+                if (files->out_file != NULL) {
+                    FILE *ofile = fopen(files->out_file, "ab");
+                    print_zz_modular_basis(ofile, (*modgbsp), gens);
+                    fclose(ofile);
+                } else {
+                    print_zz_modular_basis(OUTSTREAM, (*modgbsp), gens);
+                }
+                gb_modpoly_clear((*modgbsp));
+                free(modgbsp);
                 free(bld);
                 free(blen);
                 free(bexp);
@@ -7520,20 +7533,39 @@ restart:
 }
 
 
-void export_julia_rational_parametrization_qq(
+/* Copies the result of msolve_julia to arrays allocated by mallocp. Over Q
+ * the parametrization is mpz_param, with coefficients of type mpz_t. Over a
+ * prime field it is nmod_param, with coefficients of type int32_t in [0, p);
+ * then only the number of variables, the dimension and the degree are set in
+ * mpz_param, its polynomials are not.
+ *
+ * With n = mpz_param->nvars, *cfs contains one after the other, by increasing
+ * degrees,
+ *   - the (*lens)[0] coefficients of elim,
+ *   - the (*lens)[1] coefficients of denom,
+ *   - for 0 <= i < n-1 the (*lens)[i+2] - 1 coefficients of v_i, followed by
+ *     a nonzero constant c_i (always 1 over a prime field).
+ * The solutions are x_i = -v_i(t) / (c_i * denom(t)), x_{n-1} = t for the
+ * roots t of elim.
+ *
+ * *cfs_linear_form contains the n coefficients of the linear form added by
+ * msolve, or is NULL if there is none. Over a prime field it points into *cfs
+ * and must not be freed on its own. */
+void export_julia_rational_parametrization(
     void *(*mallocp)(size_t), int32_t *load, int32_t *nvars, int32_t *dim,
     int32_t *dim_quot, int32_t **lens, char ***var_namesp,
     void **cfs_linear_form, void **cfs, void **real_sols_num,
     int32_t **real_sols_den,
     data_gens_ff_t *gens, /* might change vnames, thus not const */
-    const mpz_param_t param, const long nb_real_roots,
-    const real_point_t *real_pts) {
+    const mpz_param_t mpz_param, const param_t *nmod_param,
+    const long nb_real_roots, const real_point_t *real_pts) {
   int32_t i, j;
   int64_t ctr = 0;
+  const int64_t field_char = gens->field_char;
 
-  *load = (int32_t)param->nvars + 1;
-  *dim = (int32_t)param->dim;
-  *dim_quot = (int32_t)param->dquot;
+  *load = (int32_t)mpz_param->nvars + 1;
+  *dim = (int32_t)mpz_param->dim;
+  *dim_quot = (int32_t)mpz_param->dquot;
   *nvars = (int32_t)gens->nvars;
 
   /* keep variable names for returning rational parametrization */
@@ -7541,16 +7573,26 @@ void export_julia_rational_parametrization_qq(
   gens->vnames = NULL;
 
   mpz_t *cf_lf = NULL;
-  /* check existence of linear form */
-  if (gens->linear_form_base_coef > 0) {
+  /* check existence of linear form, see below for prime fields */
+  if (field_char == 0 && gens->linear_form_base_coef > 0) {
     cf_lf = (mpz_t *)(*mallocp)((unsigned long)(gens->nvars) * sizeof(mpz_t));
-    int64_t len = 0;
-    for (i = 0; i < gens->ngens - 1; ++i) {
-      len += 2 * gens->lens[i]; /* numerator plus denominator, thus "2*" */
-    }
-    j = 0;
-    for (i = 0; i < 2 * gens->nvars; i += 2) {
-      mpz_init_set(cf_lf[j++], *(gens->mpz_cfs[i + len]));
+    if (gens->sep_form != NULL) {
+      /* the terms of a separating linear form are not in the order of the
+       * variables in gens->mpz_cfs, see compact_linear_form */
+      for (i = 0; i < gens->nvars - 1; ++i) {
+        mpz_init_set_si(cf_lf[i], gens->sep_form[i]);
+      }
+      /* coefficient of the new variable */
+      mpz_init_set_ui(cf_lf[gens->nvars - 1], 1);
+    } else {
+      int64_t len = 0;
+      for (i = 0; i < gens->ngens - 1; ++i) {
+        len += 2 * gens->lens[i]; /* numerator plus denominator, thus "2*" */
+      }
+      j = 0;
+      for (i = 0; i < 2 * gens->nvars; i += 2) {
+        mpz_init_set(cf_lf[j++], *(gens->mpz_cfs[i + len]));
+      }
     }
   }
 
@@ -7559,83 +7601,136 @@ void export_julia_rational_parametrization_qq(
    * orphaned when no parametrization is returned */
   *cfs_linear_form = (void *)cf_lf;
 
-  if ((param->dim > 0) || (param->dim == 0 && param->dquot == 0)) {
+  if ((mpz_param->dim > 0) || (mpz_param->dim == 0 && mpz_param->dquot == 0)
+      || (field_char > 0 && nmod_param == NULL)) {
     *lens = NULL;
     *cfs = NULL;
   } else {
-    int32_t *len = (int32_t *)(*mallocp)((unsigned long)(param->nvars + 1) *
+    int32_t *len = (int32_t *)(*mallocp)((unsigned long)(mpz_param->nvars + 1) *
                                          sizeof(int32_t));
 
+    /* In the following we add one more term to each coords[i] polynomial
+     * since it also gets another coefficient for the correct denominator in
+     * the rational parametrization of the solution set. */
+    if (field_char > 0) {
+      len[0] = (int32_t)nmod_param->elim->length;
+      len[1] = (int32_t)nmod_param->denom->length;
+      for (i = 0; i < mpz_param->nvars - 1; ++i) {
+        len[i + 2] = (int32_t)nmod_param->coords[i]->length + 1;
+      }
+    } else {
+      len[0] = (int32_t)mpz_param->elim->length;
+      len[1] = (int32_t)mpz_param->denom->length;
+      for (i = 0; i < mpz_param->nvars - 1; ++i) {
+        len[i + 2] = mpz_param->coords[i]->length + 1;
+      }
+    }
     /* precompute number of all terms of all polynomials */
     int64_t nterms = 0;
-    nterms += (int64_t)param->elim->length;
-    len[0] = (int32_t)param->elim->length;
-    nterms += (int64_t)param->denom->length;
-    len[1] = (int32_t)param->denom->length;
-    /* In the following we add one more term since each coords[i] polynomial
-     * also gets another coefficient for the correct denominator in the
-     * rational parametrization of the solution set. */
-    for (i = 0; i < param->nvars - 1; ++i) {
-      nterms += param->coords[i]->length + 1;
-      len[i + 2] = param->coords[i]->length + 1;
+    for (i = 0; i < mpz_param->nvars + 1; ++i) {
+      nterms += len[i];
     }
 
-    mpz_t *cf = (mpz_t *)(*mallocp)((unsigned long)(nterms) * sizeof(mpz_t));
+    if (field_char > 0) {
+      /* prime field: the polynomials are in nmod_param, there are no real
+       * solutions */
 
-    /* store elim */
-    for (i = 0; i < param->elim->length; ++i) {
-      mpz_init_set((cf + ctr)[i], param->elim->coeffs[i]);
-    }
-    ctr += param->elim->length;
-    /* store denom */
-    for (i = 0; i < param->denom->length; ++i) {
-      mpz_init_set((cf + ctr)[i], param->denom->coeffs[i]);
-    }
-    ctr += param->denom->length;
+      /* the linear form is stored after the parametrization in the same
+       * array, so that both are freed together */
+      const int32_t len_lf =
+          (gens->linear_form_base_coef > 0) ? gens->nvars : 0;
+      int32_t *cf_ff = (int32_t *)(*mallocp)(
+          (unsigned long)(nterms + len_lf) * sizeof(int32_t));
 
-    /* store param */
-    for (i = 0; i < param->nvars - 1; ++i) {
-      for (j = 0; j < param->coords[i]->length; ++j) {
-        mpz_init_set((cf + ctr)[j], param->coords[i]->coeffs[j]);
+      /* store elim */
+      for (i = 0; i < nmod_param->elim->length; ++i) {
+        cf_ff[ctr++] = (int32_t)nmod_param->elim->coeffs[i];
       }
-      mpz_init_set((cf + ctr)[j], param->cfs[i]);
-      ctr += param->coords[i]->length + 1;
-    }
-    *lens = len;
-    *cfs = (void *)cf;
-
-    /* if there are no real solutions return the parametrization at least */
-    if (nb_real_roots <= 0) {
-      return;
-    }
-
-    const long nb_real_roots_intervall = 2 * nb_real_roots;
-
-    mpz_t *sols_num =
-        (mpz_t *)(*mallocp)((unsigned long)nb_real_roots_intervall *
-                            real_pts[0]->nvars * sizeof(mpz_t));
-
-    int32_t *sols_den =
-        (int32_t *)(*mallocp)((unsigned long)nb_real_roots_intervall *
-                              real_pts[0]->nvars * sizeof(int32_t));
-
-    /* mpz_t tmp;
-     * mpz_init(tmp); */
-
-    ctr = 0;
-    for (i = 0; i < nb_real_roots; ++i) {
-      for (j = 0; j < real_pts[i]->nvars; ++j) {
-        /* mpz_add(tmp, real_pts[i]->coords[j]->val_do,
-         *         real_pts[i]->coords[j]->val_up); */
-        mpz_init_set(sols_num[ctr], real_pts[i]->coords[j]->val_do);
-        sols_den[ctr++] = real_pts[i]->coords[j]->k_do;
-        mpz_init_set(sols_num[ctr], real_pts[i]->coords[j]->val_up);
-        sols_den[ctr++] = real_pts[i]->coords[j]->k_up;
+      /* store denom */
+      for (i = 0; i < nmod_param->denom->length; ++i) {
+        cf_ff[ctr++] = (int32_t)nmod_param->denom->coeffs[i];
       }
-    }
+      /* store param */
+      for (i = 0; i < mpz_param->nvars - 1; ++i) {
+        for (j = 0; j < nmod_param->coords[i]->length; ++j) {
+          cf_ff[ctr++] = (int32_t)nmod_param->coords[i]->coeffs[j];
+        }
+        cf_ff[ctr++] = 1;
+      }
+      /* store linear form, it is the last generator */
+      if (len_lf > 0) {
+        *cfs_linear_form = (void *)(cf_ff + ctr);
+        int64_t pos = 0;
+        for (i = 0; i < gens->ngens - 1; ++i) {
+          pos += gens->lens[i];
+        }
+        for (i = 0; i < len_lf; ++i) {
+          /* randomly chosen coefficients may be negative */
+          const int64_t c = gens->cfs[pos + i];
+          cf_ff[ctr++] = (int32_t)(c < 0 ? c + field_char : c);
+        }
+      }
+      *lens = len;
+      *cfs = (void *)cf_ff;
+    } else {
+      /* Q: the polynomials are in mpz_param */
+      mpz_t *cf = (mpz_t *)(*mallocp)((unsigned long)(nterms) * sizeof(mpz_t));
 
-    *real_sols_num = (void *)sols_num;
-    *real_sols_den = sols_den;
+      /* store elim */
+      for (i = 0; i < mpz_param->elim->length; ++i) {
+        mpz_init_set((cf + ctr)[i], mpz_param->elim->coeffs[i]);
+      }
+      ctr += mpz_param->elim->length;
+      /* store denom */
+      for (i = 0; i < mpz_param->denom->length; ++i) {
+        mpz_init_set((cf + ctr)[i], mpz_param->denom->coeffs[i]);
+      }
+      ctr += mpz_param->denom->length;
+
+      /* store param */
+      for (i = 0; i < mpz_param->nvars - 1; ++i) {
+        for (j = 0; j < mpz_param->coords[i]->length; ++j) {
+          mpz_init_set((cf + ctr)[j], mpz_param->coords[i]->coeffs[j]);
+        }
+        mpz_init_set((cf + ctr)[j], mpz_param->cfs[i]);
+        ctr += mpz_param->coords[i]->length + 1;
+      }
+      *lens = len;
+      *cfs = (void *)cf;
+
+      /* if there are no real solutions return the parametrization at least */
+      if (nb_real_roots <= 0) {
+        return;
+      }
+
+      const long nb_real_roots_intervall = 2 * nb_real_roots;
+
+      mpz_t *sols_num =
+          (mpz_t *)(*mallocp)((unsigned long)nb_real_roots_intervall *
+                              real_pts[0]->nvars * sizeof(mpz_t));
+
+      int32_t *sols_den =
+          (int32_t *)(*mallocp)((unsigned long)nb_real_roots_intervall *
+                                real_pts[0]->nvars * sizeof(int32_t));
+
+      /* mpz_t tmp;
+       * mpz_init(tmp); */
+
+      ctr = 0;
+      for (i = 0; i < nb_real_roots; ++i) {
+        for (j = 0; j < real_pts[i]->nvars; ++j) {
+          /* mpz_add(tmp, real_pts[i]->coords[j]->val_do,
+           *         real_pts[i]->coords[j]->val_up); */
+          mpz_init_set(sols_num[ctr], real_pts[i]->coords[j]->val_do);
+          sols_den[ctr++] = real_pts[i]->coords[j]->k_do;
+          mpz_init_set(sols_num[ctr], real_pts[i]->coords[j]->val_up);
+          sols_den[ctr++] = real_pts[i]->coords[j]->k_up;
+        }
+      }
+
+      *real_sols_num = (void *)sols_num;
+      *real_sols_den = sols_den;
+    }
   }
 }
 
@@ -7694,6 +7789,17 @@ static data_gens_ff_t *julia_data_gens(const int32_t *lens,
     return gens;
 }
 
+/* Rational parametrization, and real solutions over Q, of the system given by
+ * lens, exps and cfs over Q (field_char = 0) or over a prime field, see
+ * julia_data_gens for the input and export_julia_rational_parametrization for
+ * the output.
+ *
+ * Over prime fields a parametrization is only computed for
+ * 2^15 <= field_char < FGLM_SPARSE_MAX_PRIME. In smaller characteristics use
+ * export_lex_groebner. If the characteristic is not supported or if the
+ * computation fails, *rp_ld is -1 and nothing is allocated. If there are no
+ * solutions *rp_dquot is 0, in positive dimension *rp_dim is 1, and *rp_lens
+ * and *rp_cfs are NULL in both cases. */
 void msolve_julia(
         void *(*mallocp) (size_t),
         int32_t *rp_ld,
@@ -7734,11 +7840,33 @@ void msolve_julia(
     double st0 = cputime();
     double rt0 = realtime();
 
+    /* returned if the input is rejected */
+    *rp_ld              = -1;
+    *rp_nr_vars         = 0;
+    *rp_dim             = -1;
+    *rp_dquot           = 0;
+    *rp_lens            = NULL;
+    *rp_var_namesp      = NULL;
+    *rp_cfs_linear_form = NULL;
+    *rp_cfs             = NULL;
+    *n_real_sols        = 0;
+    *real_sols_num      = NULL;
+    *real_sols_den      = NULL;
+
     /* the coefficients are given as 32 bit integers, thus larger field
      * characteristics are not supported via this interface */
     if (field_char > INT32_MAX) {
         fprintf(ERRSTREAM, "Field characteristic must be 0 or < 2^31.\n");
-        exit(1);
+        return;
+    }
+    /* sparse-FGLM needs a large field, but does not support all primes; this
+     * does not matter if only a Groebner basis is printed */
+    if (field_char > 0 && print_gb == 0
+            && (field_char < (1 << 15) || field_char >= FGLM_SPARSE_MAX_PRIME)) {
+        fprintf(ERRSTREAM, "Rational parametrizations over prime fields need ");
+        fprintf(ERRSTREAM, "a characteristic >= 2^15 and < %u.\n",
+                FGLM_SPARSE_MAX_PRIME);
+        return;
     }
 
     files_gb *files = calloc(1, sizeof(files_gb));
@@ -7776,13 +7904,13 @@ void msolve_julia(
     *rp_dim =   mpz_param->dim;
 
     char **rp_var_names = NULL;
-    if (mpz_param->dim != -1) {
-        export_julia_rational_parametrization_qq(
+    /* negative if the computation failed, then *rp_ld is still -1 */
+    if (mpz_param->dim >= 0) {
+        export_julia_rational_parametrization(
                 mallocp, rp_ld, rp_nr_vars, rp_dim, rp_dquot, rp_lens,
                 &rp_var_names, rp_cfs_linear_form, rp_cfs, real_sols_num,
-                real_sols_den, gens, mpz_param, nb_real_roots, real_pts);
-    } else {
-        *rp_ld  = -1;
+                real_sols_den, gens, mpz_param, param, nb_real_roots,
+                real_pts);
     }
 
     /* clean up data storage, but do not free data handled by julia */
@@ -7800,14 +7928,14 @@ void msolve_julia(
 
     *n_real_sols = nb_real_roots;
 
-    free(real_roots);
-
     if (nb_real_roots > 0) {
         for(long i = 0; i < nb_real_roots; i++){
           real_point_clear(real_pts[i]);
+          mpz_clear(real_roots[i].numer);
         }
         free(real_pts);
     }
+    free(real_roots);
 
     /* timings */
     if (info_level > 0) {
@@ -7941,6 +8069,159 @@ int64_t export_lex_groebner(
     return nterms;
 }
 
+/* Keeps only the leading terms of the ld polynomials given by lens, exps and
+ * cfs, in the layout of export_groebner_zz. Returns the new number of terms,
+ * which is ld. */
+static int64_t keep_leading_terms(
+        const int32_t ld,
+        int32_t *lens,
+        int32_t *exps,
+        mpz_t *cfs,
+        const int32_t nr_vars
+        )
+{
+    /* position of the leading term of the i-th polynomial, at least i */
+    int64_t pos = 0;
+    for (int32_t i = 0; i < ld; ++i) {
+        memmove(exps + (int64_t)i * nr_vars, exps + pos * nr_vars,
+                (unsigned long)nr_vars * sizeof(int32_t));
+        mpz_swap(cfs[i], cfs[pos]);
+        pos += lens[i];
+        lens[i] = 1;
+    }
+    /* now pos is the old number of terms */
+    for (int64_t i = ld; i < pos; ++i) {
+        mpz_clear(cfs[i]);
+    }
+    return ld;
+}
+
+/* Reduced strong Groebner basis over the integers, as printed by msolve -g.
+ *
+ * Input as for export_groebner_qq over Q: cfs contains pointers to the
+ * numerator and the denominator of each coefficient. All denominators have
+ * to be 1, this is not checked.
+ *
+ * Output as for export_groebner_qq: *bld polynomials by increasing leading
+ * monomials, (*blen)[i] terms each, the leading one first; nr_vars exponents
+ * per term in *bexp; coefficients of type mpz_t in *bcf. With print_gb = 2
+ * the full basis is returned, with print_gb = 1 only the leading terms,
+ * including their coefficients, which generate the leading ideal over the
+ * integers. If elim_block_len > 0 this is the basis w.r.t. the elimination
+ * order, not only the part in the elimination ideal. The arrays are
+ * allocated by mallocp, free_f4_julia_result_data with field_char = 0 frees
+ * them.
+ *
+ * Returns the number of terms, or -1 if the input is not valid (also if all
+ * generators are zero) or the computation fails; then nothing is allocated. */
+int64_t export_groebner_zz(
+        void *(*mallocp) (size_t),
+        /* return values */
+        int32_t *bld,
+        int32_t **blen,
+        int32_t **bexp,
+        void **bcf,
+        /* input values */
+        const int32_t *lens,
+        const int32_t *exps,
+        const void *cfs,
+        const int32_t elim_block_len,
+        const int32_t nr_vars,
+        const int32_t nr_gens,
+        const int32_t ht_size,
+        const int32_t nr_threads,
+        const int32_t max_nr_pairs,
+        const int32_t reset_ht,
+        const int32_t la_option,
+        const int32_t print_gb,
+        const int32_t info_level
+        )
+{
+    *bld  = 0;
+    *blen = NULL;
+    *bexp = NULL;
+    *bcf  = NULL;
+
+    if (print_gb != 1 && print_gb != 2) {
+        fprintf(ERRSTREAM, "export_groebner_zz: print_gb must be 1 or 2.\n");
+        return -1;
+    }
+
+    /* the computation is the one of core_msolve over the integers */
+    bs_t *bs    = NULL;
+    ht_t *bht   = NULL;
+    md_t *st    = NULL;
+    int32_t err = 0;
+
+    int success = initialize_gba_input_data_zz(&bs, &bht, &st,
+            lens, exps, cfs,
+            0, 0 /* DRL order */, elim_block_len,
+            nr_vars, nr_gens, 0 /* # normal forms */,
+            ht_size, nr_threads, max_nr_pairs, reset_ht, la_option,
+            0 /* use_signatures */, 1 /* reduce_gb */, 0 /* pbm_file */,
+            0 /* truncate_lifting */, info_level);
+    if (success != 1) {
+        fprintf(ERRSTREAM, "Bad input data, stopped computation.\n");
+        return -1;
+    }
+
+    if (print_gb == 2 && elim_block_len == 0) {
+        zz_lifted_t lb;
+        gb_modpoly_t *modgbsp = NULL;
+        const int mod = zz_modular_groebner_basis(&lb, &modgbsp, bs, bht, st,
+                0 /* default size of the primes */, 1 /* local threads */,
+                info_level);
+        if (mod == 1) {
+            const int64_t nterms = export_results_from_groebner_qq(bld, blen,
+                    bexp, bcf, mallocp, print_gb, (*modgbsp));
+            gb_modpoly_clear((*modgbsp));
+            free(modgbsp);
+            return nterms;
+        }
+        /* F4 over the integers starts with the lifted basis or with the
+         * input generators */
+        success = initialize_gba_input_data_zz(&bs, &bht, &st,
+                mod == 2 ? lb.lens : lens,
+                mod == 2 ? lb.exps : exps,
+                mod == 2 ? (const void *)lb.cfs : cfs,
+                0, 0 /* DRL order */, elim_block_len,
+                nr_vars, mod == 2 ? lb.ngens : nr_gens,
+                0 /* # normal forms */,
+                ht_size, nr_threads, max_nr_pairs, reset_ht, la_option,
+                0 /* use_signatures */, 1 /* reduce_gb */, 0 /* pbm_file */,
+                0 /* truncate_lifting */, info_level);
+        if (mod == 2) {
+            free_zz_lifted(&lb);
+        }
+        if (success != 1) {
+            fprintf(ERRSTREAM, "Bad input data, stopped computation.\n");
+            return -1;
+        }
+    }
+
+    bs = core_gba(bs, st, &err, 0);
+    if (err) {
+        /* the basis has already been freed, but not its hash table */
+        fprintf(ERRSTREAM, "Problem with F4, stopped computation.\n");
+        full_free_hash_table(&bht);
+        free(st);
+        return -1;
+    }
+
+    int64_t nterms = export_results_from_f4(bld, blen, bexp, bcf, mallocp,
+            &bs, &(bs->ht), &st);
+    if (print_gb == 1) {
+        nterms = keep_leading_terms(*bld, *blen, *bexp, (mpz_t *)(*bcf),
+                nr_vars);
+    }
+
+    free_shared_hash_data(bht);
+    free_basis(&bs);
+    free(st);
+
+    return nterms;
+}
+
 /* The parameters themselves are handled by julia, thus we only
  * free what they are pointing to, julia's garbage collector then
  * takes care of everything leftover. */
@@ -7986,7 +8267,7 @@ void free_msolve_julia_result_data(void (*freep)(void *), int32_t **res_len,
 
       /* linear form coefficients, if a linear form was added; sized by
        * gens->nvars, i.e. nr_vars as passed in (see
-       * export_julia_rational_parametrization_qq) */
+       * export_julia_rational_parametrization) */
       mpz_t *cf_lf = (mpz_t *)(*cfs_linear_form);
       if (cf_lf != NULL) {
         for (int64_t i = 0; i < nr_vars; ++i) {
@@ -8016,4 +8297,185 @@ void free_msolve_julia_result_data(void (*freep)(void *), int32_t **res_len,
   *sols_num = NULL;
   *res_cf = NULL;
   *cfs_linear_form = NULL;
+}
+
+/* Sets p to the polynomial of len coefficients in[pos], ..., in[pos+len-1]
+ * (by increasing degrees), without its leading zero coefficients. */
+static void set_mpz_upoly_from_julia(mpz_upoly_t p, mpz_t **in,
+                                     const int64_t pos, const int32_t len) {
+  mpz_upoly_init(p, len);
+  for (int32_t j = 0; j < len; ++j) {
+    mpz_set(p->coeffs[j], *(in[pos + j]));
+  }
+  p->length = len;
+  while (p->length > 0 && mpz_sgn(p->coeffs[p->length - 1]) == 0) {
+    p->length--;
+  }
+}
+
+/* Real roots of a rational parametrization given by julia, in the layout of
+ * the parametrizations returned by msolve_julia (see
+ * export_julia_rational_parametrization), with nr_vars variables:
+ *
+ * lens[0]       number of coefficients of the eliminating polynomial w,
+ * lens[1]       number of coefficients of the denominator d,
+ * lens[2+i]     number of coefficients of the polynomial v_i plus one,
+ *               for 0 <= i < nr_vars - 1.
+ *
+ * cfs holds pointers to these coefficients by increasing degrees (a julia
+ * Vector{BigInt}, as the input of msolve_julia): those of w, those of d,
+ * then those of each v_i, followed by a nonzero integer c_i. The
+ * parametrization is w(t) = 0, x_i = -v_i(t) / (c_i d(t)) for
+ * i < nr_vars - 1 and x_{nr_vars-1} = t. w has to be square-free and
+ * coprime with d.
+ *
+ * last_var_added tells whether the last variable x_{nr_vars-1} was added by
+ * msolve for a linear form (not 0), i.e. whether msolve_julia returned a
+ * linear form, or is a variable of the input system (0). The coordinate of
+ * an added variable is not returned, as in msolve_julia.
+ *
+ * Only the real roots are isolated, to the precision msolve_julia uses for
+ * the same value of precision. The *n_real_sols points are returned as in
+ * msolve_julia, with n coordinates each, where n = nr_vars - 1 if the last
+ * variable was added and n = nr_vars otherwise, in the order of the
+ * variables of the parametrization. The coordinate j of the point i lies in
+ * the interval [num[k] / 2^den[k], num[k+1] / 2^den[k+1]],
+ * k = 2 * (i * n + j),
+ * where num and den are the arrays stored in *real_sols_num (mpz_t) and
+ * *real_sols_den, which are allocated with mallocp, or NULL if there are no
+ * real roots. They are freed by free_msolve_julia_real_roots.
+ *
+ * Returns 0 on success, -1 if the input is not valid (nothing is allocated
+ * then). */
+int32_t msolve_julia_real_roots_param(
+        void *(*mallocp) (size_t),
+        int32_t *n_real_sols,
+        void **real_sols_num,
+        int32_t **real_sols_den,
+        const int32_t nr_vars,
+        const int32_t *lens,
+        const void *cfs,
+        const int32_t last_var_added,
+        const int32_t precision,
+        const int32_t nr_threads,
+        const int32_t info_level
+        )
+{
+  *n_real_sols = 0;
+  *real_sols_num = NULL;
+  *real_sols_den = NULL;
+
+  if (nr_vars < 1 || lens == NULL || lens[0] < 0 || lens[1] < 0) {
+    return -1;
+  }
+  /* number of coordinates returned for each root */
+  const int32_t nr_sol_vars = last_var_added ? nr_vars - 1 : nr_vars;
+  
+  int64_t nterms = (int64_t)lens[0] + lens[1];
+  for (int32_t i = 0; i < nr_vars - 1; ++i) {
+    if (lens[i + 2] < 1) {
+      return -1;
+    }
+    nterms += lens[i + 2];
+  }
+  if (nterms > 0 && cfs == NULL) {
+    return -1;
+  }
+  mpz_t **in = (mpz_t **)cfs;
+
+  mpz_param_t param;
+  mpz_param_init(param);
+  set_mpz_upoly_from_julia(param->elim, in, 0, lens[0]);
+  set_mpz_upoly_from_julia(param->denom, in, lens[0], lens[1]);
+  param->nvars = nr_vars;
+  if (nr_vars > 1) {
+    param->coords = malloc((nr_vars - 1) * sizeof(mpz_upoly_t));
+    param->cfs = malloc((nr_vars - 1) * sizeof(mpz_t));
+    int64_t pos = (int64_t)lens[0] + lens[1];
+    for (int32_t i = 0; i < nr_vars - 1; ++i) {
+      set_mpz_upoly_from_julia(param->coords[i], in, pos, lens[i + 2] - 1);
+      pos += lens[i + 2] - 1;
+      mpz_init_set(param->cfs[i], *(in[pos]));
+      pos++;
+    }
+  }
+  const deg_t deg = param->elim->length - 1;
+  param->nsols = deg;
+  param->dquot = deg;
+  param->dim = 0;
+
+  int valid = deg >= 0 && param->denom->length > 0;
+  for (int32_t i = 0; valid && i < nr_vars - 1; ++i) {
+    valid = mpz_sgn(param->cfs[i]) != 0;
+  }
+  if (!valid) {
+    mpz_param_clear(param);
+    return -1;
+  }
+  if (deg == 0) {
+    /* w is a nonzero constant: no roots */
+    mpz_param_clear(param);
+    return 0;
+  }
+
+  long nb = 0;
+  interval *roots = NULL;
+  mpz_param_struct *p = param;
+  real_point_t *pts = real_roots_params(&p, 1, &nb, &roots, precision,
+                                        nr_threads > 0 ? nr_threads : 1,
+                                        info_level, NULL);
+
+  if (nb > 0) {
+    const int64_t len = 2 * (int64_t)nb * nr_sol_vars;
+    mpz_t *num = (*mallocp)(len * sizeof(mpz_t));
+    int32_t *den = (*mallocp)(len * sizeof(int32_t));
+    int64_t ctr = 0;
+    for (long i = 0; i < nb; ++i) {
+      for (int32_t j = 0; j < nr_sol_vars; ++j) {
+        mpz_init_set(num[ctr], pts[i]->coords[j]->val_do);
+        den[ctr++] = pts[i]->coords[j]->k_do;
+        mpz_init_set(num[ctr], pts[i]->coords[j]->val_up);
+        den[ctr++] = pts[i]->coords[j]->k_up;
+      }
+    }
+    *real_sols_num = num;
+    *real_sols_den = den;
+  }
+  *n_real_sols = (int32_t)nb;
+
+  for (long i = 0; i < nb; ++i) {
+    real_point_clear(pts[i]);
+    mpz_clear(roots[i].numer);
+  }
+  free(pts);
+  free(roots);
+  mpz_param_clear(param);
+
+  return 0;
+}
+
+/* Frees what msolve_julia_real_roots_param stored in *real_sols_num and
+ * *real_sols_den for nr_sols points with nr_sol_vars coordinates each, an
+ * added variable is not counted; the pointers themselves belong to julia. */
+void free_msolve_julia_real_roots(
+        void (*freep) (void *),
+        void **real_sols_num,
+        int32_t **real_sols_den,
+        const int64_t nr_sols,
+        const int64_t nr_sol_vars
+        )
+{
+  mpz_t *num = *real_sols_num;
+  if (num != NULL) {
+    const int64_t len = 2 * nr_sols * nr_sol_vars;
+    for (int64_t i = 0; i < len; ++i) {
+      mpz_clear(num[i]);
+    }
+    (*freep)(num);
+  }
+  if (*real_sols_den != NULL) {
+    (*freep)(*real_sols_den);
+  }
+  *real_sols_num = NULL;
+  *real_sols_den = NULL;
 }

@@ -62,6 +62,11 @@
  * Otherwise (la_ff_64.c)
  * the entries have 64 bits.
  *
+ * If LA_FLINT_DENSE is defined (la_ff_32.c with FLINT 3.7 or later, see
+ * NEOGB_FLINT_DENSE_LA in data.h), the dense block of the rows to be reduced of an
+ * applied trace is put in reduced row echelon form by FLINT, see
+ * LA_FF(known_pivots_dense_rref).
+ *
  * All macros are undefined at the end of this file. */
 
 #ifdef _WIN32
@@ -72,6 +77,11 @@
 #include <immintrin.h>
 #elif defined __aarch64__
 #include <arm_neon.h>
+#endif
+
+#ifdef LA_FLINT_DENSE
+#include <flint/flint.h>
+#include <flint/nmod_mat.h>
 #endif
 
 /* -l 46: the rows of the first block of random linear combinations, and
@@ -1011,6 +1021,136 @@ static void LA_FF(reduce_dense_rows_by_dense_block)(
 }
 
 #endif /* LA_WIDE */
+
+#ifdef LA_FLINT_DENSE
+/* the columns of the new pivots of the matrix of an applied trace, if
+ * they are known (see tc_t) and mat->np rows to be reduced are left, as
+ * many as new pivots, and FLINT is used in this application: NULL
+ * otherwise */
+static const hm_t *LA_FF(known_new_pivot_columns)(
+        const mat_t * const mat,
+        const md_t * const st
+        )
+{
+    if (st->trace_level != APPLY_TRACER || st->tc_state != 1
+            || st->nthrds != 1 || st->in_final_reduction_step != 0
+            || mat->np == 0
+            || mat->np != st->tr->td[st->trace_rd].nlm) {
+        return NULL;
+    }
+    const tc_t * const tc = __atomic_load_n(st->tr->tc + st->trace_rd,
+            __ATOMIC_ACQUIRE);
+    if (tc == NULL) {
+        return NULL;
+    }
+    return __atomic_load_n(&(tc->npc), __ATOMIC_ACQUIRE);
+}
+
+/* When a trace is applied, the columns npc[0] < ... < npc[np-1] of the
+ * np = mat->np new pivots are known: the reduced row echelon form of the
+ * dense block S of the remainders dm[0],...,dm[np-1] (of length mat->ncr)
+ * of the rows to be reduced is S_P^-1 S, where S_P is the square block of
+ * the pivot columns. FLINT computes it by nmod_mat_inv() and
+ * nmod_mat_mul(), from FLINT 3.7 on faster than
+ * LA_FF(exact_dense_linear_algebra) followed by
+ * LA_FF(interreduce_dense_matrix). Returns the new pivots as the latter
+ * does, indexed by their column, NULL where there is none, each stored
+ * from its pivot column on with leading coefficient 1, and frees dm.
+ * If S_P is singular or a row of S_P^-1 S has a nonzero entry left of its
+ * pivot, the pivots are other ones at this prime: then NULL is returned
+ * and dm is left as it is. NULL is returned as well if less than a
+ * quarter of the entries of S_P are nonzero, see below. */
+static LA_CF_T **LA_FF(known_pivots_dense_rref)(
+        LA_CF_T **dm,
+        const mat_t * const mat,
+        const hm_t * const npc,
+        const uint64_t fc
+        )
+{
+    len_t i, j;
+
+    const len_t np  = mat->np;
+    const len_t ncr = mat->ncr;
+    const len_t ncl = mat->ncl;
+
+    for (i = 0; i < np; ++i) {
+        if (npc[i] < ncl || npc[i] >= ncl + ncr) {
+            return NULL;
+        }
+    }
+    /* if S_P is sparse, the rows are close to their reduced row echelon
+     * form already: LA_FF(exact_dense_linear_algebra) skips most of the
+     * work, while FLINT does all of it */
+    uint64_t nzp = 0;
+    for (i = 0; i < np; ++i) {
+        const LA_CF_T * const r = dm[i];
+        for (j = 0; j < np; ++j) {
+            nzp += r[npc[j]-ncl] != 0;
+        }
+    }
+    if (4 * nzp < (uint64_t)np * np) {
+        return NULL;
+    }
+    /* one thread, as for the linear algebra of this prime: the number of
+     * threads of FLINT may have been set before in this thread */
+    const int fthrds = flint_get_num_threads();
+    flint_set_num_threads(1);
+    nmod_mat_t S, SP, SI;
+    nmod_mat_init(S, np, ncr, fc);
+    nmod_mat_init(SP, np, np, fc);
+    nmod_mat_init(SI, np, np, fc);
+    for (i = 0; i < np; ++i) {
+        ulong * const s          = nmod_mat_entry_ptr(S, i, 0);
+        ulong * const sp         = nmod_mat_entry_ptr(SP, i, 0);
+        const LA_CF_T * const r  = dm[i];
+        for (j = 0; j < ncr; ++j) {
+            s[j] = (ulong)r[j];
+        }
+        for (j = 0; j < np; ++j) {
+            sp[j] = s[npc[j]-ncl];
+        }
+    }
+    LA_CF_T **nps = NULL;
+    if (nmod_mat_inv(SI, SP)) {
+        /* SP takes S_P^-1 S */
+        nmod_mat_clear(SP);
+        nmod_mat_init(SP, np, ncr, fc);
+        nmod_mat_mul(SP, SI, S);
+        int ok = 1;
+        for (i = 0; i < np && ok; ++i) {
+            const ulong * const x = nmod_mat_entry_ptr(SP, i, 0);
+            for (j = 0; j < npc[i]-ncl; ++j) {
+                if (x[j] != 0) {
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+        if (ok) {
+            nps = (LA_CF_T **)calloc((uint64_t)ncr, sizeof(LA_CF_T *));
+            for (i = 0; i < np; ++i) {
+                const len_t c         = npc[i] - ncl;
+                const ulong * const x = nmod_mat_entry_ptr(SP, i, 0);
+                LA_CF_T *row = (LA_CF_T *)malloc(
+                        (uint64_t)(ncr - c) * sizeof(LA_CF_T));
+                for (j = c; j < ncr; ++j) {
+                    row[j-c] = (LA_CF_T)x[j];
+                }
+                nps[c] = row;
+            }
+            for (i = 0; i < np; ++i) {
+                free(dm[i]);
+            }
+            free(dm);
+        }
+    }
+    nmod_mat_clear(S);
+    nmod_mat_clear(SP);
+    nmod_mat_clear(SI);
+    flint_set_num_threads(fthrds);
+    return nps;
+}
+#endif
 
 /* Interreduces the dense rows dm[0],...,dm[ncr-1] (NULL if there is no
  * pivot in this column), each row starts at its pivot column and has a
@@ -3310,7 +3450,16 @@ static void LA_FF(exact_sparse_linear_algebra)(
         if (learn) {
             kept = (uint8_t *)calloc((uint64_t)nrl, sizeof(uint8_t));
         }
-        if (mat->np > 0) {
+        LA_CF_T **kp = NULL;
+#ifdef LA_FLINT_DENSE
+        const hm_t * const npc = LA_FF(known_new_pivot_columns)(mat, st);
+        if (npc != NULL) {
+            kp = LA_FF(known_pivots_dense_rref)(dm, mat, npc, st->fc);
+        }
+#endif
+        if (kp != NULL) {
+            dm  = kp;
+        } else if (mat->np > 0) {
             dm  = LA_FF(exact_dense_linear_algebra)(dm, mat, st, rid, kept);
             dm  = LA_FF(interreduce_dense_matrix)(dm, mat->ncr, st->fc, st->nthrds);
         }
@@ -3658,3 +3807,4 @@ static void LA_FF(interreduce_matrix_rows)(
 #undef LA_MP_SHIFT
 #undef LA_ACC_T
 #undef LA_NR
+#undef LA_FLINT_DENSE

@@ -1033,6 +1033,86 @@ static void zz_rows_of_new_elements(
     free(lo);
 }
 
+#ifdef NEOGB_FLINT_DENSE_LA
+static int cmp_hm(
+        const void *a,
+        const void *b
+        )
+{
+    const hm_t x = *(const hm_t *)a;
+    const hm_t y = *(const hm_t *)b;
+    return (x > y) - (x < y);
+}
+
+/* the columns of the mat->np new pivots of a round whose matrix is stored
+ * in the trace, by increasing column, if they are not known yet (see
+ * tc_t): NULL otherwise */
+static hm_t *new_pivot_columns(
+        const trace_t * const tr,
+        const md_t * const md,
+        const mat_t * const mat
+        )
+{
+    len_t i;
+
+    if (md->trace_level != APPLY_TRACER || mat->np == 0
+            || (md->tc_state != 1 && md->tc_state != 2)) {
+        return NULL;
+    }
+    const tc_t * const tc = __atomic_load_n(tr->tc + md->trace_rd,
+            __ATOMIC_ACQUIRE);
+    if (tc == NULL || __atomic_load_n(&(tc->npc), __ATOMIC_ACQUIRE) != NULL) {
+        return NULL;
+    }
+    hm_t *npc = (hm_t *)malloc((unsigned long)(mat->np + 1) * sizeof(hm_t));
+    for (i = 0; i < mat->np; ++i) {
+        npc[i] = mat->tr[i][OFFSET];
+    }
+    qsort(npc, (unsigned long)mat->np, sizeof(hm_t), cmp_hm);
+    return npc;
+}
+
+/* stores the columns npc of the np new pivots of the round in its matrix
+ * in the trace if the new elements bs->hm[bl], ..., bs->hm[bl+np-1] have
+ * the lead terms of the trace: the later applications of the trace then
+ * know the pivot columns of the dense block of the rows to be reduced, see
+ * LA_FF(known_pivots_dense_rref). The matrix of this application is the
+ * one in the trace, or it was stored there and has the same columns as
+ * the one stored by another application at the same time: both come from
+ * basis elements with the supports of the trace. npc is freed if it is
+ * not taken. */
+static void record_new_pivot_columns(
+        trace_t *tr,
+        const len_t rd,
+        hm_t *npc,
+        const bs_t * const bs,
+        const len_t bl,
+        const len_t np
+        )
+{
+    len_t i;
+
+    const td_t * const td = tr->td + rd;
+    tc_t *tc = __atomic_load_n(tr->tc + rd, __ATOMIC_ACQUIRE);
+    int ok = tc != NULL && np == td->nlm;
+    if (ok) {
+        hm_t *a = (hm_t *)malloc((unsigned long)(2 * np + 1) * sizeof(hm_t));
+        hm_t *b = a + np;
+        for (i = 0; i < np; ++i) {
+            a[i] = bs->hm[bl+i][OFFSET];
+            b[i] = td->nlms[i];
+        }
+        qsort(a, (unsigned long)np, sizeof(hm_t), cmp_hm);
+        qsort(b, (unsigned long)np, sizeof(hm_t), cmp_hm);
+        ok = memcmp(a, b, (unsigned long)np * sizeof(hm_t)) == 0;
+        free(a);
+    }
+    if (!ok || !__sync_bool_compare_and_swap(&(tc->npc), NULL, npc)) {
+        free(npc);
+    }
+}
+#endif
+
 static int32_t compute_new_elements(
     mat_t *mat,
     bs_t *bs,
@@ -1116,11 +1196,21 @@ static int32_t compute_new_elements(
             return 1;
         }
     }
+#ifdef NEOGB_FLINT_DENSE_LA
+    /* the columns of the new pivots, before they are mapped back */
+    hm_t *npc = new_pivot_columns(md->tr, md, mat);
+#endif
     /* columns indices are mapped back to exponent hashes */
     if (mat->np > 0) {
         convert_sparse_matrix_rows_to_basis_elements(
                 -1, mat, bs, ht, sht, md);
     }
+#ifdef NEOGB_FLINT_DENSE_LA
+    if (npc != NULL) {
+        record_new_pivot_columns(md->tr, md->trace_rd, npc, bs, bs->ld,
+                mat->np);
+    }
+#endif
     md->tc_state = 0;
     if (sht == ht) {
         reset_matrix_columns(sht);

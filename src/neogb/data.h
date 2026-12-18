@@ -29,6 +29,16 @@
 #include <string.h> /* for memset et al. */
 #include <limits.h>
 #include <math.h>
+#include <flint/flint.h>
+
+/* From FLINT 3.7 on, FLINT's dense linear algebra modulo word-size primes
+ * (nmod_mat_inv, nmod_mat_mul) is faster than msolve's own on the dense
+ * blocks of the matrices of an applied trace, whose pivot columns are
+ * known, see LA_FF(known_pivots_dense_rref) in la_ff_common.c. With an
+ * older FLINT, msolve keeps its own dense linear algebra there. */
+#if __FLINT_RELEASE >= 30700
+#define NEOGB_FLINT_DENSE_LA
+#endif
 
 /* check if OpenMP is available */
 #ifdef _OPENMP
@@ -383,6 +393,12 @@ struct tc_t
     hi_t *hc;     /* if not NULL, the positions of the columns ncl,...,nc-1
                    * in the hash table of the input basis, which the
                    * applications of the trace share */
+    hm_t *npc;    /* if not NULL, the columns of the new pivots of the
+                   * round by increasing column, set by the first
+                   * application of the trace with this matrix whose new
+                   * elements have the lead terms of the trace, see
+                   * record_new_pivot_columns(); always NULL without
+                   * NEOGB_FLINT_DENSE_LA */
     len_t nru;    /* number of reducer rows */
     len_t nrl;    /* number of to be reduced rows */
     len_t ncl;    /* number of known pivot columns */

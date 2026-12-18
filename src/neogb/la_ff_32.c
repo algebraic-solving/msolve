@@ -2380,4 +2380,9 @@ static void compute_kernel_sat_ff_32(
 
 #define LA_ACC_BITS 32
 #define LA_ACC_REDUCED
+/* the dense blocks of the matrices of an applied trace are reduced by
+ * FLINT, see LA_FF(known_pivots_dense_rref) */
+#ifdef NEOGB_FLINT_DENSE_LA
+#define LA_FLINT_DENSE
+#endif
 #include "la_ff_common.c"

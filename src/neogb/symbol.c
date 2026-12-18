@@ -2675,6 +2675,7 @@ static void store_matrix_in_trace_cache(
         memcpy(tc->ev + (unsigned long)i * evl, sht->ev[hcm[mat->ncl+i]],
                 (unsigned long)evl * sizeof(exp_t));
     }
+    tc->npc = NULL;
     /* the columns are in the hash table the applications share */
     tc->hc  = NULL;
     if (sht == bs->ht && bs->ght) {

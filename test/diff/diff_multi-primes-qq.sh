@@ -4,14 +4,17 @@
 # primes at once where this pays off, which the small inputs of the tests
 # never reach. With NEOGB_MULTI_FORCE set they are applied this way
 # wherever possible, by both liftings (--gb-lifting 1 and 2), the Groebner
-# bases over Q must be the same.
+# bases over Q must be the same. NEOGB_MULTI_DENSE set to 0 or 1 makes the
+# passes eliminate the rows of each round one after the other or by the
+# dense elimination with the pivots known from the trace (multi_dense.c).
 
 source test/diff/diff_source.sh
 
+for dense in 0 1; do
 for gbl in 1 2; do
 for sig in -1 2; do
     for file in kat7-qq cyclic5-qq henrion5-qq bug-2nd-prime-bad; do
-        NEOGB_MULTI_FORCE=1 $(pwd)/msolve -f input_files/$file.ms \
+        NEOGB_MULTI_DENSE=$dense NEOGB_MULTI_FORCE=1 $(pwd)/msolve -f input_files/$file.ms \
               -o test/diff/$file.mp.res \
               --random-seed $seed \
               --signature-f4 $sig \
@@ -28,6 +31,7 @@ for sig in -1 2; do
         fi
         rm test/diff/$file.mp.res
     done
+done
 done
 done
 

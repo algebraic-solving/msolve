@@ -11,11 +11,13 @@
 # although they are good. The passes took them for bad primes and the
 # lifting never ended; such primes are now applied alone. On other C
 # libraries the walk of the primes differs and the test runs as an
-# ordinary one.
+# ordinary one. The rounds of the passes are eliminated row by row and by
+# the dense elimination with the known pivots (NEOGB_MULTI_DENSE).
 
 source test/diff/diff_source.sh
 
 code=1
+for dense in 0 1; do
 for gbl in 1 2; do
     if [ $gbl -eq 1 ]; then
         file=multi-primes-support-qq
@@ -26,7 +28,7 @@ for gbl in 1 2; do
     fi
     for sig in 0 -1; do
         for t in 1 2; do
-            NEOGB_MULTI_FORCE=1 $(pwd)/msolve -f input_files/$file.ms \
+            NEOGB_MULTI_DENSE=$dense NEOGB_MULTI_FORCE=1 $(pwd)/msolve -f input_files/$file.ms \
                   -o test/diff/$file.res \
                   --random-seed 1 \
                   --signature-f4 $sig \
@@ -44,6 +46,7 @@ for gbl in 1 2; do
             code=$((code + 2))
         done
     done
+done
 done
 
 normal_exit

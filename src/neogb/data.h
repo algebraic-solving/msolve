@@ -403,6 +403,12 @@ struct tc_t
     len_t nrl;    /* number of to be reduced rows */
     len_t ncl;    /* number of known pivot columns */
     len_t ncr;    /* number of other columns */
+    uint32_t mlt[2]; /* the least times of the applications of the round
+                      * in the passes of multi.c, in multiples of 1e-7 s,
+                      * with the rows reduced one after the other (mlt[0])
+                      * and by the dense elimination with the known pivots
+                      * (mlt[1]), 0 if not measured yet, see
+                      * ml_dense_choice(); updated atomically */
 };
 
 /* possible trace levels */

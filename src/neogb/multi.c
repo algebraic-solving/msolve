@@ -59,6 +59,9 @@ struct ml_t
     hm_t **hm;          /* the elements, COEFFS is the index of cf */
     uint32_t **cf;      /* their coefficients, ML per term */
     len_t ncf;          /* size of cf */
+    int dense;          /* the elimination of the rounds forced by
+                           NEOGB_MULTI_DENSE (0 or 1), -1 if not, see
+                           ml_dense_choice() */
 };
 
 /* x mod p for x < 2^63 by the pre-inverse mu = floor(2^64 / p): the
@@ -73,6 +76,8 @@ static inline uint64_t ml_mod(
     const uint64_t r = x - q * p;
     return r >= p ? r - p : r;
 }
+
+#include "multi_dense.c" /* the dense elimination with the known pivots */
 
 /* multiplies the coefficients of all active lanes of the row by the
  * inverse of their first coefficient; a lane whose first coefficient is
@@ -598,6 +603,203 @@ static len_t ml_reduced_row(
     return nr;
 }
 
+static int ml_cmp_hm(
+        const void *a,
+        const void *b
+        )
+{
+    const hm_t x = *(const hm_t *)a;
+    const hm_t y = *(const hm_t *)b;
+    return (x > y) - (x < y);
+}
+
+/* the columns of the new pivots of a round in its right part, those of the
+ * lead terms nlms[0], ..., nlms[nn-1] of its new elements, by increasing
+ * column to pp; hc holds the hash table positions of the columns. Returns
+ * 0 if they are not nn columns. */
+static int ml_new_pivot_columns(
+        const hm_t * const hc,
+        const len_t ncr,
+        const hm_t * const nlms,
+        const len_t nn,
+        len_t *pp
+        )
+{
+    len_t j, n = 0;
+
+    hm_t *s = (hm_t *)malloc((unsigned long)(nn + 1) * sizeof(hm_t));
+    memcpy(s, nlms, (unsigned long)nn * sizeof(hm_t));
+    qsort(s, nn, sizeof(hm_t), ml_cmp_hm);
+    int ok = 1;
+    for (j = 0; j < ncr && ok; ++j) {
+        if (bsearch(hc + j, s, nn, sizeof(hm_t), ml_cmp_hm) != NULL) {
+            if (n == nn) {
+                ok = 0;
+            } else {
+                pp[n++] = j;
+            }
+        }
+    }
+    free(s);
+    return ok && n == nn;
+}
+
+/* The elimination of a round of a pass: by ml_dense_round() (1) or row by row
+ * (0), see ml_round(). Unless NEOGB_MULTI_DENSE forces one, the first
+ * application of a round in a pass is made row by row, so that the trial
+ * of the passes, see lifting-gb.c, times them as before, the second one by
+ * ml_dense_round(), the later ones by the one taking less time, see
+ * ml_dense_record(). */
+static int ml_dense_choice(
+        const ml_t * const ml,
+        const tc_t * const tc
+        )
+{
+    if (ml->dense >= 0) {
+        return ml->dense;
+    }
+    const uint32_t t0 = __atomic_load_n(tc->mlt, __ATOMIC_RELAXED);
+    const uint32_t t1 = __atomic_load_n(tc->mlt + 1, __ATOMIC_RELAXED);
+    if (t0 == 0) {
+        return 0;
+    }
+    if (t1 == 0) {
+        return 1;
+    }
+    return t1 < t0;
+}
+
+/* records the time t in seconds of an application of the round of tc by
+ * the elimination e, see ml_dense_choice(): the least one is kept */
+static void ml_dense_record(
+        tc_t * const tc,
+        const int e,
+        const double t
+        )
+{
+    const double x  = t * 1e7 + 1;
+    const uint32_t v = x < (double)(UINT32_MAX - 1) ? (uint32_t)x : UINT32_MAX - 1;
+    uint32_t o = __atomic_load_n(tc->mlt + e, __ATOMIC_RELAXED);
+    while ((o == 0 || v < o) && !__atomic_compare_exchange_n(tc->mlt + e,
+                &o, v, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+}
+
+/* The elimination of a round by mld_rref(), see multi_dense.c: the rows to
+ * be reduced are reduced by the known pivots (in pairs if dr2 is not
+ * NULL, as in ml_round()), their remainders are put in reduced row
+ * echelon form with the pivots of the columns of the lead terms nlms of
+ * the nn new elements, part after part, see mld_split(); its rows become
+ * new pivots as by ml_new_pivot() once all parts are, each part being
+ * freed when its rows are converted. Returns 0, changing nothing but rc,
+ * rv, rc2 and rv2, if the round does not apply so: not as many rows to be
+ * reduced as new elements, a left column without a pivot, or pivots which
+ * are not those of all active lanes. */
+static int ml_dense_round(
+        ml_t *ml,
+        hm_t * const *rows,
+        const len_t nru,
+        const len_t nrl,
+        const len_t ncl,
+        const len_t nc,
+        const hm_t * const hc,
+        const hm_t * const nlms,
+        const len_t nn,
+        hm_t **piv,
+        uint32_t **pcf,
+        uint64_t *dr,
+        uint64_t *dr2,
+        hm_t *rc,
+        uint32_t *rv,
+        hm_t *rc2,
+        uint32_t *rv2,
+        hm_t **np,
+        uint32_t **npc,
+        len_t *nnp
+        )
+{
+    len_t i, j, k, l;
+
+    if (nn == 0 || nrl != nn) {
+        return 0;
+    }
+    len_t *pp = (len_t *)malloc((unsigned long)(nn + 1) * sizeof(len_t));
+    if (!ml_new_pivot_columns(hc, nc - ncl, nlms, nn, pp)) {
+        free(pp);
+        return 0;
+    }
+    mld_t d;
+    mld_init(&d, ml->p, ml->mu, ml->act, nn, nc - ncl, pp);
+    free(pp);
+    int ok = 1;
+    for (i = 0; i < nrl; i += dr2 != NULL ? 2 : 1) {
+        const len_t n2 = dr2 != NULL && i + 1 < nrl ? 2 : 1;
+        hm_t sc = nc;
+        for (len_t q = 0; q < n2; ++q) {
+            const hm_t * const r      = rows[nru+i+q];
+            const uint32_t * const cf = ml->cf[r[COEFFS]];
+            uint64_t * const x        = q == 0 ? dr : dr2;
+            for (j = 0; j < r[LENGTH]; ++j) {
+                const hm_t c = r[OFFSET+j];
+                for (l = 0; l < ML; ++l) {
+                    x[(unsigned long)c*ML + l] = cf[(unsigned long)j*ML + l];
+                }
+                if (c < sc) {
+                    sc = c;
+                }
+            }
+        }
+        len_t nr[2] = {0, 0};
+        if (n2 == 2) {
+            ml_reduce_rows2(ml, dr, dr2, sc, ncl, piv, pcf, rc, rv, nr,
+                    rc2, rv2, nr + 1);
+            mld_set_row(&d, i + 1, dr2 + (unsigned long)ncl * ML);
+        } else {
+            nr[0] = ml_reduce_row(ml, dr, sc, ncl, piv, pcf, rc, rv);
+        }
+        mld_set_row(&d, i, dr + (unsigned long)ncl * ML);
+        ok = ok && nr[0] == 0 && nr[1] == 0;
+    }
+    ok = ok && mld_split(&d) == 0;
+    /* the rows of the new pivots, monic in the active lanes */
+    hm_t **pr     = (hm_t **)malloc((unsigned long)(nn + 1) * sizeof(hm_t *));
+    uint32_t **pv = (uint32_t **)malloc((unsigned long)(nn + 1) * sizeof(uint32_t *));
+    len_t m = 0;
+    for (len_t q = 0; q < d.ns && ok; ++q) {
+        mld_t * const s = d.sub + q;
+        mld_fill(&d, q);
+        ok = mld_rref(s) == 0;
+        for (k = 0; k < s->nb && ok; ++k) {
+            const len_t n = mld_row(s, k, rc, rv);
+            hm_t *row = (hm_t *)malloc((unsigned long)(n + OFFSET) * sizeof(hm_t));
+            row[LENGTH]  = n;
+            row[PRELOOP] = n % UNROLL;
+            for (j = 0; j < n; ++j) {
+                row[OFFSET+j] = rc[j] + ncl;
+            }
+            pv[m] = (uint32_t *)malloc((unsigned long)n * ML * sizeof(uint32_t));
+            memcpy(pv[m], rv, (unsigned long)n * ML * sizeof(uint32_t));
+            pr[m++] = row;
+        }
+    }
+    mld_free(&d);
+    for (k = 0; k < m; ++k) {
+        if (ok) {
+            piv[pr[k][OFFSET]] = pr[k];
+            pcf[pr[k][OFFSET]] = pv[k];
+            np[*nnp]  = pr[k];
+            npc[*nnp] = pv[k];
+            (*nnp)++;
+        } else {
+            free(pr[k]);
+            free(pv[k]);
+        }
+    }
+    free(pr);
+    free(pv);
+    return ok;
+}
+
 /* applies the matrix of round rd stored in the trace, the new elements get
  * the lead terms nlms[0], ..., nlms[nn-1] and are appended to the basis;
  * for the final reduction (nlms == NULL) the reduced basis elements are
@@ -605,7 +807,7 @@ static len_t ml_reduced_row(
  * new elements, -1 if the round does not apply. */
 static int64_t ml_round(
         ml_t *ml,
-        const tc_t * const tc,
+        tc_t * const tc,
         const hm_t * const nlms,
         const len_t nn,
         const trace_t * const tr,
@@ -679,7 +881,16 @@ static int64_t ml_round(
     uint64_t *dr2  = pairs ? (uint64_t *)calloc((unsigned long)nc * ML, sizeof(uint64_t)) : NULL;
     hm_t *rc2      = pairs ? (hm_t *)malloc((unsigned long)(nc + 1) * sizeof(hm_t)) : NULL;
     uint32_t *rv2  = pairs ? (uint32_t *)malloc((unsigned long)(nc + 1) * ML * sizeof(uint32_t)) : NULL;
-    for (i = 0; i < nord && ok; i += pairs ? 2 : 1) {
+    /* the rows by the dense elimination with the known pivots, else, or if
+     * it does not apply, one after the other */
+    const int dense = nlms != NULL && ml_dense_choice(ml, tc);
+    const double rt = realtime();
+    int dn = 0;
+    if (dense) {
+        dn = ml_dense_round(ml, rows, nru, nrl, ncl, nc, hc, nlms, nn, piv,
+                pcf, dr, dr2, rc, rv, rc2, rv2, np, npc, &nnp);
+    }
+    for (i = 0; i < nord && ok && !dn; i += pairs ? 2 : 1) {
         const len_t np2 = pairs && i + 1 < nord ? 2 : 1;
         hm_t sc = nc;
         for (len_t q = 0; q < np2; ++q) {
@@ -780,6 +991,9 @@ static int64_t ml_round(
         free(pc);
         piv[c] = nrow;
         pcf[c] = npcf;
+    }
+    if (ok && nlms != NULL && dn == dense) {
+        ml_dense_record(tc, dn, realtime() - rt);
     }
 
     int64_t ret = -1;
@@ -1289,6 +1503,8 @@ static void ml_init(
         ml->mu[l]  = (uint64_t)(((unsigned __int128)1 << 64) / ml->p[l]);
     }
     ml->act = ((uint32_t)1 << n) - 1;
+    const char * const e = getenv("NEOGB_MULTI_DENSE");
+    ml->dense = e == NULL ? -1 : atoi(e) != 0;
 }
 
 /* room in ml for the ng input generators of the trace tr of F4 and the

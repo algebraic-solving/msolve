@@ -665,7 +665,7 @@ static inline void _avx2_matrix_vector_product(uint32_t * vec_res,
 #ifdef HAVE_AVX512_F
 
 // avx512 horizontal sum
-FLINT_FORCE_INLINE uint64_t _mm512_hsum(__m512i a)
+static inline uint64_t _mm512_hsum(__m512i a)
 {
     return _mm512_reduce_add_epi64(a);
 }

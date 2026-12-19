@@ -59,9 +59,8 @@ struct ml_t
     hm_t **hm;          /* the elements, COEFFS is the index of cf */
     uint32_t **cf;      /* their coefficients, ML per term */
     len_t ncf;          /* size of cf */
-    int dense;          /* the elimination of the rounds forced by
-                           NEOGB_MULTI_DENSE (0 or 1), -1 if not, see
-                           ml_dense_choice() */
+    int dense;          /* the elimination of the rounds forced (0 or
+                           1), -1 if not, see ml_dense_forced() */
 };
 
 /* x mod p for x < 2^63 by the pre-inverse mu = floor(2^64 / p): the
@@ -645,13 +644,24 @@ static int ml_new_pivot_columns(
 }
 
 /* the elimination of the rounds forced by NEOGB_MULTI_DENSE (0 or 1), -1 if
- * it is not, see ml_dense_choice() */
+ * it is not, see ml_dense_choice(). Without the AVX2 kernel of
+ * multi_dense.c the rounds are eliminated row by row: the portable one is
+ * slower (on an Apple M4 Max, NEON, the passes of square1.sZ took 5%
+ * longer when they timed it), it is only used where NEOGB_MULTI_DENSE is
+ * 1. */
 static int ml_dense_forced(
         void
         )
 {
     const char * const e = getenv("NEOGB_MULTI_DENSE");
-    return e == NULL ? -1 : atoi(e) != 0;
+    if (e != NULL) {
+        return atoi(e) != 0;
+    }
+#ifdef HAVE_AVX2
+    return -1;
+#else
+    return 0;
+#endif
 }
 
 /* The elimination of a round of a pass: by ml_dense_round() (1) or row by row

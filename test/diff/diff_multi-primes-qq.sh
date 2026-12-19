@@ -8,8 +8,8 @@
 # passes eliminate the rows of each round one after the other or by the
 # dense elimination with the pivots known from the trace (multi_dense.c);
 # unset, the trial passes time both ways and the passes take the faster
-# one for each round. With two threads, the passes of a batch run at the
-# same time.
+# one for each round (row by row without AVX2). With two threads, the
+# passes of a batch run at the same time.
 
 source test/diff/diff_source.sh
 

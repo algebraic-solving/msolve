@@ -1432,6 +1432,130 @@ static inline len_t find_reducer(
     return search_reducer(ri, sht->hd[m].sdm, sht->ev[m], bs);
 }
 
+
+/* Existence test for a divisor among the lead monomials, independent of
+ * the order of the leads: each lead is stored in the bucket of its rarest
+ * variable, a lead can only divide a monomial that contains that variable,
+ * so only the buckets of the variables of the monomial are scanned (the
+ * masks in blocks of 64 as in fr_find_reducer()). */
+typedef struct
+{
+    fr_red_idx_t v;     /* the leads bucket by bucket, sdm, vm and ev only */
+    len_t *bs;          /* bucket k is v[bs[k], bs[k+1]) */
+    len_t *vk;          /* the exponent positions of the variables */
+    len_t nvk;
+    int unit;           /* a lead monomial without variables */
+} fr_ex_t;
+
+static void fr_ex_initialize(
+        fr_ex_t *ex,
+        const bs_t * const bs
+        )
+{
+    len_t i, k;
+    const len_t n   = bs->lml;
+    const len_t evl = bs->ht->evl;
+    const len_t ebl = bs->ht->ebl;
+    ex->nvk = 0;
+    ex->vk  = (len_t *)malloc((unsigned long)evl * sizeof(len_t));
+    for (k = 1; k < evl; ++k) {
+        if (k != ebl) {
+            ex->vk[ex->nvk++] = k;
+        }
+    }
+    len_t *cnt = (len_t *)calloc((unsigned long)evl + 1, sizeof(len_t));
+    for (i = 0; i < n; ++i) {
+        const exp_t * const e = bs->ht->ev[bs->hm[bs->lmps[i]][OFFSET]];
+        for (k = 0; k < ex->nvk; ++k) {
+            cnt[ex->vk[k]] += e[ex->vk[k]] != 0;
+        }
+    }
+    len_t *bk = (len_t *)malloc((unsigned long)(n + 1) * sizeof(len_t));
+    ex->unit = 0;
+    ex->bs   = (len_t *)calloc((unsigned long)evl + 2, sizeof(len_t));
+    for (i = 0; i < n; ++i) {
+        const exp_t * const e = bs->ht->ev[bs->hm[bs->lmps[i]][OFFSET]];
+        len_t best = 0;
+        for (k = 0; k < ex->nvk; ++k) {
+            const len_t v = ex->vk[k];
+            if (e[v] != 0 && (best == 0 || cnt[v] < cnt[best])) {
+                best = v;
+            }
+        }
+        bk[i] = best;
+        ex->unit |= best == 0 && n > 0;
+        ex->bs[best+1]++;
+    }
+    for (k = 0; k <= evl; ++k) {
+        ex->bs[k+1] += ex->bs[k];
+    }
+    fr_red_idx_t *v = &ex->v;
+    v->n    = n;
+    v->evl  = evl;
+    v->ebl  = ebl;
+    v->sdm  = (sdm_t *)malloc((unsigned long)(n + 1) * sizeof(sdm_t));
+    v->vm   = (uint64_t *)malloc((unsigned long)(n + 1) * sizeof(uint64_t));
+    v->ev   = (exp_t *)malloc((unsigned long)(n + 1) * evl * sizeof(exp_t));
+    v->pos  = NULL;
+    v->rend = NULL;
+    len_t *fill = (len_t *)malloc((unsigned long)(evl + 1) * sizeof(len_t));
+    memcpy(fill, ex->bs, (unsigned long)(evl + 1) * sizeof(len_t));
+    for (i = 0; i < n; ++i) {
+        const len_t q = fill[bk[i]]++;
+        const exp_t * const e = bs->ht->ev[bs->hm[bs->lmps[i]][OFFSET]];
+        v->sdm[q] = bs->lm[i];
+        v->vm[q]  = fr_reducer_variable_mask(e, evl, ebl);
+        memcpy(v->ev + (unsigned long)q * evl, e, (unsigned long)evl * sizeof(exp_t));
+    }
+    free(fill);
+    free(bk);
+    free(cnt);
+}
+
+static void fr_ex_free(
+        fr_ex_t *ex
+        )
+{
+    free(ex->v.sdm);
+    free(ex->v.vm);
+    free(ex->v.ev);
+    free(ex->bs);
+    free(ex->vk);
+}
+
+static inline int fr_ex_has_divisor(
+        const fr_ex_t * const ex,
+        const sdm_t ms,
+        const exp_t * const e
+        )
+{
+    if (ex->unit) {
+        return 1;
+    }
+    const len_t evl   = ex->v.evl;
+    const sdm_t ns    = ~ms;
+    const uint64_t nv = ~fr_reducer_variable_mask(e, evl, ex->v.ebl);
+    for (len_t j = 0; j < ex->nvk; ++j) {
+        const len_t k = ex->vk[j];
+        if (e[k] == 0) {
+            continue;
+        }
+        const len_t hi = ex->bs[k+1];
+        for (len_t l0 = ex->bs[k]; l0 < hi; l0 += 64) {
+            uint64_t bits = fr_reducer_candidates(&ex->v, l0,
+                    hi - l0 < 64 ? hi : l0 + 64, ns, nv);
+            while (bits != 0) {
+                const len_t l = l0 + (len_t)__builtin_ctzll(bits);
+                bits &= bits - 1;
+                if (exp_is_multiple(e, ex->v.ev + (unsigned long)l * evl, evl)) {
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 /* the rows of the multiples of basis elements are the same in many
  * rounds of F4. If the terms of the rows are kept in the hash table of the
  * basis, rows already made are copied from a cache instead of looking up
@@ -1879,11 +2003,13 @@ static void symbolic_preprocessing(
     exp_t *ems    = NULL;
 
     red_idx_t ri;
+    fr_ex_t exi;
     fr_red_idx_t fri;
     if (md->zz != 0) {
         initialize_reducer_index(&ri, bs, md->zz);
     } else {
         fr_initialize_reducer_index(&fri, bs);
+        fr_ex_initialize(&exi, bs);
     }
 
     /* the reducers of the monomials found in earlier rounds */
@@ -1962,8 +2088,14 @@ static void symbolic_preprocessing(
                     continue;
                 }
             }
-            red[j]  = md->zz != 0 ? find_reducer(bs, &ri, cols[j], sht)
-                : fr_find_reducer(bs, &fri, cols[j], sht);
+            if (md->zz != 0) {
+                red[j] = find_reducer(bs, &ri, cols[j], sht);
+            } else if (!fr_ex_has_divisor(&exi, sht->hd[cols[j]].sdm,
+                        sht->ev[cols[j]])) {
+                red[j] = 0;
+            } else {
+                red[j] = fr_find_reducer(bs, &fri, cols[j], sht);
+            }
         }
         if (use_rdc && !hit) {
             /* the reducers are checked against all elements made so far */
@@ -2061,6 +2193,7 @@ static void symbolic_preprocessing(
         free_reducer_index(&ri);
     } else {
         fr_free_reducer_index(&fri);
+        fr_ex_free(&exi);
     }
     free(posof);
     free(cols);

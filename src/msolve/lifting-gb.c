@@ -2871,9 +2871,9 @@ static void *gb_apply_worker(void *p){
    trace at single primes, which are used as the others. The passes of a
    batch, all at the same time, compete more for the caches and the
    memory, so the passes the trial takes are only kept if their first
-   batch costs less per bit than GB_PASS_GAIN times the single primes,
-   timed under the load of all threads too. With one thread the trial
-   alone decides. */
+   batch costs less per bit than the bound of the trial, see GB_PASS_GAIN,
+   the single primes timed under the load of all threads too. With one
+   thread the trial alone decides. */
 #define GB_PASS_PRIMES MULTI_PRIMES
 #define GB_PASS_MAX_TIME 0.25
 #define GB_PASS_MIN_BATCHES 4
@@ -2882,19 +2882,35 @@ static void *gb_apply_worker(void *p){
 #define GB_PASS_TRIAL_BATCH 2
 /* the passes are taken where they cost less than GB_PASS_GAIN times
    the single applications per bit of the modulus, the copy of the
-   images of each prime into the lifting data included; the margin is
-   for the rest of the lifting, which grows a little with the number of
-   primes (passes need about 1.7 times as many primes as 52 bit ones) */
+   images of each prime into the lifting data included; the margin is for
+   the rest of the lifting, which grows a little with the number of primes
+   (passes need about 1.7 times as many primes as 52 bit ones), for the
+   primes of the last batch which are not needed and for the noise of the
+   times of the trials. With single primes of 31 bits, the passes need as
+   many primes, and the trials made once the single primes gave
+   GB_PASS_MIN_BATCHES batches of passes, the second one with one thread
+   and those with several threads, see GB_PASS_MAX_TIME, take the margin
+   GB_PASS_GAIN_31 (on KLYZ22, passes whose cost was 0.84 to 0.89 times
+   that of the single primes made the whole computation 1.12 times as
+   fast on an Intel Core Ultra 9 285H); the first trial with one thread,
+   after GB_PASS_TRIAL_BATCH primes, keeps GB_PASS_GAIN: few primes may
+   be needed (on kat12, passes costing 0.93 times as much made the
+   computation 1.1 times as slow on the same machine). */
 #define GB_PASS_GAIN 0.85
+#define GB_PASS_GAIN_31 0.95
 /* The first trial pass reduces the rows of the rounds of the trace one
    after the other. Where the passes are not taken then, a second one,
-   after the next batch of single primes, eliminates the rounds the dense
+   after a later batch of single primes, eliminates the rounds the dense
    way, see core_f4_multi_round_times(), and the passes are taken if a
    pass eliminating each round the faster way, as the later passes do,
-   costs less per bit than GB_PASS_GAIN times the single applications. The
-   second trial is only made if the first one costs less than
-   GB_PASS_DENSE_MAX times that bound: the dense way made the trial passes
-   at most about 1.5 times as fast on the systems tried. */
+   stays below the bound, see GB_PASS_GAIN. The second trial is only made
+   if the first one costs less than GB_PASS_DENSE_MAX times that bound:
+   the dense way made the trial passes at most about 1.5 times as fast on
+   the systems tried. It is also only made once the single primes gave
+   GB_PASS_MIN_BATCHES batches of passes, see GB_PASS_MAX_TIME: on systems
+   which need few primes, such as katsura and eco ones, a pass that is not
+   taken, or whose primes are not all needed, costs more than the dense
+   way saves. */
 #define GB_PASS_DENSE_MAX 2.0
 /* in passes, a prime costs about this share of a single application of
    the trace (0.42 to 0.5 on bruno, zimmermann, chandra-13 and henrion7):
@@ -3171,12 +3187,12 @@ restart:
     dlift->par = nb;
     /* Passes at GB_PASS_PRIMES primes of 31 bits per thread, see
        GB_PASS_PRIMES, are taken after one or two trial passes, each
-       following a batch of single primes from the batch
-       GB_PASS_TRIAL_BATCH on, see GB_PASS_DENSE_MAX; a batch then holds
-       GB_PASS_PRIMES primes per thread, a batch with a trial pass nb +
-       GB_PASS_PRIMES. Only traces learned by F4 are applied this way; for
-       an elimination order computed via the DRL Groebner basis, both
-       traces, see core_f4_multi(). */
+       following a batch of single primes, see GB_PASS_TRIAL_BATCH and
+       GB_PASS_DENSE_MAX; a batch then holds GB_PASS_PRIMES primes per
+       thread, a batch with a trial pass nb + GB_PASS_PRIMES. Only traces
+       learned by F4 are applied this way; for an elimination order
+       computed via the DRL Groebner basis, both traces, see
+       core_f4_multi(). */
     const int bmax = nb * (GB_PASS_PRIMES + 1);
     int passes = 0;
     /* the trial pass to be made next, 1 for the first one and 2 for the
@@ -3420,8 +3436,12 @@ restart:
           /* the tests set NEOGB_MULTI_FORCE to take the passes wherever
              they are possible */
           const int force = getenv("NEOGB_MULTI_FORCE") != NULL;
+          /* with one thread the first trial is made early, so that the
+             passes pay off sooner; the second one, as the trials with
+             several threads, once the single primes gave
+             GB_PASS_MIN_BATCHES batches of passes, see GB_PASS_DENSE_MAX */
           if(pass_trial
-             && nsingle >= (nb > 1 && !force
+             && nsingle >= ((nb > 1 || pass_trial == 2) && !force
                             ? GB_PASS_MIN_BATCHES * GB_PASS_PRIMES
                             : GB_PASS_TRIAL_BATCH)){
             /* the first trial pass (0) or the second one (1) */
@@ -3532,9 +3552,11 @@ restart:
                 bcnt = nb + GB_PASS_PRIMES;
                 /* the cost per bit of the modulus which the passes must
                    stay below, the copy of the images of a prime into the
-                   lifting data included */
+                   lifting data included, see GB_PASS_GAIN */
                 const double tc = ncopy > 0 ? tcopy / ncopy : 0;
-                const double tbound = GB_PASS_GAIN * (ts + tc) / pbits;
+                const double gain = pbits == 31 && (nb > 1 || tr == 1)
+                  ? GB_PASS_GAIN_31 : GB_PASS_GAIN;
+                const double tbound = gain * (ts + tc) / pbits;
                 /* after the second trial pass, the time of a pass
                    eliminating each round the faster way, from the sums of
                    the times of the rounds timed both ways */
@@ -3547,9 +3569,9 @@ restart:
                 const int few = __builtin_popcount(und) <= GB_PASS_PRIMES / 2;
                 passes = (force || (tp / GB_PASS_PRIMES + tc) / 31.0 < tbound)
                   && few;
-                /* the second trial pass, after the next batch; with
-                   NEOGB_MULTI_FORCE it is made wherever possible, for the
-                   tests */
+                /* the second trial pass, see GB_PASS_DENSE_MAX; with
+                   NEOGB_MULTI_FORCE it is made wherever possible, after
+                   the next batch, for the tests */
                 if(tr == 0 && few && nd > 0
                    && (force || (!passes && (tp / GB_PASS_DENSE_MAX
                                   / GB_PASS_PRIMES + tc) / 31.0 < tbound))){

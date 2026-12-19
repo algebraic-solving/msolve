@@ -1,0 +1,9 @@
+# LeakSanitizer suppressions for `make check` in the AddressSanitizer build
+# (ASAN_OPTIONS=detect_leaks=1, LSAN_OPTIONS=suppressions=test/lsan.supp).
+# Keep each entry narrow and say why it is here.
+
+# Unit test programs that return without freeing their fixtures (input
+# data, matrices); the library code they call is checked through the
+# msolve binary in the diff tests.
+leak:build_matrixn_
+leak:line_endings_support

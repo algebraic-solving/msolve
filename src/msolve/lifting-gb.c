@@ -2871,8 +2871,7 @@ static void *gb_apply_worker(void *p){
    trace at single primes, which are used as the others. The passes of a
    batch, all at the same time, compete more for the caches and the
    memory, so the passes the trial takes are only kept if their first
-   batch costs less per bit than the bound of the trial, see GB_PASS_GAIN,
-   the single primes timed under the load of all threads too. With one
+   batch stays below the bound of the trial, see gb_pass_cost(). With one
    thread the trial alone decides. */
 #define GB_PASS_PRIMES MULTI_PRIMES
 #define GB_PASS_MAX_TIME 0.25
@@ -2881,9 +2880,8 @@ static void *gb_apply_worker(void *p){
    also compiles the rounds of the trace, see core_f4_multi() */
 #define GB_PASS_TRIAL_BATCH 2
 /* the passes are taken where they cost less than GB_PASS_GAIN times
-   the single applications per bit of the modulus, the copy of the
-   images of each prime into the lifting data included; the margin is for
-   the rest of the lifting, which grows a little with the number of primes
+   the single applications, see gb_pass_cost(); the margin is for the
+   rest of the lifting, which grows a little with the number of primes
    (passes need about 1.7 times as many primes as 52 bit ones), for the
    primes of the last batch which are not needed and for the noise of the
    times of the trials. With single primes of 31 bits, the passes need as
@@ -2912,6 +2910,22 @@ static void *gb_apply_worker(void *p){
    taken, or whose primes are not all needed, costs more than the dense
    way saves. */
 #define GB_PASS_DENSE_MAX 2.0
+
+/* the elapsed time per bit of the modulus of the primes of b bits
+   computed by nb threads, n at a time by each thread in t seconds, the
+   lifting of each prime taking tl seconds more: it is made by one thread
+   while the others wait, its share grows with the number of threads (on
+   random2_8_8 with 8 threads, passes costing 0.81 times as much per bit as
+   single primes of 52 bits made the computation slower). With one thread
+   it is not counted: the lifting of the first primes, whose
+   reconstructions are tried more often, does not tell that of the next
+   ones (on random2_8_8, the lifting of a prime of 52 bits took 0.4 ms at
+   the trial, that of all primes took 3.2 s with single primes, and 2.7 s
+   with passes, which needed 1.7 times as many) */
+static inline double gb_pass_cost(const double t, const int n, const int nb,
+                                  const double tl, const int b){
+  return (t / n / nb + tl) / b;
+}
 /* in passes, a prime costs about this share of a single application of
    the trace (0.42 to 0.5 on bruno, zimmermann, chandra-13 and henrion7):
    the cost of a prime estimated from the trace (see lll_prime_cost) is
@@ -3201,18 +3215,21 @@ restart:
     int pass_trial = msolve_multi_primes && fc == 0 && lthrds == 1
       && st->zz_unit == 0 && core_f4_multi_learned(st);
     double tptrial = 0, tstrial = 0;
-    /* with several threads, the bound of the cost per bit of the passes
-       taken by the trial, checked by their first batch, see
-       GB_PASS_MAX_TIME, 0 once it is */
-    double tpcheck = 0;
+    /* with several threads, the time of a single prime and the margin of
+       the trial which took the passes, whose first batch is checked against
+       them, see GB_PASS_MAX_TIME, 0 once it is */
+    double tscheck = 0, gcheck = 0;
     /* the last prime of pbits bits taken, and the last one of 31 bits of
        the passes where pbits is 52 */
     uint64_t gcur = prime;
-    /* the single batches done, and the time of the copies of the images
-       of the primes into the lifting data, see modpgbs_set() */
+    /* the single batches done, and the time of the lifting of the primes
+       after the first one, from the copy of their images into the lifting
+       data, see modpgbs_set(), to the next one, see gb_pass_cost(); rl is
+       the start of the lifting of the current prime, -1 if not timed */
     int nsingle = 0;
-    double tcopy = 0;
-    int ncopy = 0;
+    double tlift = 0;
+    int nlift = 0;
+    double rl = -1;
     uint64_t p31 = pbits == 52 ? gb_random_prime(31) : 0;
     int bcnt = nb;
     uint64_t *bprimes = (uint64_t *)malloc(bmax * sizeof(uint64_t));
@@ -3229,6 +3246,14 @@ restart:
     int batch0 = dlift->batch;
     while(apply){
 
+      if(rl >= 0){
+        tlift += realtime() - rl;
+        nlift++;
+        rl = -1;
+      }
+      /* the lifting time of a prime with several threads, see
+         gb_pass_cost() */
+      const double tl = nb > 1 && nlift > 0 ? tlift / nlift : 0;
       if(bpos == bcnt){
 #ifdef __GLIBC__
         if(dlift->S != trimmed){
@@ -3321,29 +3346,29 @@ restart:
             passes = 0;
             dlift->batch = nb;
           }
-          if(passes && tpcheck > 0){
+          if(passes && tscheck > 0){
             /* the first batch of passes by several threads, see
                GB_PASS_MAX_TIME: the mean time of their passes */
-            double tl = 0;
+            double tpl = 0;
             int nl = 0;
             for(int t = 0; t < nb; t++){
               if(pok[t]){
-                tl += ptm[t];
+                tpl += ptm[t];
                 nl++;
               }
             }
-            tl = nl > 0 ? tl / nl : 0;
-            const double tc = ncopy > 0 ? tcopy / ncopy : 0;
+            tpl = nl > 0 ? tpl / nl : 0;
             if(getenv("NEOGB_MULTI_FORCE") == NULL
-               && (tl / GB_PASS_PRIMES + tc) / 31.0 >= tpcheck){
+               && gb_pass_cost(tpl, GB_PASS_PRIMES, nb, tl, 31)
+               >= gcheck * gb_pass_cost(tscheck, 1, nb, tl, pbits)){
               passes = 0;
               dlift->batch = nb;
             }
             if(info_level > 1){
               fprintf(VERBSTREAM, "(%d passes at once: %.4f s, %d primes "
-                      "left%s)", nl, tl, nund, passes ? "" : ", no passes");
+                      "left%s)", nl, tpl, nund, passes ? "" : ", no passes");
             }
-            tpcheck = 0;
+            tscheck = 0;
           }
           st->nthrds = nthreads;
           bcnt = np;
@@ -3550,13 +3575,11 @@ restart:
                   }
                 }
                 bcnt = nb + GB_PASS_PRIMES;
-                /* the cost per bit of the modulus which the passes must
-                   stay below, the copy of the images of a prime into the
-                   lifting data included, see GB_PASS_GAIN */
-                const double tc = ncopy > 0 ? tcopy / ncopy : 0;
+                /* the cost which the passes must stay below, see
+                   gb_pass_cost() and GB_PASS_GAIN */
                 const double gain = pbits == 31 && (nb > 1 || tr == 1)
                   ? GB_PASS_GAIN_31 : GB_PASS_GAIN;
-                const double tbound = gain * (ts + tc) / pbits;
+                const double tbound = gain * gb_pass_cost(ts, 1, nb, tl, pbits);
                 /* after the second trial pass, the time of a pass
                    eliminating each round the faster way, from the sums of
                    the times of the rounds timed both ways */
@@ -3567,14 +3590,18 @@ restart:
                 /* no passes either if most of the primes of the pass are
                    left to single applications */
                 const int few = __builtin_popcount(und) <= GB_PASS_PRIMES / 2;
-                passes = (force || (tp / GB_PASS_PRIMES + tc) / 31.0 < tbound)
+                passes = (force
+                          || gb_pass_cost(tp, GB_PASS_PRIMES, nb, tl, 31)
+                          < tbound)
                   && few;
                 /* the second trial pass, see GB_PASS_DENSE_MAX; with
                    NEOGB_MULTI_FORCE it is made wherever possible, after
                    the next batch, for the tests */
                 if(tr == 0 && few && nd > 0
-                   && (force || (!passes && (tp / GB_PASS_DENSE_MAX
-                                  / GB_PASS_PRIMES + tc) / 31.0 < tbound))){
+                   && (force || (!passes
+                                 && gb_pass_cost(tp / GB_PASS_DENSE_MAX,
+                                                 GB_PASS_PRIMES, nb, tl, 31)
+                                 < tbound))){
                   pass_trial = 2;
                   tptrial = tq;
                   tstrial = ts;
@@ -3582,7 +3609,8 @@ restart:
                 }
                 if(passes){
                   dlift->batch = nb * GB_PASS_PRIMES;
-                  tpcheck = nb > 1 ? tbound : 0;
+                  tscheck = nb > 1 ? ts : 0;
+                  gcheck = gain;
                 }
                 if(info_level > 1){
                   if(tr == 0){
@@ -3594,8 +3622,10 @@ restart:
                             "bits, dense: %.4f s, each round the faster "
                             "way: %.4f s, ", GB_PASS_PRIMES, tq, tp);
                   }
-                  fprintf(VERBSTREAM, "one prime of %d bits: %.4f s, copy of "
-                          "a prime: %.4f s%s)", pbits, ts, tc,
+                  fprintf(VERBSTREAM, "one prime of %d bits: %.4f s, lifting "
+                          "of a prime: %.4f s, ratio %.2f%s)", pbits, ts, tl,
+                          gb_pass_cost(tp, GB_PASS_PRIMES, nb, tl, 31)
+                          / gb_pass_cost(ts, 1, nb, tl, pbits),
                           passes ? ", passes" : "");
                 }
               }
@@ -3625,6 +3655,9 @@ restart:
         }
       }
       const int bi = bpos++;
+      if(nprimes > 0){
+        rl = realtime();
+      }
       prime = bprimes[bi];
       stf4 = bstf4[bi];
       msd->bad_primes[0] = bbad[bi];
@@ -3642,11 +3675,8 @@ restart:
 
       if(bbs[bi] != NULL){
         /* copy of data for multi-mod computation */
-        const double rtc = realtime();
         modpgbs_set((*modgbsp), bbs[bi], bbs[bi]->ht, prime, dlift->S, st->nev,
                     nthreads);
-        tcopy += realtime() - rtc;
-        ncopy++;
         free_basis_and_only_local_hash_table_data(&(bbs[bi]));
       }
 

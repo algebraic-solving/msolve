@@ -131,70 +131,113 @@ static int sep_cmp_drl(const void *a, const void *b) {
   return 0;
 }
 
+/* incremental Berlekamp-Massey for a sequence over F_p: feed the points
+ * seq[0], seq[1], ... one at a time with sep_bm_point (point n must be in
+ * seq[n] when it is passed), and read the current linear complexity in
+ * L. The connection polynomial is C (C[0] = 1), with B and T as scratch;
+ * all three buffers have length D + 1, where D bounds the degree of the
+ * recurrence */
+typedef struct {
+  long D;
+  long L;      /* current linear complexity */
+  long m;      /* shift of the last discrepancy */
+  mp_limb_t b; /* last discrepancy */
+  mp_limb_t *C, *B, *T;
+} sep_bm_t;
+
+static void sep_bm_init(sep_bm_t *bm, long D, mp_limb_t *C, mp_limb_t *B,
+                        mp_limb_t *T) {
+  bm->D = D;
+  bm->L = 0;
+  bm->m = 1;
+  bm->b = 1;
+  bm->C = C;
+  bm->B = B;
+  bm->T = T;
+  memset(C, 0, (D + 1) * sizeof(mp_limb_t));
+  memset(B, 0, (D + 1) * sizeof(mp_limb_t));
+  C[0] = B[0] = 1;
+}
+
+static void sep_bm_point(sep_bm_t *bm, const mp_limb_t *seq, long n,
+                         nmod_t mod) {
+  mp_limb_t *const C = bm->C;
+  mp_limb_t *const B = bm->B;
+  mp_limb_t *const T = bm->T;
+  const long D = bm->D;
+  const long L = bm->L;
+  const long m = bm->m;
+  mp_limb_t d = seq[n];
+  for (long k = 1; k <= L; k++) {
+    d = nmod_add(d, nmod_mul(C[k], seq[n - k], mod), mod);
+  }
+  if (d == 0) {
+    bm->m = m + 1;
+    return;
+  }
+  const mp_limb_t coef = nmod_mul(d, n_invmod(bm->b, mod.n), mod);
+  const int update = (2 * L <= n);
+  if (update) {
+    memcpy(T, C, (D + 1) * sizeof(mp_limb_t));
+  }
+  for (long k = 0; k + m <= D; k++) {
+    if (B[k]) {
+      C[k + m] = nmod_sub(C[k + m], nmod_mul(coef, B[k], mod), mod);
+    }
+  }
+  if (update) {
+    bm->L = n + 1 - L;
+    memcpy(B, T, (D + 1) * sizeof(mp_limb_t));
+    bm->b = d;
+    bm->m = 1;
+  } else {
+    bm->m = m + 1;
+  }
+}
+
 /* degree of the minimal polynomial of the dense dquot x dquot matrix mat
- * (row major), computed from a Wiedemann sequence of length 2 dquot */
+ * (row major), computed from a Wiedemann sequence. The sequence
+ * s_k = u M^k r is generated one point at a time and fed to
+ * Berlekamp-Massey, which stops as soon as the recurrence is certified
+ * to generate the whole sequence: writing C for the current connection
+ * polynomial of linear complexity L after N = k + 1 points, the relation
+ * s_n + sum_j C_j s_{n - j} = 0 (j = 1..L) holds for n = L..N - 1, i.e.
+ * u M^j Ctilde(M) r = 0 for j = 0..N - L - 1, where Ctilde is the
+ * reversal of C; this sequence satisfies the monic recurrence of the
+ * minimal polynomial (degree at most D), so N - L >= D zeros force it to
+ * vanish identically, the recurrence then holds at every n >= L, and L is
+ * the degree of the minimal polynomial. *nseq receives the number of
+ * valid points in seq */
 static long sep_minpoly_degree(const mp_limb_t *mat, long D, const mp_limb_t *u,
                                const mp_limb_t *r, nmod_t mod,
                                mp_limb_t *x, mp_limb_t *y, mp_limb_t *seq,
-                               mp_limb_t *C, mp_limb_t *B, mp_limb_t *T) {
+                               mp_limb_t *C, mp_limb_t *B, mp_limb_t *T,
+                               long *nseq) {
   const long len = 2 * D;
+  const dot_params_t params = _nmod_vec_dot_params(D, mod);
+  sep_bm_t bm;
+  sep_bm_init(&bm, D, C, B, T);
   memcpy(x, r, D * sizeof(mp_limb_t));
   for (long k = 0; k < len; k++) {
-    unsigned __int128 acc = 0;
-    for (long i = 0; i < D; i++) {
-      acc += (unsigned __int128)u[i] * x[i];
+    seq[k] = _nmod_vec_dot(u, x, D, mod, params);
+    sep_bm_point(&bm, seq, k, mod);
+    if ((k + 1) - bm.L >= D) {
+      *nseq = k + 1;
+      return bm.L;
     }
-    seq[k] = (mp_limb_t)(acc % mod.n);
     if (k == len - 1) {
       break;
     }
     for (long i = 0; i < D; i++) {
       const mp_limb_t *row = mat + i * D;
-      unsigned __int128 a = 0;
-      for (long j = 0; j < D; j++) {
-        a += (unsigned __int128)row[j] * x[j];
-      }
-      y[i] = (mp_limb_t)(a % mod.n);
+      y[i] = _nmod_vec_dot(row, x, D, mod, params);
     }
     mp_limb_t *tmp = x;
     x = y;
     y = tmp;
   }
-  /* Berlekamp-Massey; the recurrence has degree at most D */
-  long L = 0, m = 1;
-  mp_limb_t b = 1;
-  memset(C, 0, (D + 1) * sizeof(mp_limb_t));
-  memset(B, 0, (D + 1) * sizeof(mp_limb_t));
-  C[0] = B[0] = 1;
-  for (long n = 0; n < len; n++) {
-    mp_limb_t d = seq[n];
-    for (long k = 1; k <= L; k++) {
-      d = nmod_add(d, nmod_mul(C[k], seq[n - k], mod), mod);
-    }
-    if (d == 0) {
-      m++;
-      continue;
-    }
-    const mp_limb_t coef = nmod_mul(d, n_invmod(b, mod.n), mod);
-    const int update = (2 * L <= n);
-    if (update) {
-      memcpy(T, C, (D + 1) * sizeof(mp_limb_t));
-    }
-    for (long k = 0; k + m <= D; k++) {
-      if (B[k]) {
-        C[k + m] = nmod_sub(C[k + m], nmod_mul(coef, B[k], mod), mod);
-      }
-    }
-    if (update) {
-      L = n + 1 - L;
-      memcpy(B, T, (D + 1) * sizeof(mp_limb_t));
-      b = d;
-      m = 1;
-    } else {
-      m++;
-    }
-  }
-  return L;
+  *nseq = len;
+  return bm.L;
 }
 
 
@@ -574,9 +617,10 @@ static long sep_degree(sep_degree_t *sd, const int32_t *c) {
   const long D = mm->D;
   const nmod_t mod = mm->mod;
   if (sd->par == NULL) {
+    long nseq;
     sep_form_matrix(sd->mat, c, mm);
     return sep_minpoly_degree(sd->mat, D, sd->u, sd->r, mod, sd->x, sd->y,
-                              sd->seq, sd->C, sd->B, sd->T);
+                              sd->seq, sd->C, sd->B, sd->T, &nseq);
   }
   const param_t *par = sd->par;
   const long d = nmod_poly_degree(par->elim);
@@ -592,22 +636,30 @@ static long sep_degree(sep_degree_t *sd, const int32_t *c) {
     }
   }
   nmod_poly_one(pw);
-  for (long k = 0; k < 2 * d; k++) {
+  /* sequence s_k = l . a^k (k < 2 d) fed to Berlekamp-Massey as it is
+   * generated: the degree of the minimal polynomial of a is at most d =
+   * dim F_p[t]/(Q), and the recurrence is certified once N - L >= d
+   * points, where N is the number of points generated and L the current
+   * linear complexity (same argument as in sep_minpoly_degree, with the
+   * algebra F_p[t]/(Q) in place of the matrix algebra) */
+  const long len = 2 * d;
+  sep_bm_t bm;
+  sep_bm_init(&bm, d, sd->C, sd->B, sd->T);
+  for (long k = 0; k < len; k++) {
     sd->seq[k] = _nmod_vec_dot(sd->l, pw->coeffs, pw->length, mod,
                                _nmod_vec_dot_params(pw->length, mod));
-    if (k < 2 * d - 1) {
-      nmod_poly_mulmod_preinv(pw, pw, a, par->elim, sd->Qinv);
+    sep_bm_point(&bm, sd->seq, k, mod);
+    if ((k + 1) - bm.L >= d) {
+      break;
     }
+    if (k == len - 1) {
+      break;
+    }
+    nmod_poly_mulmod_preinv(pw, pw, a, par->elim, sd->Qinv);
   }
-  nmod_berlekamp_massey_t BM;
-  nmod_berlekamp_massey_init(BM, mod.n);
-  nmod_berlekamp_massey_add_points(BM, sd->seq, 2 * d);
-  nmod_berlekamp_massey_reduce(BM);
-  const long deg = nmod_poly_degree(nmod_berlekamp_massey_V_poly(BM));
-  nmod_berlekamp_massey_clear(BM);
   nmod_poly_clear(a);
   nmod_poly_clear(pw);
-  return deg;
+  return bm.L;
 }
 
 /* switches sd to the parametrization of the random form c, which
@@ -688,14 +740,16 @@ static int find_separating_element(bs_t *bs, int32_t *lmb, long D,
       c[v] = 1 + (int32_t)((state >> 33) % (fc - 1));
     }
     sep_form_matrix(mat, c, &mm);
-    deg = sep_minpoly_degree(mat, D, u, r, mod, x, y, seq, C, B, T);
+    long nseq;
+    deg = sep_minpoly_degree(mat, D, u, r, mod, x, y, seq, C, B, T, &nseq);
     const long dgen = deg;
     {
-      /* number of distinct solutions */
+      /* number of distinct solutions: nseq >= 2 dgen points is enough
+       * for the minimal polynomial of the sequence */
       nmod_berlekamp_massey_t BM;
       nmod_poly_t P, dP, G;
       nmod_berlekamp_massey_init(BM, fc);
-      nmod_berlekamp_massey_add_points(BM, seq, 2 * D);
+      nmod_berlekamp_massey_add_points(BM, seq, nseq);
       nmod_berlekamp_massey_reduce(BM);
       nmod_poly_init(dP, fc);
       nmod_poly_init(G, fc);

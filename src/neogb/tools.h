@@ -151,7 +151,7 @@ static inline uint64_t barrett_reduce(
         const uint64_t m
         )
 {
-    const uint64_t q  = (uint64_t)(((unsigned __int128)x * m) >> 64);
+    const uint64_t q  = (uint64_t)(((u128_t)x * m) >> 64);
     uint64_t r        = x - q * p;
     return r >= p ? r - p : r;
 }
@@ -221,7 +221,7 @@ static inline uint64_t mul_mod_64(
         const uint64_t p
         )
 {
-    return (uint64_t)(((unsigned __int128)a * b) % p);
+    return (uint64_t)(((u128_t)a * b) % p);
 }
 
 /* Shoup's pre-inverse mu = floor(x * 2^64 / p) of a fixed multiplicand
@@ -231,7 +231,7 @@ static inline uint64_t shoup_mu(
         const uint64_t x
         )
 {
-    return (uint64_t)(((unsigned __int128)x << 64) / p);
+    return (uint64_t)(((u128_t)x << 64) / p);
 }
 
 /* a prime p < 2^63 normalized to pn = p << s with its reciprocal
@@ -251,7 +251,7 @@ static inline preinv_t preinv_64(
     preinv_t r;
     r.s  = __builtin_clzll(p);
     r.pn = p << r.s;
-    r.v  = (uint64_t)((((unsigned __int128)~r.pn << 64) | ~(uint64_t)0) / r.pn);
+    r.v  = (uint64_t)((((u128_t)~r.pn << 64) | ~(uint64_t)0) / r.pn);
     return r;
 }
 
@@ -263,8 +263,8 @@ static inline uint64_t shoup_mu_preinv(
         )
 {
     const uint64_t nh = x << pi->s;
-    unsigned __int128 q = (unsigned __int128)pi->v * nh;
-    q += (unsigned __int128)(nh + 1) << 64;
+    u128_t q = (u128_t)pi->v * nh;
+    q += (u128_t)(nh + 1) << 64;
     uint64_t qh = (uint64_t)(q >> 64);
     const uint64_t ql = (uint64_t)q;
     uint64_t r = (uint64_t)0 - qh * pi->pn;
@@ -286,7 +286,7 @@ static inline uint64_t shoup_mul(
         const uint64_t y
         )
 {
-    return (uint64_t)(((unsigned __int128)mu * y) >> 64);
+    return (uint64_t)(((u128_t)mu * y) >> 64);
 }
 
 /* w * y mod p for w < p < 2^63, mu = shoup_mu(p, w) and any y < 2^64 */

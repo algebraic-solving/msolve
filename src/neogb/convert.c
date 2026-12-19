@@ -337,16 +337,16 @@ static void sort_columns_by_keys(
         }
         bits += w[j];
     }
-    unsigned __int128 *k = (unsigned __int128 *)malloc(
-            (unsigned long)n * sizeof(unsigned __int128));
-    unsigned __int128 *t = (unsigned __int128 *)malloc(
-            (unsigned long)n * sizeof(unsigned __int128));
+    u128_t *k = (u128_t *)malloc(
+            (unsigned long)n * sizeof(u128_t));
+    u128_t *t = (u128_t *)malloc(
+            (unsigned long)n * sizeof(u128_t));
     for (i = 0; i < n; ++i) {
         const exp_t * const e = sht->ev[hcm[i]];
-        unsigned __int128 x = split && sht->hd[hcm[i]].idx != 2;
-        x = (x << w[0]) | (unsigned __int128)(mx[0] - e[0]);
+        u128_t x = split && sht->hd[hcm[i]].idx != 2;
+        x = (x << w[0]) | (u128_t)(mx[0] - e[0]);
         for (j = evl - 1; j > last; --j) {
-            x = (x << w[j]) | (unsigned __int128)e[j];
+            x = (x << w[j]) | (u128_t)e[j];
         }
         k[i] = (x << 32) | hcm[i];
     }
@@ -364,7 +364,7 @@ static void sort_columns_by_keys(
         for (i = 0; i < n; ++i) {
             t[cnt[(uint64_t)(k[i] >> sh) & 0xFFFF]++] = k[i];
         }
-        unsigned __int128 *x = k;
+        u128_t *x = k;
         k = t;
         t = x;
     }

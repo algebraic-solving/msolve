@@ -126,9 +126,9 @@ static inline int64_t coefficient_mod_p(const char *term, int64_t field_char)
         }
         ++s;
     }
-    const unsigned __int128 p = (unsigned __int128)field_char;
-    unsigned __int128 r       = 0;
-    const char *digits        = s;
+    const u128_t p     = (u128_t)field_char;
+    u128_t r           = 0;
+    const char *digits = s;
     while (*s >= '0' && *s <= '9') {
         r = (r * 10 + (unsigned)(*s - '0')) % p;
         ++s;

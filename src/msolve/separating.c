@@ -140,9 +140,9 @@ static long sep_minpoly_degree(const mp_limb_t *mat, long D, const mp_limb_t *u,
   const long len = 2 * D;
   memcpy(x, r, D * sizeof(mp_limb_t));
   for (long k = 0; k < len; k++) {
-    unsigned __int128 acc = 0;
+    u128_t acc = 0;
     for (long i = 0; i < D; i++) {
-      acc += (unsigned __int128)u[i] * x[i];
+      acc += (u128_t)u[i] * x[i];
     }
     seq[k] = (mp_limb_t)(acc % mod.n);
     if (k == len - 1) {
@@ -150,9 +150,9 @@ static long sep_minpoly_degree(const mp_limb_t *mat, long D, const mp_limb_t *u,
     }
     for (long i = 0; i < D; i++) {
       const mp_limb_t *row = mat + i * D;
-      unsigned __int128 a = 0;
+      u128_t a = 0;
       for (long j = 0; j < D; j++) {
-        a += (unsigned __int128)row[j] * x[j];
+        a += (u128_t)row[j] * x[j];
       }
       y[i] = (mp_limb_t)(a % mod.n);
     }

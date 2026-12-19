@@ -69,7 +69,7 @@ static inline uint64_t ml_mod(
         const uint64_t mu
         )
 {
-    const uint64_t q = (uint64_t)(((unsigned __int128)x * mu) >> 64);
+    const uint64_t q = (uint64_t)(((u128_t)x * mu) >> 64);
     const uint64_t r = x - q * p;
     return r >= p ? r - p : r;
 }
@@ -1155,7 +1155,7 @@ static void ml_init(
     for (l = 0; l < ML; ++l) {
         ml->p[l]   = l < n ? p[l] : p[0];
         ml->big[l] = ((uint64_t)1 << 63) / ml->p[l] * ml->p[l];
-        ml->mu[l]  = (uint64_t)(((unsigned __int128)1 << 64) / ml->p[l]);
+        ml->mu[l]  = (uint64_t)(((u128_t)1 << 64) / ml->p[l]);
     }
     ml->act = ((uint32_t)1 << n) - 1;
 }

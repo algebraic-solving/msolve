@@ -424,7 +424,7 @@ static inline void LA_FF(submul_interleaved_rows)(
     uint32_t mp[LA_NR];
     for (r = 0; r < LA_NR; ++r) {
         const uint64_t x  = (uint64_t)mlt[r] << LA_MP_SHIFT;
-        uint64_t q        = (uint64_t)(((__uint128_t)x * pinv) >> 64);
+        uint64_t q        = (uint64_t)(((u128_t)x * pinv) >> 64);
         while (x - q * fc >= fc) {
             q++;
         }

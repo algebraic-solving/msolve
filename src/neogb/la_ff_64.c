@@ -91,10 +91,10 @@ static inline int64_t ff64_redc(
         const ff64_t * const f
         )
 {
-    const unsigned __int128 t = (unsigned __int128)a * b;
+    const u128_t t = (u128_t)a * b;
     const uint64_t m = (uint64_t)t * f->pi;
     return (int64_t)((uint64_t)(t >> 64)
-            - (uint64_t)(((unsigned __int128)m * f->p) >> 64));
+            - (uint64_t)(((u128_t)m * f->p) >> 64));
 }
 
 /* returns a*2^64 mod p for a < p, the multiplier for ff64_mul() and
@@ -142,10 +142,10 @@ static inline uint64_t ff64_mont52(
         )
 {
     const uint64_t mask = ((uint64_t)1 << 52) - 1;
-    const unsigned __int128 t = (unsigned __int128)a * f->r104;
+    const u128_t t = (u128_t)a * f->r104;
     const uint64_t m  = ((uint64_t)t * f->pi) & mask;
     const int64_t r   = (int64_t)((uint64_t)(t >> 52)
-            - (uint64_t)(((unsigned __int128)m * f->p) >> 52));
+            - (uint64_t)(((u128_t)m * f->p) >> 52));
     return (uint64_t)(r + ((r >> 63) & (int64_t)f->p));
 }
 

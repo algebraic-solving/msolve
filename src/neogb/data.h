@@ -73,6 +73,13 @@ typedef uint16_t cf16_t; /* coefficient type finite field (16 bit) */
 typedef uint32_t cf32_t; /* coefficient type finite field (32 bit) */
 typedef uint64_t cf64_t; /* coefficient type finite field (64 bit, primes
                           * < 2^52) */
+#ifdef __SIZEOF_INT128__
+typedef unsigned __int128 u128_t;
+#elif defined __BITINT_MAXWIDTH__ && __BITINT_MAXWIDTH__ >= 128
+typedef unsigned _BitInt(128) u128_t;
+#else
+#error "msolve needs unsigned __int128 or unsigned _BitInt(128)"
+#endif
 typedef uint32_t val_t;  /* core values like hashes */
 typedef val_t hi_t;      /* index of hash table entries*/
 typedef hi_t hm_t;       /* hashed monomials for polynomial entries */

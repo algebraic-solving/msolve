@@ -2862,9 +2862,21 @@ static void *gb_apply_worker(void *p){
    threads, each applying the trace at GB_PASS_PRIMES primes, the trial
    is only made where an application at a single prime takes at most
    GB_PASS_MAX_TIME seconds: passes by several threads at once compete
-   for the caches. With one thread the trial alone decides. */
+   for the caches. A batch of passes then holds GB_PASS_PRIMES primes per
+   thread, so the trial is only made once the batches of single primes
+   gave GB_PASS_MIN_BATCHES times as many: the primes of the last batch
+   which are not needed, half a batch on average, are then a small share
+   of all primes, 1 / (4 GB_PASS_MIN_BATCHES) if the number of primes
+   needed doubles. While a trial pass runs, the other threads apply the
+   trace at single primes, which are used as the others. The passes of a
+   batch, all at the same time, compete more for the caches and the
+   memory, so the passes the trial takes are only kept if their first
+   batch costs less per bit than GB_PASS_GAIN times the single primes,
+   timed under the load of all threads too. With one thread the trial
+   alone decides. */
 #define GB_PASS_PRIMES MULTI_PRIMES
 #define GB_PASS_MAX_TIME 0.25
+#define GB_PASS_MIN_BATCHES 4
 /* the trial follows this batch of single applications: the first one
    also compiles the rounds of the trace, see core_f4_multi() */
 #define GB_PASS_TRIAL_BATCH 2
@@ -3173,6 +3185,10 @@ restart:
     int pass_trial = msolve_multi_primes && fc == 0 && lthrds == 1
       && st->zz_unit == 0 && core_f4_multi_learned(st);
     double tptrial = 0, tstrial = 0;
+    /* with several threads, the bound of the cost per bit of the passes
+       taken by the trial, checked by their first batch, see
+       GB_PASS_MAX_TIME, 0 once it is */
+    double tpcheck = 0;
     /* the last prime of pbits bits taken, and the last one of 31 bits of
        the passes where pbits is 52 */
     uint64_t gcur = prime;
@@ -3227,6 +3243,7 @@ restart:
           st->nthrds = 1;
           int pok[nb];
           uint32_t pund[nb];
+          double ptm[nb];
 #pragma omp parallel for num_threads(nb) schedule(static, 1)
           for(int t = 0; t < nb; t++){
             const double rt = realtime();
@@ -3234,6 +3251,7 @@ restart:
                                    GB_PASS_PRIMES, bbs + t * GB_PASS_PRIMES,
                                    pund + t);
             const double tp = realtime() - rt;
+            ptm[t] = tp;
             for(int l = 0; pok[t] && l < GB_PASS_PRIMES; l++){
               const int k = t * GB_PASS_PRIMES + l;
               bstf4[k] = tp / GB_PASS_PRIMES;
@@ -3250,7 +3268,10 @@ restart:
               }
             }
           }
-          int nund = 0;
+          /* the primes left by the passes, applied one by one by all
+             threads */
+          int nund = 0, nleft = 0;
+          int left[np];
           for(int t = 0; t < nb; t++){
             if(!pok[t]){
               /* the pass did not apply: these primes one after the other,
@@ -3264,19 +3285,49 @@ restart:
                 continue;
               }
               nund += pok[t];
-              const double rt = realtime();
-              bbs[k] = gb_modular_trace_apply((*modgbsp), msd->num_gb[0],
-                                              msd->leadmons_ori[0],
-                                              msd->leadmons_current[0],
-                                              bs, st, bprimes[k], bbad + k);
-              bstf4[k] = realtime() - rt;
+              left[nleft++] = k;
             }
+          }
+#pragma omp parallel for num_threads(nb) schedule(dynamic, 1)
+          for(int i = 0; i < nleft; i++){
+            const int t = omp_get_thread_num();
+            const int k = left[i];
+            const double rt = realtime();
+            bbs[k] = gb_modular_trace_apply((*modgbsp), msd->num_gb[t],
+                                            msd->leadmons_ori[t],
+                                            msd->leadmons_current[t],
+                                            bs, st, bprimes[k], bbad + k);
+            bstf4[k] = realtime() - rt;
           }
           /* no passes any more if most of their primes are left to single
              applications */
           if(nund > np / 2){
             passes = 0;
             dlift->batch = nb;
+          }
+          if(passes && tpcheck > 0){
+            /* the first batch of passes by several threads, see
+               GB_PASS_MAX_TIME: the mean time of their passes */
+            double tl = 0;
+            int nl = 0;
+            for(int t = 0; t < nb; t++){
+              if(pok[t]){
+                tl += ptm[t];
+                nl++;
+              }
+            }
+            tl = nl > 0 ? tl / nl : 0;
+            const double tc = ncopy > 0 ? tcopy / ncopy : 0;
+            if(getenv("NEOGB_MULTI_FORCE") == NULL
+               && (tl / GB_PASS_PRIMES + tc) / 31.0 >= tpcheck){
+              passes = 0;
+              dlift->batch = nb;
+            }
+            if(info_level > 1){
+              fprintf(VERBSTREAM, "(%d passes at once: %.4f s, %d primes "
+                      "left%s)", nl, tl, nund, passes ? "" : ", no passes");
+            }
+            tpcheck = 0;
           }
           st->nthrds = nthreads;
           bcnt = np;
@@ -3358,13 +3409,21 @@ restart:
           /* The trial passes, see GB_PASS_DENSE_MAX, once the trace has
              been applied (its compiled rounds are needed by
              core_f4_multi()); the bases of a trial pass are taken as those
-             of its batch. With one prime per batch the pass may insert
-             the columns of the rounds into the hash table of bs (the
+             of its batch. With one thread, the first trial pass inserts the
+             columns of the rounds into the hash table of bs (the
              applications at single primes do not share it, see
-             st->share_ht); passes at the same time by several threads need
-             the columns stored with the rounds. */
-          if(pass_trial && nsingle >= GB_PASS_TRIAL_BATCH
-             && (nb == 1 || core_f4_multi_read_only(st))){
+             st->share_ht) and keeps their positions with the rounds. With
+             several threads they are inserted first, see
+             core_f4_multi_store_columns(): the trial pass, the single
+             primes of the other threads meanwhile and the later passes by
+             several threads at once only read it. */
+          /* the tests set NEOGB_MULTI_FORCE to take the passes wherever
+             they are possible */
+          const int force = getenv("NEOGB_MULTI_FORCE") != NULL;
+          if(pass_trial
+             && nsingle >= (nb > 1 && !force
+                            ? GB_PASS_MIN_BATCHES * GB_PASS_PRIMES
+                            : GB_PASS_TRIAL_BATCH)){
             /* the first trial pass (0) or the second one (1) */
             const int tr = pass_trial - 1;
             pass_trial = 0;
@@ -3382,10 +3441,8 @@ restart:
                  passes: noise only makes them longer */
               ts = tstrial;
             }
-            /* the tests set NEOGB_MULTI_FORCE to take the passes wherever
-               they are possible */
-            const int force = getenv("NEOGB_MULTI_FORCE") != NULL;
-            if(ts > 0 && (nthreads == 1 || ts <= GB_PASS_MAX_TIME || force)){
+            if(ts > 0 && (nthreads == 1 || ts <= GB_PASS_MAX_TIME || force)
+               && (nb == 1 || core_f4_multi_store_columns(bs, st))){
               uint64_t *cur = pbits == 31 ? &gcur : &p31;
               uint64_t *tpr = bprimes + nb;
               for(int l = 0; l < GB_PASS_PRIMES; l++){
@@ -3397,14 +3454,56 @@ restart:
                 bbs[nb + l]  = NULL;
                 bbad[nb + l] = 0;
               }
+              /* with several threads, the others apply the trace at single
+                 primes while the pass runs, at most GB_PASS_PRIMES each,
+                 see GB_PASS_MAX_TIME: their primes follow those of the
+                 pass, GB_PASS_PRIMES for each thread */
+              const int k1 = nb + GB_PASS_PRIMES;
+              for(int k = k1; k < bmax; k++){
+                gcur = gb_next_prime(gcur, pbits);
+                while(gb_is_unlucky_prime(gcur, bs) || gcur==primeinit){
+                  gcur = gb_next_prime(gcur, pbits);
+                }
+                bprimes[k] = gcur;
+                bbs[k]  = NULL;
+                bbad[k] = 0;
+              }
+              int nxs[nb];
+              for(int t = 0; t < nb; t++){
+                nxs[t] = 0;
+              }
               st->info_level  = 0;
               st->f4_qq_round = 2;
               st->nthrds = 1;
-              const double rt = realtime();
-              uint32_t und;
-              const int r = core_f4_multi(bs, st, tpr, GB_PASS_PRIMES, bbs + nb,
-                                          &und);
-              const double tq = realtime() - rt;
+              int r = 0, pdone = 0;
+              uint32_t und = 0;
+              double tq = 0;
+#pragma omp parallel num_threads(nb)
+              {
+                const int t = omp_get_thread_num();
+                if(t == 0){
+                  const double rt = realtime();
+                  r = core_f4_multi(bs, st, tpr, GB_PASS_PRIMES, bbs + nb,
+                                    &und);
+                  tq = realtime() - rt;
+                  __atomic_store_n(&pdone, 1, __ATOMIC_RELEASE);
+                }
+                else{
+                  int i = 0;
+                  for(; i < GB_PASS_PRIMES
+                        && !__atomic_load_n(&pdone, __ATOMIC_ACQUIRE); i++){
+                    const int k = k1 + (t - 1) * GB_PASS_PRIMES + i;
+                    const double rs = realtime();
+                    bbs[k] = gb_modular_trace_apply((*modgbsp), msd->num_gb[t],
+                                                    msd->leadmons_ori[t],
+                                                    msd->leadmons_current[t],
+                                                    bs, st, bprimes[k],
+                                                    bbad + k);
+                    bstf4[k] = realtime() - rs;
+                  }
+                  nxs[t] = i;
+                }
+              }
               st->nthrds = nthreads;
               if(r){
                 for(int l = 0; l < GB_PASS_PRIMES; l++){
@@ -3461,6 +3560,7 @@ restart:
                 }
                 if(passes){
                   dlift->batch = nb * GB_PASS_PRIMES;
+                  tpcheck = nb > 1 ? tbound : 0;
                 }
                 if(info_level > 1){
                   if(tr == 0){
@@ -3475,6 +3575,20 @@ restart:
                   fprintf(VERBSTREAM, "one prime of %d bits: %.4f s, copy of "
                           "a prime: %.4f s%s)", pbits, ts, tc,
                           passes ? ", passes" : "");
+                }
+              }
+              /* the single primes of the other threads, after the pass */
+              for(int t = 1; t < nb; t++){
+                for(int i = 0; i < nxs[t]; i++){
+                  const int k = k1 + (t - 1) * GB_PASS_PRIMES + i;
+                  if(k != bcnt){
+                    bprimes[bcnt] = bprimes[k];
+                    bbs[bcnt]     = bbs[k];
+                    bbad[bcnt]    = bbad[k];
+                    bstf4[bcnt]   = bstf4[k];
+                    bbs[k]        = NULL;
+                  }
+                  bcnt++;
                 }
               }
             }

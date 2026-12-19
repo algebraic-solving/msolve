@@ -810,6 +810,33 @@ static int ml_dense_round(
     return ok;
 }
 
+/* the positions of the columns ncl, ..., nc-1 of the round tc in the
+ * hash table bht of the input basis: inserted there if the matrix was
+ * stored with another hash table, and then kept with the round, so that
+ * the later passes only read bht and several threads can make passes at
+ * once, see core_f4_multi_read_only() */
+static const hm_t *ml_columns(
+        tc_t * const tc,
+        ht_t *bht
+        )
+{
+    const hm_t *hc = __atomic_load_n(&tc->hc, __ATOMIC_ACQUIRE);
+    if (hc != NULL) {
+        return hc;
+    }
+    hm_t *h = (hm_t *)malloc((unsigned long)(tc->ncr + 1) * sizeof(hm_t));
+    for (len_t j = 0; j < tc->ncr; ++j) {
+        if (bht->eld == bht->esz-1) {
+            enlarge_hash_table(bht);
+        }
+        h[j] = insert_in_hash_table(tc->ev + (unsigned long)j * bht->evl, bht);
+    }
+    if (!__sync_bool_compare_and_swap(&tc->hc, NULL, h)) {
+        free(h);
+    }
+    return __atomic_load_n(&tc->hc, __ATOMIC_ACQUIRE);
+}
+
 /* applies the matrix of round rd stored in the trace, the new elements get
  * the lead terms nlms[0], ..., nlms[nn-1] and are appended to the basis;
  * for the final reduction (nlms == NULL) the reduced basis elements are
@@ -832,20 +859,7 @@ static int64_t ml_round(
     const len_t nrl = tc->nrl;
     const len_t ncl = tc->ncl;
     const len_t nc  = tc->ncl + tc->ncr;
-    /* the positions of the columns in the basis hash table, looked up if
-     * the matrix was stored with another hash table */
-    hm_t *hcl = NULL;
-    const hm_t *hc = tc->hc;
-    if (hc == NULL) {
-        hcl = (hm_t *)malloc((unsigned long)(tc->ncr + 1) * sizeof(hm_t));
-        for (j = 0; j < tc->ncr; ++j) {
-            if (bht->eld == bht->esz-1) {
-                enlarge_hash_table(bht);
-            }
-            hcl[j] = insert_in_hash_table(tc->ev + (unsigned long)j * bht->evl, bht);
-        }
-        hc = hcl;
-    }
+    const hm_t * const hc = ml_columns(tc, bht);
     hm_t *buf   = NULL;
     hm_t **rows = ml_rows(tc, &buf);
 
@@ -1129,7 +1143,6 @@ static int64_t ml_round(
     free(rv);
     free(rows);
     free(buf);
-    free(hcl);
     return ret;
 }
 
@@ -1820,9 +1833,9 @@ static int ml_elim_via_drl_stored(
 
 /* A trace of F4 is applied without new monomials in the hash table
  * once the positions of the columns of all its matrices in it are known,
- * as after an application on that hash table, see ml_round(). A trace of
- * a signature-based run reduces the input generators first, which works
- * on that hash table, too. Via the DRL Groebner basis, see
+ * as after an application or a pass on that hash table, see ml_round(). A
+ * trace of a signature-based run reduces the input generators first,
+ * which works on that hash table, too. Via the DRL Groebner basis, see
  * ml_elim_via_drl(), both traces are applied this way, the conversion
  * between the orders only looks the terms up. */
 int core_f4_multi_read_only(
@@ -1839,6 +1852,46 @@ int core_f4_multi_read_only(
         return 0;
     }
     return ml_trace_read_only(tr);
+}
+
+/* stores the positions of the columns of the rounds of the trace tr in
+ * the hash table bht, see ml_columns() */
+static void ml_trace_columns(
+        const trace_t * const tr,
+        ht_t *bht
+        )
+{
+    len_t r;
+
+    for (r = 0; r <= tr->ltd; ++r) {
+        tc_t * const tc = __atomic_load_n(tr->tc + r, __ATOMIC_ACQUIRE);
+        ml_columns(tc, bht);
+    }
+}
+
+/* Inserts the columns of all matrices of the traces of F4 learned for gmd
+ * into the hash tables they are applied on, as a pass does, see
+ * ml_columns(), so that the passes only read them: returns
+ * core_f4_multi_read_only(), 0 if the traces cannot be applied by
+ * core_f4_multi(), with all their matrices stored. */
+int core_f4_multi_store_columns(
+        bs_t *gbs,
+        md_t *gmd
+        )
+{
+    if (use_drl_for_elimination(gmd)) {
+        if (!ml_elim_via_drl_stored(gmd)) {
+            return 0;
+        }
+        ml_trace_columns(gmd->drl_md->tr, gmd->drl_bs->ht);
+        ml_trace_columns(gmd->elim_md->tr, gbs->ht);
+    } else {
+        if (!ml_trace_stored(gmd->tr)) {
+            return 0;
+        }
+        ml_trace_columns(gmd->tr, gbs->ht);
+    }
+    return core_f4_multi_read_only(gmd);
 }
 
 /* 1 if the traces learned for gmd are traces of F4, which the passes of

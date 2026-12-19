@@ -101,6 +101,14 @@ int core_f4_multi_read_only(
         const md_t * const gmd
         );
 
+/* inserts the columns of all matrices of the traces of F4 of gmd into
+ * the hash tables they are applied on, so that core_f4_multi() only reads
+ * them: returns core_f4_multi_read_only() */
+int core_f4_multi_store_columns(
+        bs_t *gbs,
+        md_t *gmd
+        );
+
 /* 1 if the traces learned for gmd are traces of F4, which core_f4_multi()
  * applies once all their matrices are stored, see multi.c */
 int core_f4_multi_learned(

@@ -148,9 +148,14 @@ static inline hm_t first_column(
 }
 
 /* returns one block holding all reducer rows of mat, afterwards mat->rr
- * points to the rows in this block */
-static hm_t *reducer_rows_to_block(
-        mat_t *mat
+ * points to the rows in this block. With copy == 0 the rows are not copied
+ * and NULL is returned (the caller frees them one by one): the copy needs
+ * the memory of all reducer rows a second time while it is made, for
+ * the large matrices of the sparse echelon form this is a considerable part
+ * of the peak memory. */
+static hm_t *reducer_rows_to_block_opt(
+        mat_t *mat,
+        const int copy
         )
 {
     hm_t *block = mat->rrb;
@@ -162,7 +167,17 @@ static hm_t *reducer_rows_to_block(
         /* the rows lie in the trace, see matrix_from_trace_cache() */
         return NULL;
     }
+    if (!copy) {
+        return NULL;
+    }
     return copy_rows_to_block(mat->rr, mat->nru);
+}
+
+static hm_t *reducer_rows_to_block(
+        mat_t *mat
+        )
+{
+    return reducer_rows_to_block_opt(mat, 1);
 }
 
 /* allocates for each row to be reduced the array of bits marking the

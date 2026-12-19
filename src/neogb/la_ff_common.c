@@ -1860,7 +1860,7 @@ static void LA_FF(exact_sparse_reduced_echelon_form)(
     }
     /* copy the known pivot rows into one block in the order of their
      * lead terms, the reduction applies them in this order */
-    hm_t *kpivs = reducer_rows_to_block(mat);
+    hm_t *kpivs = reducer_rows_to_block_opt(mat, 0);
     if (mat->nru > 0) {
         memcpy(pivs, mat->rr, (uint64_t)mat->nru * sizeof(hm_t *));
     }
@@ -2532,7 +2532,7 @@ static LA_CF_T **LA_FF(sparse_AB_CD_linear_algebra)(
         ++j;
     }
     /* known pivot rows in one block in the order of their lead terms */
-    hm_t *kpivs   = reducer_rows_to_block(mat);
+    hm_t *kpivs   = reducer_rows_to_block_opt(mat, rid != NULL);
     memcpy(pivs, mat->rr, (uint64_t)mat->nru * sizeof(hm_t *));
 
     /* unkown pivot rows we have to reduce with the known pivots first */
@@ -2638,6 +2638,9 @@ static LA_CF_T **LA_FF(sparse_AB_CD_linear_algebra)(
      * the caller frees them after constructing the trace, which needs
      * the basis indices and multipliers of the known pivots */
     for (i = 0; i < ncl; ++i) {
+        if (kpivs == NULL && !mat->rin) {
+            free(pivs[i]);
+        }
         pivs[i] = NULL;
     }
     if (rid != NULL) {

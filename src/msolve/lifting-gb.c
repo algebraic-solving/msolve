@@ -138,6 +138,8 @@ typedef struct{
   int32_t rr; /* number of primes before activating rational reconstruction */
   int64_t nall; /* number of primes whose trace has been applied, bad ones
                    included (see witness_attempt_due) */
+  int64_t nbase; /* the value of nall at the start of the first batch of
+                    the current size batch (see witness_attempt_due) */
   int32_t rr_next; /* with batches of primes, number of primes of the next
                       attempt of reconstructing the witnesses after an
                       attempt without progress (see rr_next_attempt) */
@@ -203,6 +205,7 @@ static inline void data_lift_init(data_lift_t dl,
   dl->npol = npol;
   dl->rr = 1;
   dl->nall = 0;
+  dl->nbase = 0;
   dl->rr_next = 0;
   dl->lstart = 0;
   dl->nsteps = nsteps;
@@ -2546,8 +2549,9 @@ static inline int32_t lll_next_attempt(const int32_t nprimes,
    attempts are then made at most once per batch, with WIT_BATCH_SLACK
    primes of the batch left to check a reconstruction found (see
    verif_lifted_rational_wcoef and verif_lifted_basis), so that its
-   checks do not need another batch. Most attempts fail, and they are made
-   by a single thread while the others wait. */
+   checks do not need another batch: the batches are counted from the
+   first one of their size, which starts after nbase primes. Most attempts
+   fail, and they are made by a single thread while the others wait. */
 static inline int32_t witness_attempt_period(const data_lift_t dl){
   return dl->batch <= WIT_BATCH_MIN ? dl->rr : MAX(dl->rr, dl->batch);
 }
@@ -2558,7 +2562,7 @@ static inline int witness_attempt_due(const gb_modpoly_t modgbs,
     return modgbs->nprimes % dl->rr == 0;
   }
   const int64_t period = witness_attempt_period(dl);
-  return (dl->nall + WIT_BATCH_SLACK) % period == 0
+  return (dl->nall - dl->nbase + WIT_BATCH_SLACK) % period == 0
     && (int32_t)modgbs->nprimes >= dl->rr_next;
 }
 
@@ -3189,6 +3193,8 @@ restart:
        to the system (see below) */
     int32_t trimmed = 0;
 #endif
+    /* the size of the batches, see data_lift_t.nbase */
+    int batch0 = dlift->batch;
     while(apply){
 
       if(bpos == bcnt){
@@ -3474,6 +3480,12 @@ restart:
             }
           }
           bpos = 0;
+        }
+        if(dlift->batch != batch0){
+          /* the batches of passes, or of single primes after them, start
+             after this one, see witness_attempt_due */
+          dlift->nbase = nprimes + bcnt;
+          batch0 = dlift->batch;
         }
       }
       const int bi = bpos++;

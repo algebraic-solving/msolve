@@ -107,6 +107,14 @@ int core_f4_multi_learned(
         const md_t * const gmd
         );
 
+/* the times of the rounds of the traces of gmd in the passes so far, by
+ * each way of eliminating them, see multi.c: returns the number of rounds
+ * which the next pass eliminates the dense way for the first time */
+len_t core_f4_multi_round_times(
+        const md_t * const gmd,
+        double *t
+        );
+
 int64_t export_results_from_gba(
     /* return values */
     int32_t *bld,   /* basis load */

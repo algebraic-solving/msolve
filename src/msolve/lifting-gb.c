@@ -2870,6 +2870,16 @@ static void *gb_apply_worker(void *p){
    for the rest of the lifting, which grows a little with the number of
    primes (passes need about 1.7 times as many primes as 52 bit ones) */
 #define GB_PASS_GAIN 0.85
+/* The first trial pass reduces the rows of the rounds of the trace one
+   after the other. Where the passes are not taken then, a second one,
+   after the next batch of single primes, eliminates the rounds the dense
+   way, see core_f4_multi_round_times(), and the passes are taken if a
+   pass eliminating each round the faster way, as the later passes do,
+   costs less per bit than GB_PASS_GAIN times the single applications. The
+   second trial is only made if the first one costs less than
+   GB_PASS_DENSE_MAX times that bound: the dense way made the trial passes
+   at most about 1.5 times as fast on the systems tried. */
+#define GB_PASS_DENSE_MAX 2.0
 /* in passes, a prime costs about this share of a single application of
    the trace (0.42 to 0.5 on bruno, zimmermann, chandra-13 and henrion7):
    the cost of a prime estimated from the trace (see lll_prime_cost) is
@@ -3144,16 +3154,21 @@ restart:
     dlift->batch = nb;
     dlift->par = nb;
     /* Passes at GB_PASS_PRIMES primes of 31 bits per thread, see
-       GB_PASS_PRIMES, are taken after a trial pass following the batch
-       GB_PASS_TRIAL_BATCH of single primes; a batch then holds
-       GB_PASS_PRIMES primes per thread, the batch of the trial nb +
-       GB_PASS_PRIMES. Only traces learned by F4 are applied this way;
-       for an elimination order computed via the DRL Groebner basis, both
+       GB_PASS_PRIMES, are taken after one or two trial passes, each
+       following a batch of single primes from the batch
+       GB_PASS_TRIAL_BATCH on, see GB_PASS_DENSE_MAX; a batch then holds
+       GB_PASS_PRIMES primes per thread, a batch with a trial pass nb +
+       GB_PASS_PRIMES. Only traces learned by F4 are applied this way; for
+       an elimination order computed via the DRL Groebner basis, both
        traces, see core_f4_multi(). */
     const int bmax = nb * (GB_PASS_PRIMES + 1);
     int passes = 0;
+    /* the trial pass to be made next, 1 for the first one and 2 for the
+       second one, 0 if none, the time of the first one and that of a
+       single prime before it */
     int pass_trial = msolve_multi_primes && fc == 0 && lthrds == 1
       && st->zz_unit == 0 && core_f4_multi_learned(st);
+    double tptrial = 0, tstrial = 0;
     /* the last prime of pbits bits taken, and the last one of 31 bits of
        the passes where pbits is 52 */
     uint64_t gcur = prime;
@@ -3334,15 +3349,18 @@ restart:
             free(args);
           }
           st->nthrds = nthreads;
-          /* The trial pass, once the trace has been applied (its compiled
-             rounds are needed by core_f4_multi()); its bases are taken as
-             those of the batch. With one prime per batch the pass may insert
+          /* The trial passes, see GB_PASS_DENSE_MAX, once the trace has
+             been applied (its compiled rounds are needed by
+             core_f4_multi()); the bases of a trial pass are taken as those
+             of its batch. With one prime per batch the pass may insert
              the columns of the rounds into the hash table of bs (the
              applications at single primes do not share it, see
              st->share_ht); passes at the same time by several threads need
              the columns stored with the rounds. */
           if(pass_trial && nsingle >= GB_PASS_TRIAL_BATCH
              && (nb == 1 || core_f4_multi_read_only(st))){
+            /* the first trial pass (0) or the second one (1) */
+            const int tr = pass_trial - 1;
             pass_trial = 0;
             double ts = 0;
             int ns = 0;
@@ -3353,6 +3371,11 @@ restart:
               }
             }
             ts = ns > 0 ? ts / ns : -1;
+            if(tr == 1 && (ts < 0 || ts > tstrial)){
+              /* the lesser time of a single prime before both trial
+                 passes: noise only makes them longer */
+              ts = tstrial;
+            }
             /* the tests set NEOGB_MULTI_FORCE to take the passes wherever
                they are possible */
             const int force = getenv("NEOGB_MULTI_FORCE") != NULL;
@@ -3375,12 +3398,12 @@ restart:
               uint32_t und;
               const int r = core_f4_multi(bs, st, tpr, GB_PASS_PRIMES, bbs + nb,
                                           &und);
-              const double tp = realtime() - rt;
+              const double tq = realtime() - rt;
               st->nthrds = nthreads;
               if(r){
                 for(int l = 0; l < GB_PASS_PRIMES; l++){
                   const int k = nb + l;
-                  bstf4[k] = tp / GB_PASS_PRIMES;
+                  bstf4[k] = tq / GB_PASS_PRIMES;
                   if(bbs[k] == NULL && (und >> l & 1)){
                     /* the pass could not tell this prime, it is applied
                        alone */
@@ -3402,21 +3425,49 @@ restart:
                   }
                 }
                 bcnt = nb + GB_PASS_PRIMES;
-                /* the cost per bit of the modulus, the copy of the images of
-                   a prime into the lifting data included */
+                /* the cost per bit of the modulus which the passes must
+                   stay below, the copy of the images of a prime into the
+                   lifting data included */
                 const double tc = ncopy > 0 ? tcopy / ncopy : 0;
+                const double tbound = GB_PASS_GAIN * (ts + tc) / pbits;
+                /* after the second trial pass, the time of a pass
+                   eliminating each round the faster way, from the sums of
+                   the times of the rounds timed both ways */
+                double trt[3];
+                const len_t nd = core_f4_multi_round_times(st, trt);
+                const double tp = tr == 0 ? tq
+                  : 0.5 * (tptrial + tq - trt[0] - trt[1]) + trt[2];
                 /* no passes either if most of the primes of the pass are
                    left to single applications */
-                passes = (force || (tp / GB_PASS_PRIMES + tc) / 31.0
-                          < GB_PASS_GAIN * (ts + tc) / pbits)
-                  && __builtin_popcount(und) <= GB_PASS_PRIMES / 2;
+                const int few = __builtin_popcount(und) <= GB_PASS_PRIMES / 2;
+                passes = (force || (tp / GB_PASS_PRIMES + tc) / 31.0 < tbound)
+                  && few;
+                /* the second trial pass, after the next batch; with
+                   NEOGB_MULTI_FORCE it is made wherever possible, for the
+                   tests */
+                if(tr == 0 && few && nd > 0
+                   && (force || (!passes && (tp / GB_PASS_DENSE_MAX
+                                  / GB_PASS_PRIMES + tc) / 31.0 < tbound))){
+                  pass_trial = 2;
+                  tptrial = tq;
+                  tstrial = ts;
+                  passes = 0;
+                }
                 if(passes){
                   dlift->batch = nb * GB_PASS_PRIMES;
                 }
                 if(info_level > 1){
-                  fprintf(VERBSTREAM, "(pass at %d primes of 31 bits: %.4f s, "
-                          "one prime of %d bits: %.4f s, copy of a prime: "
-                          "%.4f s%s)", GB_PASS_PRIMES, tp, pbits, ts, tc,
+                  if(tr == 0){
+                    fprintf(VERBSTREAM, "(pass at %d primes of 31 bits: "
+                            "%.4f s, ", GB_PASS_PRIMES, tq);
+                  }
+                  else{
+                    fprintf(VERBSTREAM, "(second pass at %d primes of 31 "
+                            "bits, dense: %.4f s, each round the faster "
+                            "way: %.4f s, ", GB_PASS_PRIMES, tq, tp);
+                  }
+                  fprintf(VERBSTREAM, "one prime of %d bits: %.4f s, copy of "
+                          "a prime: %.4f s%s)", pbits, ts, tc,
                           passes ? ", passes" : "");
                 }
               }

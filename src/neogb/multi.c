@@ -644,12 +644,22 @@ static int ml_new_pivot_columns(
     return ok && n == nn;
 }
 
+/* the elimination of the rounds forced by NEOGB_MULTI_DENSE (0 or 1), -1 if
+ * it is not, see ml_dense_choice() */
+static int ml_dense_forced(
+        void
+        )
+{
+    const char * const e = getenv("NEOGB_MULTI_DENSE");
+    return e == NULL ? -1 : atoi(e) != 0;
+}
+
 /* The elimination of a round of a pass: by ml_dense_round() (1) or row by row
  * (0), see ml_round(). Unless NEOGB_MULTI_DENSE forces one, the first
- * application of a round in a pass is made row by row, so that the trial
- * of the passes, see lifting-gb.c, times them as before, the second one by
- * ml_dense_round(), the later ones by the one taking less time, see
- * ml_dense_record(). */
+ * application of a round in the passes is made row by row, the second one
+ * by ml_dense_round(), the later ones by the one taking less time, see
+ * ml_dense_record(): the first two trial passes of lifting-gb.c time both
+ * ways, see core_f4_multi_round_times(). */
 static int ml_dense_choice(
         const ml_t * const ml,
         const tc_t * const tc
@@ -1503,8 +1513,7 @@ static void ml_init(
         ml->mu[l]  = (uint64_t)(((unsigned __int128)1 << 64) / ml->p[l]);
     }
     ml->act = ((uint32_t)1 << n) - 1;
-    const char * const e = getenv("NEOGB_MULTI_DENSE");
-    ml->dense = e == NULL ? -1 : atoi(e) != 0;
+    ml->dense = ml_dense_forced();
 }
 
 /* room in ml for the ng input generators of the trace tr of F4 and the
@@ -1845,6 +1854,65 @@ int core_f4_multi_learned(
             && gmd->elim_md->tr != NULL && gmd->elim_md->tr->sgr == NULL;
     }
     return gmd->tr != NULL && gmd->tr->sgr == NULL;
+}
+
+/* adds the times of the rounds of the trace tr in the passes to t, see
+ * core_f4_multi_round_times(), and returns the number of its rounds which
+ * the next pass eliminates by ml_dense_round() for the first time */
+static len_t ml_trace_round_times(
+        const trace_t * const tr,
+        double *t
+        )
+{
+    len_t r, n = 0;
+
+    if (tr == NULL || tr->tc == NULL) {
+        return 0;
+    }
+    for (r = 0; r < tr->ltd; ++r) {
+        const tc_t * const tc = __atomic_load_n(tr->tc + r, __ATOMIC_ACQUIRE);
+        if (tc == NULL) {
+            continue;
+        }
+        const uint32_t t0 = __atomic_load_n(tc->mlt, __ATOMIC_RELAXED);
+        const uint32_t t1 = __atomic_load_n(tc->mlt + 1, __ATOMIC_RELAXED);
+        if (t0 != 0 && t1 != 0) {
+            /* see ml_dense_record() */
+            t[0] += (t0 - 1) * 1e-7;
+            t[1] += (t1 - 1) * 1e-7;
+            t[2] += ((t0 < t1 ? t0 : t1) - 1) * 1e-7;
+        } else if (t0 != 0 && tr->td[r].nlm > 0 && tc->nrl == tr->td[r].nlm) {
+            /* see ml_dense_round() */
+            n++;
+        }
+    }
+    return n;
+}
+
+/* The times of the rounds of the traces of gmd in the passes of
+ * core_f4_multi() so far, see ml_dense_choice(): over the rounds timed
+ * both ways, t[0] gets the sum of their least times with the rows reduced
+ * one after the other, t[1] by the dense elimination with the known
+ * pivots, and t[2] of the lesser of both, which the later passes take.
+ * Returns the number of rounds which the next pass eliminates the dense
+ * way for the first time, 0 if NEOGB_MULTI_DENSE forces one way. */
+len_t core_f4_multi_round_times(
+        const md_t * const gmd,
+        double *t
+        )
+{
+    len_t n = 0;
+
+    t[0] = t[1] = t[2] = 0;
+    if (use_drl_for_elimination(gmd)) {
+        if (gmd->drl_md != NULL && gmd->elim_md != NULL) {
+            n = ml_trace_round_times(gmd->drl_md->tr, t)
+                + ml_trace_round_times(gmd->elim_md->tr, t);
+        }
+    } else {
+        n = ml_trace_round_times(gmd->tr, t);
+    }
+    return ml_dense_forced() < 0 ? n : 0;
 }
 
 /* Applies the trace gmd->tr at the primes p[0], ..., p[n-1] < 2^31,

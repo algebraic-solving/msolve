@@ -704,6 +704,8 @@ struct md_t
 /* the default of neogb_sig_f4, see data.c */
 #define SIG_F4_DEFAULT -2
 extern int32_t neogb_sig_f4;
+/* bilinear systems: number of variables of the first block, 0 if none */
+extern int32_t neogb_bilin_block;
 
 extern void normalize_initial_basis(
         bs_t *bs,

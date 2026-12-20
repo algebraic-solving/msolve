@@ -290,6 +290,7 @@ static inline void display_help(char *str){
   display_option_help('q', "", "Q", "Uses signature-based algorithms.\n");
   display_option_help_noopt("0 - no (default).\n");
   display_option_help_noopt("1 - yes.\n");
+  display_option_help(0, "bilinear-block", "K", "The first K variables are the first block of a bilinear system:\n  F4 selects of the pairs of minimal degree those of highest degree in them\n");
   display_option_help(0, "signature-f4", "SIG", "Computes Groebner bases in DRL over prime fields\n");
   display_option_help_noopt("below 2^62 by a signature-based F4 first (from\n");
   display_option_help_noopt("2^31 on only where no trace is learned), which\n");
@@ -416,6 +417,7 @@ static void getoptions(
     LEX_OPTION,
     ELIM_DRL_OPTION,
     SIGNATURE_F4_OPTION,
+    BILINEAR_BLOCK_OPTION,
     GB_LIFTING_OPTION,
     ELIM_FULL_BASIS_OPTION,
     /* Below is the template for the next long option with
@@ -447,6 +449,7 @@ static void getoptions(
     {"parametrization", required_argument, NULL, 'P'},
     {"random-seed", required_argument, NULL, RANDOM_SEED_OPTION},
     {"signature-f4", required_argument, NULL, SIGNATURE_F4_OPTION},
+    {"bilinear-block", required_argument, NULL, BILINEAR_BLOCK_OPTION},
     {"gb-lifting", required_argument, NULL, GB_LIFTING_OPTION},
     {"separating-element", required_argument, NULL, SEPARATING_ELEMENT_OPTION},
     {"dense-route", required_argument, NULL, DENSE_ROUTE_OPTION},
@@ -677,6 +680,13 @@ static void getoptions(
     case RANDOM_SEED_OPTION:
       *seed = strtoll(optarg, NULL, 10);
       break;
+      break;
+    case BILINEAR_BLOCK_OPTION:
+      neogb_bilin_block = strtol(optarg, NULL, 10);
+      if (neogb_bilin_block < 0) {
+          neogb_bilin_block = 0;
+      }
+      break;
     case SIGNATURE_F4_OPTION:
       neogb_sig_f4 = strtol(optarg, NULL, 10);
       if (neogb_sig_f4 == 3) {
@@ -854,6 +864,11 @@ int main(int argc, char **argv){
                &hensel_memory, &gb_prime_bits, &gb_local_threads, &precision, &generate_pbm,
 	       &seed, &boolean, &boolean_zeros, &lex, &elim_drl, &info_level,
                files);
+
+    /* bilinear systems: F4 without signatures, unless they are asked for */
+    if (neogb_bilin_block > 0 && neogb_sig_f4 == SIG_F4_DEFAULT) {
+        neogb_sig_f4 = 0;
+    }
 
     /* srand initialization */
     uint32_t true_seed;

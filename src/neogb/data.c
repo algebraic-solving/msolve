@@ -27,6 +27,7 @@
  * and as 1 for the traces of Groebner bases over the rationals, see
  * core_groebner_qq() */
 int32_t neogb_sig_f4 = SIG_F4_DEFAULT;
+int32_t neogb_bilin_block = 0;
 
 /* functions */
 /* bs_t *initialize_basis(

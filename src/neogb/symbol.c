@@ -468,6 +468,7 @@ static int32_t select_spairs_by_minimal_degree(
     len_t i, j, k, l, mdeg, nps, npd, nrr = 0, ntr = 0;
     hm_t *b;
     len_t load = 0;
+    len_t bsel = 0;
     hi_t lcm;
     len_t *gens;
     exp_t *elcm, *eb;
@@ -514,6 +515,41 @@ static int32_t select_spairs_by_minimal_degree(
                     bs->hm[ps[i].gen2][OFFSET], bht, bht);
         }
     }
+    /* bilinear systems: the first neogb_bilin_block variables are the
+     * ones of the first block. Of the pairs of minimal degree only those
+     * of least degree in the other variables, i.e. of highest degree in
+     * the first block, are selected; the other ones stay in the pair set
+     * and are often removed by the elements of this matrix */
+    if (neogb_bilin_block > 0 && j > 1 && md->glcm == NULL) {
+        const len_t bk = (len_t)neogb_bilin_block < evl - 1
+            ? (len_t)neogb_bilin_block : evl - 1;
+        int32_t best = -1;
+        int32_t *key = (int32_t *)malloc((unsigned long)j * sizeof(int32_t));
+        for (i = 0; i < j; ++i) {
+            const exp_t *el = bht->ev[ps[i].lcm];
+            int32_t kk = 0;
+            for (len_t v = 1; v <= bk; ++v) {
+                kk += el[v];
+            }
+            key[i] = kk;
+            if (kk > best) {
+                best = kk;
+            }
+        }
+        len_t q = 0;
+        for (i = 0; i < j; ++i) {
+            if (key[i] == best) {
+                spair_t tmp = ps[i];
+                ps[i]       = ps[q];
+                ps[q]       = tmp;
+                key[i]      = key[q];
+                key[q++]    = best;
+            }
+        }
+        free(key);
+        bsel  = q;
+        j     = q;
+    }
     /* with a guide the pairs are sorted now, else where the selection is
      * smaller than the pairs of the degree only the least ones are */
     if (md->glcm != NULL) {
@@ -552,6 +588,9 @@ static int32_t select_spairs_by_minimal_degree(
         }
     }
     npd  = i;
+    if (bsel > 0) {
+        npd = bsel;
+    }
     if (md->glcm != NULL) {
         int all = 0;
         const int cov = guide_covered(bs, md, mdeg, &all);

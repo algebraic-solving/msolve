@@ -409,6 +409,11 @@ struct tc_t
                       * and by the dense elimination with the known pivots
                       * (mlt[1]), 0 if not measured yet, see
                       * ml_dense_choice(); updated atomically */
+    uint32_t slt[2]; /* the least times of the eliminations of the dense
+                      * block of the round in the applications at single
+                      * primes, as mlt: by msolve's dense linear algebra
+                      * (slt[0]) and by FLINT with the known pivots npc
+                      * (slt[1]), see LA_FF(flint_dense_choice) */
 };
 
 /* possible trace levels */

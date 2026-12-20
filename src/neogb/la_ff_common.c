@@ -1027,7 +1027,7 @@ static void LA_FF(reduce_dense_rows_by_dense_block)(
  * they are known (see tc_t) and mat->np rows to be reduced are left, as
  * many as new pivots, and FLINT is used in this application: NULL
  * otherwise */
-static const hm_t *LA_FF(known_new_pivot_columns)(
+static tc_t *LA_FF(known_new_pivot_columns)(
         const mat_t * const mat,
         const md_t * const st
         )
@@ -1038,12 +1038,56 @@ static const hm_t *LA_FF(known_new_pivot_columns)(
             || mat->np != st->tr->td[st->trace_rd].nlm) {
         return NULL;
     }
-    const tc_t * const tc = __atomic_load_n(st->tr->tc + st->trace_rd,
+    tc_t * const tc = __atomic_load_n(st->tr->tc + st->trace_rd,
             __ATOMIC_ACQUIRE);
-    if (tc == NULL) {
+    if (tc == NULL || __atomic_load_n(&(tc->npc), __ATOMIC_ACQUIRE) == NULL) {
         return NULL;
     }
-    return __atomic_load_n(&(tc->npc), __ATOMIC_ACQUIRE);
+    return tc;
+}
+
+/* The elimination of the dense block of the round of tc at a single prime:
+ * by FLINT (1), see LA_FF(known_pivots_dense_rref), or by msolve's dense
+ * linear algebra (0). Unless NEOGB_FLINT_DENSE (0 or 1) forces one, the
+ * first application of the round with known pivots uses FLINT, the next
+ * one msolve's, the later ones the one taking less time, see
+ * LA_FF(flint_dense_record): which one is faster depends on the round and
+ * on the machine (on an Apple M4 Max, FLINT made kat13 2 to 3% slower,
+ * KLYZ22 faster). */
+static int LA_FF(flint_dense_choice)(
+        const tc_t * const tc
+        )
+{
+    const char * const e = getenv("NEOGB_FLINT_DENSE");
+    if (e != NULL) {
+        return atoi(e) != 0;
+    }
+    const uint32_t t0 = __atomic_load_n(tc->slt, __ATOMIC_RELAXED);
+    const uint32_t t1 = __atomic_load_n(tc->slt + 1, __ATOMIC_RELAXED);
+    if (t1 == 0) {
+        return 1;
+    }
+    if (t0 == 0) {
+        return 0;
+    }
+    return t1 < t0;
+}
+
+/* records the time t in seconds of an elimination e of the dense block
+ * of the round of tc, see LA_FF(flint_dense_choice): the least one is
+ * kept */
+static void LA_FF(flint_dense_record)(
+        tc_t * const tc,
+        const int e,
+        const double t
+        )
+{
+    const double x  = t * 1e7 + 1;
+    const uint32_t v = x < (double)(UINT32_MAX - 1) ? (uint32_t)x : UINT32_MAX - 1;
+    uint32_t o = __atomic_load_n(tc->slt + e, __ATOMIC_RELAXED);
+    while ((o == 0 || v < o) && !__atomic_compare_exchange_n(tc->slt + e,
+                &o, v, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
 }
 
 /* When a trace is applied, the columns npc[0] < ... < npc[np-1] of the
@@ -3452,9 +3496,16 @@ static void LA_FF(exact_sparse_linear_algebra)(
         }
         LA_CF_T **kp = NULL;
 #ifdef LA_FLINT_DENSE
-        const hm_t * const npc = LA_FF(known_new_pivot_columns)(mat, st);
-        if (npc != NULL) {
-            kp = LA_FF(known_pivots_dense_rref)(dm, mat, npc, st->fc);
+        /* the elimination chosen for this round and when it started */
+        tc_t * const ktc = LA_FF(known_new_pivot_columns)(mat, st);
+        const int kfl    = ktc != NULL ? LA_FF(flint_dense_choice)(ktc) : -1;
+        const double kt0 = ktc != NULL ? realtime() : 0;
+        if (kfl == 1) {
+            kp = LA_FF(known_pivots_dense_rref)(dm, mat,
+                    __atomic_load_n(&(ktc->npc), __ATOMIC_ACQUIRE), st->fc);
+            if (kp != NULL) {
+                LA_FF(flint_dense_record)(ktc, 1, realtime() - kt0);
+            }
         }
 #endif
         if (kp != NULL) {
@@ -3462,6 +3513,11 @@ static void LA_FF(exact_sparse_linear_algebra)(
         } else if (mat->np > 0) {
             dm  = LA_FF(exact_dense_linear_algebra)(dm, mat, st, rid, kept);
             dm  = LA_FF(interreduce_dense_matrix)(dm, mat->ncr, st->fc, st->nthrds);
+#ifdef LA_FLINT_DENSE
+            if (kfl == 0) {
+                LA_FF(flint_dense_record)(ktc, 0, realtime() - kt0);
+            }
+#endif
         }
         if (learn) {
             for (len_t i = 0; i < nrl; ++i) {

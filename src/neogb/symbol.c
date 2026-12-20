@@ -2678,6 +2678,8 @@ static void store_matrix_in_trace_cache(
     tc->npc = NULL;
     tc->mlt[0] = 0;
     tc->mlt[1] = 0;
+    tc->slt[0] = 0;
+    tc->slt[1] = 0;
     /* the columns are in the hash table the applications share */
     tc->hc  = NULL;
     if (sht == bs->ht && bs->ght) {

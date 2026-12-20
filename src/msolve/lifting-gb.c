@@ -942,24 +942,17 @@ static inline int32_t *array_of_lengths(int32_t *bexp_lm, len_t len,
   return lens;
 }
 
-/* returns 0 in case of failure else returns 1 */
-static inline int modpgbs_set(gb_modpoly_t modgbs,
-                              const bs_t *bs, const ht_t * const ht,
-                              const uint64_t fc,
-                              int32_t start, const long elim,
-                              const int nthreads){
-  if(modgbs->nprimes >= modgbs->alloc-1){
+/* copies the images modulo the prime fc of the polynomials start, ...,
+   modgbs->ld - 1 which are not lifted yet from bs to the rows of index
+   slot, see modpgbs_set() */
+static inline void modpgbs_copy(gb_modpoly_t modgbs,
+                                const bs_t *bs, const uint64_t fc,
+                                const uint32_t slot, int32_t start,
+                                const int nthreads){
+  if(slot >= modgbs->alloc-1){
     fprintf(ERRSTREAM, "Not enough space in modgbs\n");
     exit(1);
   }
-  modgbs->primes[modgbs->nprimes] = fc;
-  modgbs->pinvs[modgbs->nprimes] = n_preinvert_limb(fc);
-
-  /*****************************************************
-   * It should be checked if modbgs->ht needs to be updated as well as
-   * modgbs->lmps
-   * *****************************************************/
-
   /* the rows of a new block are written (hence mapped) for the first time
      here, by several threads */
 #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 16)
@@ -983,7 +976,7 @@ static inline int modpgbs_set(gb_modpoly_t modgbs,
          images were widened for primes of 52 bits: the basis has 32 bit
          coefficients */
       const uint32_t * const cfs = bs->cf_32[bs->hm[idx][COEFFS]];
-      uint64_t *dst = modgbs->modpolys[i]->cf_u64[modgbs->nprimes];
+      uint64_t *dst = modgbs->modpolys[i]->cf_u64[slot];
       for (len_t j = 1; j < len; ++j) {
         dst[bc] = cfs[j];
         bc--;
@@ -991,7 +984,7 @@ static inline int modpgbs_set(gb_modpoly_t modgbs,
     }
     else if(modgbs->wide){
       const uint64_t * const cfs = bs->cf_64[bs->hm[idx][COEFFS]];
-      uint64_t *dst = modgbs->modpolys[i]->cf_u64[modgbs->nprimes];
+      uint64_t *dst = modgbs->modpolys[i]->cf_u64[slot];
       for (len_t j = 1; j < len; ++j) {
         dst[bc] = cfs[j];
         bc--;
@@ -999,14 +992,60 @@ static inline int modpgbs_set(gb_modpoly_t modgbs,
     }
     else{
       const uint32_t * const cfs = bs->cf_32[bs->hm[idx][COEFFS]];
-      uint32_t *dst = modgbs->modpolys[i]->cf_32[modgbs->nprimes];
+      uint32_t *dst = modgbs->modpolys[i]->cf_32[slot];
       for (len_t j = 1; j < len; ++j) {
         dst[bc] = cfs[j];
         bc--;
       }
     }
   }
+}
 
+/* records the prime fc whose images were copied to the rows of index slot
+   >= modgbs->nprimes by modpgbs_copy() as the next prime: they are moved
+   to the rows of index modgbs->nprimes if the primes copied before them
+   were not all taken (bad primes) */
+static inline void modpgbs_take(gb_modpoly_t modgbs, const uint64_t fc,
+                                const uint32_t slot, int32_t start){
+  const uint32_t k = modgbs->nprimes;
+  if(slot != k){
+    for(len_t i = start; i < modgbs->ld; i++){
+      modpolys_struct *pol = modgbs->modpolys[i];
+      if(pol->len == 0){
+        continue;
+      }
+      if(pol->cf_u64 != NULL){
+        memcpy(pol->cf_u64[k], pol->cf_u64[slot], pol->len * sizeof(uint64_t));
+      }
+      else if(pol->cf_32 != NULL){
+        memcpy(pol->cf_32[k], pol->cf_32[slot], pol->len * sizeof(uint32_t));
+      }
+    }
+  }
+  modgbs->primes[k] = fc;
+  modgbs->pinvs[k] = n_preinvert_limb(fc);
+  modgbs->nprimes++;
+}
+
+/* makes room in modgbs for the images modulo n more primes than the ones
+   it holds, see gb_modpoly_realloc() */
+static inline void modpgbs_room(gb_modpoly_t modgbs, const uint32_t n){
+  const uint32_t need = modgbs->nprimes + n + 2;
+  if(modgbs->alloc < need){
+    gb_modpoly_realloc(modgbs, MAX(MAX(4, modgbs->nprimes / 16),
+                                   need - modgbs->alloc));
+  }
+}
+
+/* returns 0 in case of failure else returns 1 */
+static inline int modpgbs_set(gb_modpoly_t modgbs,
+                              const bs_t *bs, const ht_t * const ht,
+                              const uint64_t fc,
+                              int32_t start, const long elim,
+                              const int nthreads){
+  modpgbs_copy(modgbs, bs, fc, modgbs->nprimes, start, nthreads);
+  modgbs->primes[modgbs->nprimes] = fc;
+  modgbs->pinvs[modgbs->nprimes] = n_preinvert_limb(fc);
   modgbs->nprimes++;
 
   return 1;
@@ -1342,6 +1381,7 @@ static bs_t *gb_check_trace_basis(gb_modpoly_t modgbs,
   }
   return bs;
 }
+
 
 /* LLL witnesses of the i-th polynomial: the three witnesses used for
    rational reconstruction (so that the candidates found by LLL are checked
@@ -2809,7 +2849,7 @@ static void reset_learning_data(mstrace_t msd, md_t *st){
 /* frees the bases modulo the primes of the current batch which have not
  * been used (see core_groebner_qq) and the arrays of the batch */
 static void gb_free_batch(bs_t **bbs, uint64_t *bprimes, int *bbad,
-                          double *bstf4, const int nthreads){
+                          double *bstf4, uint32_t *bcp, const int nthreads){
   for(int i = 0; i < nthreads; i++){
     if(bbs[i] != NULL){
       free_basis_and_only_local_hash_table_data(&(bbs[i]));
@@ -2819,6 +2859,23 @@ static void gb_free_batch(bs_t **bbs, uint64_t *bprimes, int *bbad,
   free(bprimes);
   free(bbad);
   free(bstf4);
+  free(bcp);
+}
+
+/* copies the images modulo the prime k of the batch from its basis bbs[k]
+ * to the rows of index bslot + k of the lifting data modgbs, frees the
+ * basis and sets bcp[k] to bslot + k + 1; called by the thread which
+ * computed the basis, so that the bases of a batch are not all held until
+ * the lifting takes their primes one after the other, see modpgbs_take() */
+static void gb_batch_copy(gb_modpoly_t modgbs, bs_t **bbs,
+                          const uint64_t *bprimes, uint32_t *bcp, const int k,
+                          const uint32_t bslot, const int32_t start){
+  if(bbs[k] == NULL){
+    return;
+  }
+  modpgbs_copy(modgbs, bbs[k], bprimes[k], bslot + k, start, 1);
+  free_basis_and_only_local_hash_table_data(&(bbs[k]));
+  bcp[k] = bslot + k + 1;
 }
 
 /* the application of the tracer to one prime of a batch, by a thread
@@ -3236,6 +3293,12 @@ restart:
     bs_t **bbs = (bs_t **)calloc(bmax, sizeof(bs_t *));
     int *bbad = (int *)calloc(bmax, sizeof(int));
     double *bstf4 = (double *)calloc(bmax, sizeof(double));
+    /* the images modulo the prime k of the batch are already in the rows
+       of index bcp[k] - 1 of the lifting data if bcp[k] is not 0, see
+       gb_batch_copy(); bslot is the index of the rows of the first prime
+       of the batch */
+    uint32_t *bcp = (uint32_t *)calloc(bmax, sizeof(uint32_t));
+    uint32_t bslot = 0;
     int bpos = nb;
 #ifdef __GLIBC__
     /* number of polynomials lifted when the free memory was last returned
@@ -3285,6 +3348,10 @@ restart:
           int pok[nb];
           uint32_t pund[nb];
           double ptm[nb];
+          /* the images are copied to the lifting data by the threads, see
+             gb_batch_copy() */
+          modpgbs_room((*modgbsp), np);
+          bslot = (*modgbsp)->nprimes;
 #pragma omp parallel for num_threads(nb) schedule(static, 1)
           for(int t = 0; t < nb; t++){
             const double rt = realtime();
@@ -3306,6 +3373,8 @@ restart:
                                               msd->leadmons_ori[t],
                                               msd->leadmons_current[t],
                                               bbs[k], st, bbad + k);
+                gb_batch_copy((*modgbsp), bbs, bprimes, bcp, k, bslot,
+                              dlift->S);
               }
             }
           }
@@ -3339,6 +3408,7 @@ restart:
                                             msd->leadmons_current[t],
                                             bs, st, bprimes[k], bbad + k);
             bstf4[k] = realtime() - rt;
+            gb_batch_copy((*modgbsp), bbs, bprimes, bcp, k, bslot, dlift->S);
           }
           /* no passes any more if most of their primes are left to single
              applications */
@@ -3396,6 +3466,10 @@ restart:
           st->f4_qq_round = 2;
           st->nthrds = lthrds;
           if(lthrds == 1){
+            /* the images are copied to the lifting data by the threads,
+               see gb_batch_copy() */
+            modpgbs_room((*modgbsp), nb);
+            bslot = (*modgbsp)->nprimes;
 #pragma omp parallel for num_threads(nb) schedule(static, 1)
             for(int i = 0; i < nb; i++){
               const double rt = realtime();
@@ -3404,6 +3478,8 @@ restart:
                                               msd->leadmons_current[i],
                                               bs, st, bprimes[i], bbad + i);
               bstf4[i] = realtime() - rt;
+              gb_batch_copy((*modgbsp), bbs, bprimes, bcp, i, bslot,
+                            dlift->S);
             }
           }
           else{
@@ -3523,6 +3599,10 @@ restart:
               int r = 0, pdone = 0;
               uint32_t und = 0;
               double tq = 0;
+              /* the images are copied to the lifting data by the threads,
+                 see gb_batch_copy(), after those of the single primes of
+                 the batch */
+              modpgbs_room((*modgbsp), bmax);
 #pragma omp parallel num_threads(nb)
               {
                 const int t = omp_get_thread_num();
@@ -3545,6 +3625,8 @@ restart:
                                                     bs, st, bprimes[k],
                                                     bbad + k);
                     bstf4[k] = realtime() - rs;
+                    gb_batch_copy((*modgbsp), bbs, bprimes, bcp, k, bslot,
+                                  dlift->S);
                   }
                   nxs[t] = i;
                 }
@@ -3573,6 +3655,8 @@ restart:
                                                   msd->leadmons_current[0],
                                                   bbs[k], st, bbad + k);
                   }
+                  gb_batch_copy((*modgbsp), bbs, bprimes, bcp, k, bslot,
+                                dlift->S);
                 }
                 bcnt = nb + GB_PASS_PRIMES;
                 /* the cost which the passes must stay below, see
@@ -3638,7 +3722,9 @@ restart:
                     bbs[bcnt]     = bbs[k];
                     bbad[bcnt]    = bbad[k];
                     bstf4[bcnt]   = bstf4[k];
+                    bcp[bcnt]     = bcp[k];
                     bbs[k]        = NULL;
+                    bcp[k]        = 0;
                   }
                   bcnt++;
                 }
@@ -3673,7 +3759,12 @@ restart:
         gb_modpoly_realloc((*modgbsp), MAX(4, (uint32_t)nprimes / 16));
       }
 
-      if(bbs[bi] != NULL){
+      if(bcp[bi]){
+        /* the images were copied by the thread which computed them */
+        modpgbs_take((*modgbsp), prime, bcp[bi] - 1, dlift->S);
+        bcp[bi] = 0;
+      }
+      else if(bbs[bi] != NULL){
         /* copy of data for multi-mod computation */
         modpgbs_set((*modgbsp), bbs[bi], bbs[bi]->ht, prime, dlift->S, st->nev,
                     nthreads);
@@ -3681,7 +3772,7 @@ restart:
       }
 
       if(st->zz_nonunit != 0){
-        gb_free_batch(bbs, bprimes, bbad, bstf4, bmax);
+        gb_free_batch(bbs, bprimes, bbad, bstf4, bcp, bmax);
         data_lift_clear(dlift);
         gb_modpoly_without_hash_table_clear((*modgbsp));
         free_rrec_data(recdata1);
@@ -3764,7 +3855,7 @@ restart:
         if(pbits == 52){
           wide_restarts++;
         }
-        gb_free_batch(bbs, bprimes, bbad, bstf4, bmax);
+        gb_free_batch(bbs, bprimes, bbad, bstf4, bcp, bmax);
         /* return core_groebner_qq(modgbsp, bs, msd, st, errp, fc, print_gb); */
         goto restart;
 
@@ -3817,7 +3908,7 @@ restart:
       /* this is where learn could be reset to 1 */
       /* but then duplicated datas and others should be free-ed */
     }
-    gb_free_batch(bbs, bprimes, bbad, bstf4, bmax);
+    gb_free_batch(bbs, bprimes, bbad, bstf4, bcp, bmax);
     if (info_level){
       fprintf(VERBSTREAM, " \n-------------------------------------------------\
 -----------------------------------------------------\n");

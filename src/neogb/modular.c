@@ -84,6 +84,8 @@ void free_trace_cache(
         free(tr->tc);
         tr->tc  = NULL;
     }
+    free(tr->mlf);
+    tr->mlf = NULL;
     if (tr->bsp != NULL) {
         for (i = 0; i < tr->bsz; ++i) {
             free(tr->bsp[i]);

@@ -453,6 +453,9 @@ struct trace_t
     len_t bsz;    /* number of basis elements, i.e. size of bsp */
     hl_t tceld;   /* load of the basis hash table at the start of the
                    * application of the trace when tc was stored */
+    len_t *mlf;   /* if not NULL, the basis elements whose coefficients
+                   * the passes of multi.c free after each round of tc,
+                   * see ml_last_uses(); set once all of tc is stored */
     /* work of one application of the trace, the same for all primes,
      * summed over its rounds when it is learned: the multiply-adds of the
      * reductions of the rows by the known pivots, the terms of the rows

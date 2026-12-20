@@ -847,6 +847,50 @@ static const hm_t *ml_columns(
     return __atomic_load_n(&tc->hc, __ATOMIC_ACQUIRE);
 }
 
+/* In the final reduction, the number of the rows of tc reading the
+ * coefficients of each element, UINT16_MAX for the elements of the
+ * reducer rows: the rows to be reduced release theirs once read, see
+ * ml_final_release(). */
+static uint16_t *ml_final_readers(
+        const ml_t * const ml,
+        const tc_t * const tc,
+        hm_t * const *rows
+        )
+{
+    len_t i;
+
+    uint16_t *n = (uint16_t *)calloc((unsigned long)ml->ncf + 1, sizeof(uint16_t));
+    for (i = 0; i < tc->nru; ++i) {
+        const hm_t e = tc->rcf != NULL ? tc->rcf[i] : rows[i][COEFFS];
+        if (e < ml->ncf) {
+            n[e] = UINT16_MAX;
+        }
+    }
+    for (i = tc->nru; i < tc->nru + tc->nrl; ++i) {
+        const hm_t e = rows[i][COEFFS];
+        if (e < ml->ncf && n[e] < UINT16_MAX - 1) {
+            n[e]++;
+        }
+    }
+    return n;
+}
+
+/* the row to be reduced of the element e in the final reduction is read:
+ * its coefficients are freed if no other row reads them, the final
+ * reduction being their last use, so that the reduced elements do not
+ * add to all of them */
+static void ml_final_release(
+        ml_t *ml,
+        uint16_t *n,
+        const hm_t e
+        )
+{
+    if (n != NULL && e < ml->ncf && n[e] < UINT16_MAX - 1 && --n[e] == 0) {
+        free(ml->cf[e]);
+        ml->cf[e] = NULL;
+    }
+}
+
 /* applies the matrix of round rd stored in the trace, the new elements get
  * the lead terms nlms[0], ..., nlms[nn-1] and are appended to the basis;
  * for the final reduction (nlms == NULL) the reduced basis elements are
@@ -892,8 +936,10 @@ static int64_t ml_round(
      * not reduced already, the others are new pivots as they are */
     len_t *ord = (len_t *)malloc((unsigned long)(nrl + 1) * sizeof(len_t));
     len_t nord = nrl;
+    uint16_t *frd = NULL;
     if (nlms == NULL) {
         nord = ml_final_rows_to_reduce(ml, rows + nru, nrl, ncl, nc, ord);
+        frd  = ml_final_readers(ml, tc, rows);
         for (i = 0, k = 0; i < nrl && ok; ++i) {
             if (k < nord && ord[k] == i) {
                 ++k;
@@ -901,6 +947,7 @@ static int64_t ml_round(
             }
             const len_t nr = ml_reduced_row(ml, rows[nru+i], rc, rv);
             ok = ml_new_pivot(ml, rc, rv, nr, piv, pcf, np, npc, &nnp);
+            ml_final_release(ml, frd, rows[nru+i][COEFFS]);
         }
     } else {
         for (i = 0; i < nrl; ++i) {
@@ -941,6 +988,7 @@ static int64_t ml_round(
                     sc = c;
                 }
             }
+            ml_final_release(ml, frd, r[COEFFS]);
         }
         len_t nr[2] = {0, 0};
         if (np2 == 2) {
@@ -976,6 +1024,7 @@ static int64_t ml_round(
         }
     }
     free(ord);
+    free(frd);
     free(dr2);
     free(rc2);
     free(rv2);
@@ -1609,27 +1658,112 @@ static void ml_permute_inputs(
     }
 }
 
+/* The basis elements of a pass whose coefficients no later round reads,
+ * by round: the elements of round r < ltd are f[f[r]], ..., f[f[r+1]-1],
+ * where f is the array returned, which is stored in tr->mlf for all the
+ * passes. A round reads the coefficients of the elements of its rows, see
+ * ml_round(); an element that no round reads is listed with the round
+ * that makes it (the inputs with round 0). The elements read by the final
+ * reduction (round ltd) are not listed, they are freed after it. A pass
+ * thus holds the coefficients of the elements still to be read, ML per
+ * term, instead of all of them. */
+static const len_t *ml_last_uses(
+        trace_t *tr,
+        const len_t ng,
+        const len_t ne
+        )
+{
+    len_t i, r;
+
+    const len_t *f = __atomic_load_n(&tr->mlf, __ATOMIC_ACQUIRE);
+    if (f != NULL) {
+        return f;
+    }
+    const len_t nr = tr->ltd;
+    /* the last round reading each element, the round making it first */
+    len_t *last = (len_t *)malloc((unsigned long)(ne + 1) * sizeof(len_t));
+    len_t e = 0;
+    for (i = 0; i < ng && e < ne; ++i) {
+        last[e++] = 0;
+    }
+    for (r = 0; r < nr; ++r) {
+        for (i = 0; i < tr->td[r].nlm && e < ne; ++i) {
+            last[e++] = r;
+        }
+    }
+    for (; e < ne; ++e) {
+        last[e] = nr;
+    }
+    for (r = 0; r <= nr; ++r) {
+        const tc_t * const tc = __atomic_load_n(tr->tc + r, __ATOMIC_ACQUIRE);
+        hm_t *buf   = NULL;
+        hm_t **rows = ml_rows(tc, &buf);
+        for (i = 0; i < tc->nru + tc->nrl; ++i) {
+            const hm_t c = i < tc->nru && tc->rcf != NULL ? tc->rcf[i]
+                : rows[i][COEFFS];
+            if (c < ne && last[c] < r) {
+                last[c] = r;
+            }
+        }
+        free(rows);
+        free(buf);
+    }
+    /* the elements by round, as a counting sort */
+    len_t *g = (len_t *)calloc((unsigned long)(nr + 2 + ne), sizeof(len_t));
+    for (e = 0; e < ne; ++e) {
+        if (last[e] < nr) {
+            g[last[e] + 1]++;
+        }
+    }
+    for (r = 0; r < nr; ++r) {
+        g[r + 1] += g[r];
+    }
+    for (r = 0; r <= nr; ++r) {
+        g[r] += nr + 1;
+    }
+    len_t *pos = (len_t *)malloc((unsigned long)(nr + 1) * sizeof(len_t));
+    memcpy(pos, g, (unsigned long)(nr + 1) * sizeof(len_t));
+    for (e = 0; e < ne; ++e) {
+        if (last[e] < nr) {
+            g[pos[last[e]]++] = e;
+        }
+    }
+    free(pos);
+    free(last);
+    if (!__sync_bool_compare_and_swap(&tr->mlf, NULL, g)) {
+        free(g);
+    }
+    return __atomic_load_n(&tr->mlf, __ATOMIC_ACQUIRE);
+}
+
 /* applies the rounds of the trace tr of F4 to the input generators of ml,
  * then its final reduction: returns the number of reduced elements, which
  * are written to *finp and *fcfp as by ml_round(), or -1 if the trace does
- * not apply */
+ * not apply. The coefficients of the elements are freed after the last
+ * round reading them, see ml_last_uses(). */
 static int64_t ml_f4_rounds(
         ml_t *ml,
-        const trace_t * const tr,
+        trace_t *tr,
         ht_t *bht,
+        const len_t ng,
         hm_t ***finp,
         uint32_t ***fcfp
         )
 {
-    len_t r;
+    len_t i, r;
 
     *finp = NULL;
     *fcfp = NULL;
+    const len_t * const f = ml_last_uses(tr, ng, ml->ncf);
     int ok = 1;
     for (r = 0; r < tr->ltd && ok && ml->act != 0; ++r) {
         const td_t * const td = tr->td + r;
         ok = ml_round(ml, tr->tc[r], td->nlms, td->nlm, tr, bht,
                 NULL, NULL) == (int64_t)td->nlm;
+        for (i = f[r]; i < f[r+1]; ++i) {
+            free(ml->cf[f[i]]);
+            ml->cf[f[i]] = NULL;
+        }
     }
     if (ok && ml->act != 0) {
         return ml_round(ml, tr->tc[tr->ltd], NULL, 0, tr, bht, finp, fcfp);
@@ -1723,8 +1857,8 @@ static int64_t ml_elim_via_drl(
 
     const md_t * const dmd  = gmd->drl_md;
     const md_t * const emd  = gmd->elim_md;
-    const trace_t * const dtr = dmd->tr;
-    const trace_t * const etr = emd->tr;
+    trace_t * const dtr = dmd->tr;
+    trace_t * const etr = emd->tr;
     const bs_t * const dbs  = gmd->drl_bs;
 
     /* the DRL Groebner basis */
@@ -1734,7 +1868,7 @@ static int64_t ml_elim_via_drl(
     ml_alloc_elements(ml, dtr, dng);
     ml_inputs_qq(ml, dbs, dng);
     ml_permute_inputs(ml, dtr, dng);
-    const int64_t dnf = ml_f4_rounds(ml, dtr, dbs->ht, &dfin, &dfc);
+    const int64_t dnf = ml_f4_rounds(ml, dtr, dbs->ht, dng, &dfin, &dfc);
     ml_free_elements(ml);
     if (dnf < 0) {
         ml_free_final(dfin, dfc, dnf);
@@ -1815,7 +1949,7 @@ static int64_t ml_elim_via_drl(
         }
         ml->ld = eng;
         ml_permute_inputs(ml, etr, eng);
-        nf = ml_f4_rounds(ml, etr, gbs->ht, finp, fcfp);
+        nf = ml_f4_rounds(ml, etr, gbs->ht, eng, finp, fcfp);
         ml_free_elements(ml);
     }
 
@@ -2049,9 +2183,10 @@ int core_f4_multi(
         if (ok && ml.act != 0) {
             nf = ml_round(&ml, tr->tc[tr->ltd], NULL, 0, tr, bht, &fin, &fc);
         }
+        /* the elements are no longer needed, see below */
+        ml_free_elements(&ml);
         ml_lane_bases(&ml, fin, fc, nf, n, bht, out);
         ml_free_final(fin, fc, nf);
-        ml_free_elements(&ml);
         *und = ml.und & (((uint32_t)1 << n) - 1);
         /* the trace applies, bad lanes or not */
         return 1;
@@ -2067,10 +2202,12 @@ int core_f4_multi(
 
     hm_t **fin    = NULL;
     uint32_t **fc = NULL;
-    const int64_t nf = ml_f4_rounds(&ml, tr, bht, &fin, &fc);
+    const int64_t nf = ml_f4_rounds(&ml, tr, bht, ng, &fin, &fc);
+    /* the elements are no longer needed: freed before the bases of the
+     * lanes are built, which take about twice the memory of fin and fc */
+    ml_free_elements(&ml);
     ml_lane_bases(&ml, fin, fc, nf, n, bht, out);
     ml_free_final(fin, fc, nf);
-    ml_free_elements(&ml);
     *und = ml.und & (((uint32_t)1 << n) - 1);
     return 1;
 }

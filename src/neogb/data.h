@@ -706,6 +706,9 @@ struct md_t
 extern int32_t neogb_sig_f4;
 /* bilinear systems: number of variables of the first block, 0 if none */
 extern int32_t neogb_bilin_block;
+/* the dimension of the quotient, if given: F4 stops when the leading
+ * ideal has so many standard monomials, 0 if not given */
+extern int64_t neogb_hilbert_dim;
 
 extern void normalize_initial_basis(
         bs_t *bs,

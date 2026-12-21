@@ -6,7 +6,9 @@
 
 source test/diff/diff_source.sh
 
-for file in bilin-lag-n10-p65521 bilin-blin-n10-p65521; do
+for file in bilin-lag-n10-p65521:288 bilin-blin-n10-p65521:286; do
+    dim=${file#*:}
+    file=${file%%:*}
     $(pwd)/msolve -g 2 -t 1 -f input_files/$file.ms -o test/diff/$file.ref
     if [ $? -gt 0 ]; then
         print_exit 1
@@ -25,7 +27,21 @@ for file in bilin-lag-n10-p65521 bilin-blin-n10-p65521; do
             rm test/diff/$file.res
         done
     done
-    rm test/diff/$file.ref
+    # F4 stops when the leading ideal has dim standard monomials
+    $(pwd)/msolve -g 2 -t 2 -v 2 --bilinear-block=3 --hilbert-dim=$dim \
+        -f input_files/$file.ms -o test/diff/$file.res > test/diff/$file.log
+    if [ $? -gt 0 ]; then
+        print_exit 4
+    fi
+    grep -q "Hilbert function reached" test/diff/$file.log
+    if [ $? -gt 0 ]; then
+        print_exit 5
+    fi
+    diff test/diff/$file.res test/diff/$file.ref
+    if [ $? -gt 0 ]; then
+        print_exit 6
+    fi
+    rm test/diff/$file.res test/diff/$file.log test/diff/$file.ref
 done
 
 normal_exit

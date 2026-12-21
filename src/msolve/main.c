@@ -291,6 +291,7 @@ static inline void display_help(char *str){
   display_option_help_noopt("0 - no (default).\n");
   display_option_help_noopt("1 - yes.\n");
   display_option_help(0, "bilinear-block", "K", "The first K variables are the first block of a bilinear system:\n  F4 selects of the pairs of minimal degree those of highest degree in them\n");
+  display_option_help(0, "hilbert-dim", "D", "The quotient has dimension D (must be exact, else the basis can be wrong):\n  F4 over prime fields stops when the leading ideal has D standard monomials\n");
   display_option_help(0, "signature-f4", "SIG", "Computes Groebner bases in DRL over prime fields\n");
   display_option_help_noopt("below 2^62 by a signature-based F4 first (from\n");
   display_option_help_noopt("2^31 on only where no trace is learned), which\n");
@@ -418,6 +419,7 @@ static void getoptions(
     ELIM_DRL_OPTION,
     SIGNATURE_F4_OPTION,
     BILINEAR_BLOCK_OPTION,
+    HILBERT_DIM_OPTION,
     GB_LIFTING_OPTION,
     ELIM_FULL_BASIS_OPTION,
     /* Below is the template for the next long option with
@@ -450,6 +452,7 @@ static void getoptions(
     {"random-seed", required_argument, NULL, RANDOM_SEED_OPTION},
     {"signature-f4", required_argument, NULL, SIGNATURE_F4_OPTION},
     {"bilinear-block", required_argument, NULL, BILINEAR_BLOCK_OPTION},
+    {"hilbert-dim", required_argument, NULL, HILBERT_DIM_OPTION},
     {"gb-lifting", required_argument, NULL, GB_LIFTING_OPTION},
     {"separating-element", required_argument, NULL, SEPARATING_ELEMENT_OPTION},
     {"dense-route", required_argument, NULL, DENSE_ROUTE_OPTION},
@@ -681,6 +684,12 @@ static void getoptions(
       *seed = strtoll(optarg, NULL, 10);
       break;
       break;
+    case HILBERT_DIM_OPTION:
+      neogb_hilbert_dim = strtoll(optarg, NULL, 10);
+      if (neogb_hilbert_dim < 0) {
+          neogb_hilbert_dim = 0;
+      }
+      break;
     case BILINEAR_BLOCK_OPTION:
       neogb_bilin_block = strtol(optarg, NULL, 10);
       if (neogb_bilin_block < 0) {
@@ -866,7 +875,8 @@ int main(int argc, char **argv){
                files);
 
     /* bilinear systems: F4 without signatures, unless they are asked for */
-    if (neogb_bilin_block > 0 && neogb_sig_f4 == SIG_F4_DEFAULT) {
+    if ((neogb_bilin_block > 0 || neogb_hilbert_dim > 0)
+            && neogb_sig_f4 == SIG_F4_DEFAULT) {
         neogb_sig_f4 = 0;
     }
 

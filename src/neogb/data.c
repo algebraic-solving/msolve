@@ -28,6 +28,7 @@
  * core_groebner_qq() */
 int32_t neogb_sig_f4 = SIG_F4_DEFAULT;
 int32_t neogb_bilin_block = 0;
+int64_t neogb_hilbert_dim = 0;
 
 /* functions */
 /* bs_t *initialize_basis(

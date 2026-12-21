@@ -382,6 +382,112 @@ static inline len_t rows_per_group_gf2x(
     return gl >= 4 ? (len_t)gl : 0;
 }
 
+/* Tests with random linear combinations whether all the rows upivs[from],
+ * ..., upivs[to-1] reduce to zero by the known pivots: GF_NR combinations
+ * with random nonzero multipliers are formed in the lanes of dm, which is
+ * zero, and reduced. If the normal form of one row is not zero, a
+ * combination reduces to zero with probability at most 1/q, so all rows
+ * reduce to zero with probability at least 1 - q^-kz if the combinations
+ * do. dm is zero afterwards. */
+static int zero_test_rows_gf2x(
+        uint8_t *dm,
+        const mat_t * const mat,
+        const bs_t * const tbr,
+        hm_t * const * const upivs,
+        hm_t * const * const pivs,
+        const len_t from,
+        const len_t to,
+        const len_t kz,
+        uint64_t rng,
+        const gf2x_t * const t
+        )
+{
+    len_t i, j, l;
+    const len_t ncols = mat->nc;
+    const len_t ncl   = mat->ncl;
+    const uint64_t q  = t == gf2x_tables ? 16 : 256;
+    len_t sc          = ncols;
+    const int q16     = t == gf2x_tables;
+    uint8_t mulc[GF_NR] __attribute__((aligned(64)));
+    uint8_t ml[GF_NR] __attribute__((aligned(64)));
+    uint8_t mh[GF_NR] __attribute__((aligned(64)));
+
+    for (i = from; i < to; ++i) {
+        const hm_t * const r    = upivs[i];
+        const cf8_t * const cfs = tbr->cf_8[r[COEFFS]];
+        const hm_t * const ds   = r + OFFSET;
+        const len_t len         = r[LENGTH];
+        for (l = 0; l < kz; ++l) {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            mulc[l] = (uint8_t)(1 + (rng >> 11) % (q - 1));
+        }
+        for (; l < GF_NR; ++l) {
+            mulc[l] = 0;
+        }
+        gf2x_lanes_split(ml, mh, mulc);
+        if (q16) {
+            for (j = 0; j < len; ++j) {
+                gf2x_lanes_axpy(dm + (uint64_t)GF_NR * ds[j], ml, mh, cfs[j],
+                        t, 1);
+            }
+        } else {
+            for (j = 0; j < len; ++j) {
+                gf2x_lanes_axpy(dm + (uint64_t)GF_NR * ds[j], ml, mh, cfs[j],
+                        t, 0);
+            }
+        }
+        if (ds[0] < sc) {
+            sc = ds[0];
+        }
+    }
+    reduce_dense_rows_by_known_pivots_gf2x(dm, mat, pivs, sc, t);
+    int zero = 1;
+    for (j = ncl; j < ncols; ++j) {
+        if (!gf2x_lanes_zero(dm + (uint64_t)GF_NR * j)) {
+            zero = 0;
+            break;
+        }
+    }
+    if (!zero) {
+        memset(dm + (uint64_t)GF_NR * ncl, 0,
+                (uint64_t)GF_NR * (ncols - ncl));
+    }
+    return zero;
+}
+
+/* the first block of a matrix is tested alone, the other blocks as long
+ * as most of the tested blocks were zero */
+static inline int zero_test_wanted_gf2x(
+        int *first,
+        const int64_t *ok,
+        const int64_t *fail
+        )
+{
+    const int64_t o = __atomic_load_n(ok, __ATOMIC_RELAXED);
+    const int64_t f = __atomic_load_n(fail, __ATOMIC_RELAXED);
+    if (o + f == 0) {
+        return __sync_bool_compare_and_swap(first, 0, 1);
+    }
+    return f * 3 <= o;
+}
+
+/* groups of rows in a block of the zero test of -l 44 */
+#define GF2X_ZT_GROUPS 8
+/* the least number of rows of a matrix that is tested, NEOGB_ZT_MIN_ROWS
+ * sets it (for tests) */
+#define GF2X_ZT_MIN_ROWS zero_test_min_rows_gf2x()
+static inline len_t zero_test_min_rows_gf2x(void)
+{
+    static len_t v = 0;
+    if (v == 0) {
+        const char *e = getenv("NEOGB_ZT_MIN_ROWS");
+        v = e != NULL && atoi(e) > 0 ? (len_t)atoi(e) : 8192;
+    }
+    return v;
+}
+
 static void exact_sparse_reduced_echelon_form_gf2x(
         mat_t *mat,
         const bs_t * const tbr,
@@ -431,11 +537,41 @@ static void exact_sparse_reduced_echelon_form_gf2x(
     }
     const len_t gl  = gsz > 0 ? gsz : 1;
     const len_t ngr = (nrl + gl - 1) / gl;
-    len_t g;
+    len_t g, b;
+    /* -l 44: blocks of rows are tested for being all zero first, as long
+     * as most of the blocks are */
+    const int ztest = st->laopt == 44 && !final && gsz > 0 && !st->nf
+        && nrl >= GF2X_ZT_MIN_ROWS;
+    const len_t gpb = ztest ? GF2X_ZT_GROUPS : 1;
+    const len_t nbl = (ngr + gpb - 1) / gpb;
+    const len_t kz  = GF_NR;
+    int64_t zt_ok = 0, zt_fail = 0;
+    int zt_first = 0;
 #pragma omp parallel for num_threads(nthrds) \
     private(g, i, j, k, sc) \
     schedule(dynamic)
-    for (g = 0; g < ngr; ++g) {
+    for (b = 0; b < nbl; ++b) {
+    if (ztest && zero_test_wanted_gf2x(&zt_first, &zt_ok, &zt_fail)) {
+        const int tid  = omp_get_thread_num();
+        const len_t rs = b * gpb * gl;
+        const len_t re = (b + 1) * gpb * gl < nrl ? (b + 1) * gpb * gl : nrl;
+        if (drm[tid] == NULL) {
+            drm[tid] = gf2x_alloc_aligned(drm_raw + tid,
+                    (uint64_t)ncols * GF_NR);
+        }
+        if (zero_test_rows_gf2x(drm[tid], mat, tbr, upivs, pivs, rs, re, kz,
+                    0x9e3779b97f4a7c15ULL ^ ((uint64_t)(b + 1) * 0xbf58476d1ce4e5b9ULL), t)) {
+            for (i = rs; i < re; ++i) {
+                free(upivs[i]);
+                upivs[i] = NULL;
+            }
+            __sync_fetch_and_add(&zt_ok, 1);
+            continue;
+        }
+        __sync_fetch_and_add(&zt_fail, 1);
+    }
+    const len_t g1 = (b + 1) * gpb < ngr ? (b + 1) * gpb : ngr;
+    for (g = b * gpb; g < g1; ++g) {
         const len_t gs  = g * gl;
         const len_t ge  = gs + gl < nrl ? gs + gl : nrl;
         const int tid   = omp_get_thread_num();
@@ -516,6 +652,7 @@ static void exact_sparse_reduced_echelon_form_gf2x(
                 }
             } while (!k);
         }
+    }
     }
     if (drm != NULL) {
         for (i = 0; i < (len_t)nthrds; ++i) {
@@ -608,10 +745,37 @@ static uint8_t **sparse_AB_CD_linear_algebra_gf2x(
     void *raw       = NULL;
     uint8_t *dr     = gf2x_alloc_aligned(&raw,
             (uint64_t)ncols * ls * nthrds);
+    /* -l 44: blocks of rows are tested for being all zero first, as long
+     * as most of the blocks are, see zero_test_rows_gf2x() */
+    const int ztest = st->laopt == 44 && gsz > 0 && !st->nf
+        && nrl >= GF2X_ZT_MIN_ROWS;
+    const len_t gpb = ztest ? GF2X_ZT_GROUPS : 1;
+    const len_t nbl = (ngr + gpb - 1) / gpb;
+    const len_t kz  = GF_NR;
+    int64_t zt_ok = 0, zt_fail = 0;
+    int zt_first = 0;
+    len_t b, gi;
 #pragma omp parallel for num_threads(nthrds) \
-    private(i, j, sc) \
+    private(i, j, sc, gi) \
     schedule(dynamic)
-    for (i = 0; i < ngr; ++i) {
+    for (b = 0; b < nbl; ++b) {
+    if (ztest && zero_test_wanted_gf2x(&zt_first, &zt_ok, &zt_fail)) {
+        uint8_t *dz    = dr + (uint64_t)omp_get_thread_num() * ncols * ls;
+        const len_t rs = b * gpb * gl;
+        const len_t re = (b + 1) * gpb * gl < nrl ? (b + 1) * gpb * gl : nrl;
+        if (zero_test_rows_gf2x(dz, mat, tbr, upivs, pivs, rs, re, kz,
+                    0x9e3779b97f4a7c15ULL ^ ((uint64_t)(b + 1) * 0xbf58476d1ce4e5b9ULL), t)) {
+            for (gi = rs; gi < re; ++gi) {
+                free(upivs[gi]);
+                upivs[gi] = NULL;
+            }
+            __sync_fetch_and_add(&zt_ok, 1);
+            continue;
+        }
+        __sync_fetch_and_add(&zt_fail, 1);
+    }
+    const len_t gend = (b + 1) * gpb < ngr ? (b + 1) * gpb : ngr;
+    for (i = b * gpb; i < gend; ++i) {
         uint8_t *drl  = dr + (uint64_t)omp_get_thread_num() * ncols * ls;
         const len_t f = i * gl;
         const len_t l = f + gl < nrl ? gl : nrl - f;
@@ -656,6 +820,7 @@ static uint8_t **sparse_AB_CD_linear_algebra_gf2x(
             }
             drs[f+r]  = row;
         }
+    }
     }
     free(raw);
 

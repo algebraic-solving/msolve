@@ -2734,9 +2734,9 @@ static bs_t *copy_input_generators(
  * of them, the basis is a Groebner basis. The standard monomials are
  * enumerated once each, by multiplying with variables of at least the
  * index of the last one, and the count stops when it exceeds dim. */
-static int hilbert_complete(
+static int64_t hilbert_count(
         const bs_t * const bs,
-        const md_t * const md
+        const int64_t dim
         )
 {
     const ht_t * const bht = bs->ht;
@@ -2744,10 +2744,9 @@ static int hilbert_complete(
     const len_t evl = bht->evl;
     len_t i, nl = 0, v;
     int64_t cnt = 0;
-    const int64_t dim = neogb_hilbert_dim;
 
     if (nv > 64) {
-        return 0;
+        return dim + 1;
     }
     uint64_t *lmask = (uint64_t *)malloc((unsigned long)bs->lml * sizeof(uint64_t));
     exp_t *lex = (exp_t *)malloc((unsigned long)bs->lml * nv * sizeof(exp_t));
@@ -2840,7 +2839,16 @@ static int hilbert_complete(
     free(nxt);
     free(var);
     free(suppst);
-    return ok && cnt == dim;
+    return ok ? cnt : dim + 1;
+}
+
+static int hilbert_complete(
+        const bs_t * const bs,
+        const md_t * const md
+        )
+{
+    (void)md;
+    return hilbert_count(bs, neogb_hilbert_dim) == neogb_hilbert_dim;
 }
 
 static bs_t *run_f4(
@@ -3635,6 +3643,34 @@ bs_t *core_f4(
         gmd->round_base = 0;
         return bs;
     }
+    if (neogb_hilbert_dim < 0 && gmd->trace_level == NO_TRACER
+            && gmd->nev == 0 && gmd->mo == 0 && !gbs->ht->boolean) {
+        /* the helper run: the quotient dimension of the input is the number
+         * of standard monomials of the leading ideal of its basis, it ends
+         * the run that follows as soon as its leads have that many */
+        bs_t *in = copy_input_generators(gbs, gmd);
+        const int64_t keep = neogb_hilbert_dim;
+        double ht = realtime();
+        neogb_hilbert_dim  = 0;
+        bs_t *hb = run_f4(in, gmd, errp, fc);
+        int64_t d = 0;
+        if (hb != NULL && *errp == 0 && !hb->constant && hb->lml > 0) {
+            d = hilbert_count(hb, INT64_MAX - 1);
+        }
+        if (hb != NULL) {
+            free_basis_without_hash_table(&hb);
+        }
+        if (gmd->info_level > 1) {
+            fprintf(VERBSTREAM, "\nhelper run: dimension %ld, %.2f sec\n",
+                    (long)d, realtime() - ht);
+        }
+        (void)keep;
+        neogb_hilbert_dim = d;
+        *errp = 0;
+        bs_t *r = run_f4(gbs, gmd, errp, fc);
+        neogb_hilbert_dim = keep;
+        return r;
+    }
     return run_f4(gbs, gmd, errp, fc);
 }
 
@@ -3714,7 +3750,8 @@ int64_t export_f4_64(
     /* as the command line: the probabilistic linear algebra is not used
      * for characteristics < 2^15, including GF(16) and GF(256) */
     int32_t la = la_option;
-    if (field_char > 0 && field_char < ((uint64_t)1 << 15) && la > 2) {
+    if (field_char > 0 && field_char < ((uint64_t)1 << 15) && la > 2
+            && !(is_gf2_ext(field_char) && la == 44)) {
         if (info_level) {
             fprintf(ERRSTREAM, "Warning: characteristic is too low for choosing \nprobabilistic linear algebra\n");
             fprintf(ERRSTREAM, "\t linear algebra option set to 2\n");

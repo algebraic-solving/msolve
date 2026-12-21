@@ -281,6 +281,22 @@ the rationals), `46` as `44`, where with one thread the combinations are
 formed in blocks of rows that grow while they give no new pivots
 (probabilistic).
 
+## Bilinear systems
+
+For systems of two groups of variables in which every equation is bilinear
+(or of low degree) in them, e.g. Lagrange systems, `--bilinear-block=K` makes
+F4 (without signatures) select of the pairs of minimal degree those of
+highest degree in the first `K` variables. The final rounds of these
+computations consist of pairs that all reduce to zero. Either they are
+tested in groups with `-l 44` (probabilistic, also over GF(16) and GF(256),
+where a block of rows is only tested if the matrix has at least 8192 rows to
+be reduced: `NEOGB_ZT_MIN_ROWS` changes this; the failure probability of a
+block is at most `q^-32`), or the computation stops as soon as the leading
+ideal of the basis has `D` standard monomials, with `--hilbert-dim=D`, if
+`D` is the (exact) dimension of the quotient. `--hilbert-dim=auto` computes
+`D` by a first run, which costs about as much as the whole computation, so it
+pays only if the second run is much cheaper than the first.
+
 # Solving over the real numbers
 
 When the input polynomial system has rational coefficients and when 

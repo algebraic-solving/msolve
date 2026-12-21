@@ -44,4 +44,40 @@ for file in bilin-lag-n10-p65521:288 bilin-blin-n10-p65521:286; do
     rm test/diff/$file.res test/diff/$file.log test/diff/$file.ref
 done
 
+# D=auto finds the dimension by a first run; -l 44 tests blocks of rows for
+# being zero by random combinations (also over GF(16) and GF(256), with a
+# small least number of rows so that the tests are done), the bases are
+# the same
+for file in bilin-lag-n10-p65521 bilin-blin-n10-gf16 bilin-lag-n10-gf256 bilin-blin-n10-p65521; do
+    $(pwd)/msolve -g 2 -t 1 -f input_files/$file.ms -o test/diff/$file.ref
+    if [ $? -gt 0 ]; then
+        print_exit 7
+    fi
+    $(pwd)/msolve -g 2 -t 2 -v 2 --bilinear-block=3 --hilbert-dim=auto \
+        -f input_files/$file.ms -o test/diff/$file.res > test/diff/$file.log
+    if [ $? -gt 0 ]; then
+        print_exit 8
+    fi
+    grep -q "Hilbert function reached" test/diff/$file.log
+    if [ $? -gt 0 ]; then
+        print_exit 9
+    fi
+    diff test/diff/$file.res test/diff/$file.ref
+    if [ $? -gt 0 ]; then
+        print_exit 10
+    fi
+    for t in 2 4; do
+        NEOGB_ZT_MIN_ROWS=1 $(pwd)/msolve -g 2 -t $t -l 44 --bilinear-block=3 \
+            -f input_files/$file.ms -o test/diff/$file.res
+        if [ $? -gt 0 ]; then
+            print_exit 11
+        fi
+        diff test/diff/$file.res test/diff/$file.ref
+        if [ $? -gt 0 ]; then
+            print_exit 12
+        fi
+    done
+    rm test/diff/$file.res test/diff/$file.log test/diff/$file.ref
+done
+
 normal_exit

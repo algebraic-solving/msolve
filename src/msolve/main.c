@@ -250,7 +250,9 @@ static inline void display_help(char *str){
   display_option_help_noopt(" 2 - exact sparse (default).\n");
   display_option_help_noopt("42 - sparse / dense linearization\n");
   display_option_help_noopt("     (probabilistic).\n");
-  display_option_help_noopt("44 - sparse linearization (probabilistic).\n");
+  display_option_help_noopt("44 - sparse linearization (probabilistic), also over\n");
+  display_option_help_noopt("     GF(16) and GF(256) where only blocks of rows of\n");
+  display_option_help_noopt("     large matrices are tested.\n");
   display_option_help_noopt("45 - as 44 over prime fields, then the basis is\n");
   display_option_help_noopt("     proven exactly, computed again with 2 if the\n");
   display_option_help_noopt("     proof fails; the result is exact. Faster where\n");
@@ -291,7 +293,7 @@ static inline void display_help(char *str){
   display_option_help_noopt("0 - no (default).\n");
   display_option_help_noopt("1 - yes.\n");
   display_option_help(0, "bilinear-block", "K", "The first K variables are the first block of a bilinear system:\n  F4 selects of the pairs of minimal degree those of highest degree in them\n");
-  display_option_help(0, "hilbert-dim", "D", "The quotient has dimension D (must be exact, else the basis can be wrong):\n  F4 over prime fields stops when the leading ideal has D standard monomials\n");
+  display_option_help(0, "hilbert-dim", "D", "The quotient has dimension D (must be exact, else the basis can be wrong),\n  F4 stops when the leading ideal has D standard monomials; D=auto runs F4\n  once first to find D\n");
   display_option_help(0, "signature-f4", "SIG", "Computes Groebner bases in DRL over prime fields\n");
   display_option_help_noopt("below 2^62 by a signature-based F4 first (from\n");
   display_option_help_noopt("2^31 on only where no trace is learned), which\n");
@@ -685,6 +687,10 @@ static void getoptions(
       break;
       break;
     case HILBERT_DIM_OPTION:
+      if (strcmp(optarg, "auto") == 0) {
+          neogb_hilbert_dim = -1;
+          break;
+      }
       neogb_hilbert_dim = strtoll(optarg, NULL, 10);
       if (neogb_hilbert_dim < 0) {
           neogb_hilbert_dim = 0;
@@ -875,7 +881,7 @@ int main(int argc, char **argv){
                files);
 
     /* bilinear systems: F4 without signatures, unless they are asked for */
-    if ((neogb_bilin_block > 0 || neogb_hilbert_dim > 0)
+    if ((neogb_bilin_block > 0 || neogb_hilbert_dim != 0)
             && neogb_sig_f4 == SIG_F4_DEFAULT) {
         neogb_sig_f4 = 0;
     }

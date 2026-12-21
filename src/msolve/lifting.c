@@ -168,16 +168,11 @@ static inline void trace_det_initset(trace_det_fglm_mat_t trace_det,
       for(szmat_t i = 0; i < nrows; i++){
           trace_det->dense_idx[i] = (*mod_mat)->dense_idx[i];
       }
-      trace_det->dst = (szmat_t*)malloc(nrows * sizeof(szmat_t));
-      for(szmat_t i = 0; i < nrows; i++){
-          trace_det->dst[i] = (*mod_mat)->dst[i];
-      }
   }
   else{
       trace_det->triv_idx = NULL;
       trace_det->dense_idx = NULL;
       trace_det->triv_pos = NULL;
-      trace_det->dst = NULL;
   }
   trace_det->nrows = nrows;
   trace_det->ncols = ncols;
@@ -253,11 +248,9 @@ static inline void trace_det_give_up_lifting(trace_det_fglm_mat_t trace_det) {
   free(trace_det->triv_idx);
   free(trace_det->dense_idx);
   free(trace_det->triv_pos);
-  free(trace_det->dst);
   trace_det->triv_idx = NULL;
   trace_det->dense_idx = NULL;
   trace_det->triv_pos = NULL;
-  trace_det->dst = NULL;
   free(trace_det->modular_matrices);
   trace_det->modular_matrices = NULL;
   const int32_t nrows = trace_det->nrows;
@@ -293,7 +286,6 @@ static inline void trace_det_clear(trace_det_fglm_mat_t trace_det) {
       free(trace_det->triv_idx);
       free(trace_det->dense_idx);
       free(trace_det->triv_pos);
-      free(trace_det->dst);
   }
   mpz_linear_forms_clear(trace_det->mpz_linear_forms, nlins, nv);
   crt_linear_forms_clear(trace_det->crt_linear_forms, nlins, nv);

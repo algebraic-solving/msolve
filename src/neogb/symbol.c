@@ -328,6 +328,65 @@ static len_t zz_equal_lcm_criterion(
 #define GF2_SPLIT_TAKE  512
 #define GFP_SPLIT_LEAST 2048
 
+/* sorts the pairs by the comparison cmp: the chunks are sorted by the
+ * threads and merged pairwise, the merges of a level in parallel */
+static void sort_pairs_parallel(
+        spair_t *ps,
+        const len_t n,
+        int (*cmp)(const void *, const void *, void *),
+        ht_t *bht,
+        const int nthrds
+        )
+{
+    if (nthrds < 2 || n < 8192) {
+        sort_r(ps, (unsigned long)n, sizeof(spair_t), cmp, bht);
+        return;
+    }
+    len_t nch = 1;
+    while (nch < (len_t)nthrds && nch < 64) {
+        nch <<= 1;
+    }
+    len_t bnd[65];
+    for (len_t c = 0; c <= nch; ++c) {
+        bnd[c] = (len_t)((uint64_t)n * c / nch);
+    }
+#pragma omp parallel for num_threads(nthrds) schedule(dynamic, 1)
+    for (len_t c = 0; c < nch; ++c) {
+        sort_r(ps + bnd[c], (unsigned long)(bnd[c+1] - bnd[c]),
+                sizeof(spair_t), cmp, bht);
+    }
+    spair_t *tmp  = (spair_t *)malloc((unsigned long)n * sizeof(spair_t));
+    spair_t *src  = ps, *dst = tmp;
+    for (len_t w = 1; w < nch; w <<= 1) {
+        const len_t nm = nch / (2 * w);
+#pragma omp parallel for num_threads(nthrds) schedule(dynamic, 1)
+        for (len_t m = 0; m < nm; ++m) {
+            const len_t lo = bnd[2*w*m], mi = bnd[2*w*m+w], hi = bnd[2*w*m+2*w];
+            len_t a = lo, b = mi, o = lo;
+            while (a < mi && b < hi) {
+                if (cmp(src + b, src + a, bht) < 0) {
+                    dst[o++] = src[b++];
+                } else {
+                    dst[o++] = src[a++];
+                }
+            }
+            while (a < mi) {
+                dst[o++] = src[a++];
+            }
+            while (b < hi) {
+                dst[o++] = src[b++];
+            }
+        }
+        spair_t *t = src;
+        src = dst;
+        dst = t;
+    }
+    if (src != ps) {
+        memcpy(ps, src, (unsigned long)n * sizeof(spair_t));
+    }
+    free(tmp);
+}
+
 /* order of the pairs of one degree for the partial selection: by lcm, the
  * pairs of equal lcms by their generators */
 static int spair_cmp_select(
@@ -458,7 +517,7 @@ static int32_t select_spairs_by_minimal_degree(
     /* with a guide the pairs are sorted now, else where the selection is
      * smaller than the pairs of the degree only the least ones are */
     if (md->glcm != NULL) {
-        sort_r(ps, (unsigned long)j, sizeof(spair_t), spair_cmp, bht);
+        sort_pairs_parallel(ps, j, spair_cmp, bht, md->nthrds);
     }
 
     /* compute a truncated GB? Check maximal degree. */
@@ -614,13 +673,12 @@ static int32_t select_spairs_by_minimal_degree(
             nps++;
         }
         if (md->glcm == NULL) {
-            sort_r(ps, (unsigned long)nps, sizeof(spair_t),
-                    spair_cmp_select, bht);
+            sort_pairs_parallel(ps, nps, spair_cmp_select, bht, md->nthrds);
         }
     } else {
         nps = npd;
         if (md->glcm == NULL) {
-            sort_r(ps, (unsigned long)npd, sizeof(spair_t), spair_cmp, bht);
+            sort_pairs_parallel(ps, npd, spair_cmp, bht, md->nthrds);
         }
     }
     md->split_sel = (int32_t)nps;

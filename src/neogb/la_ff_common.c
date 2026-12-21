@@ -1861,6 +1861,10 @@ static void LA_FF(exact_sparse_reduced_echelon_form)(
     /* copy the known pivot rows into one block in the order of their
      * lead terms, the reduction applies them in this order */
     hm_t *kpivs = reducer_rows_to_block_opt(mat, 0);
+    hm_t **kch  = NULL;
+    if (kpivs == NULL && !mat->rin) {
+        kch = copy_rows_to_chunks(mat->rr, mat->nru);
+    }
     if (mat->nru > 0) {
         memcpy(pivs, mat->rr, (uint64_t)mat->nru * sizeof(hm_t *));
     }
@@ -2108,11 +2112,12 @@ static void LA_FF(exact_sparse_reduced_echelon_form)(
     }
 
     if (bad_prime == 1) {
-        for (i = kpivs != NULL || mat->rin ? ncl : 0; i < ncl+ncr; ++i) {
+        for (i = kpivs != NULL || kch != NULL || mat->rin ? ncl : 0; i < ncl+ncr; ++i) {
             free(pivs[i]);
             pivs[i] = NULL;
         }
         free(kpivs);
+        free_row_chunks(kch);
         free(dr);
         free(mark);
         free(heap);
@@ -2131,12 +2136,13 @@ static void LA_FF(exact_sparse_reduced_echelon_form)(
 
     /* we do not need the old pivots anymore */
     for (i = 0; i < ncl; ++i) {
-        if (kpivs == NULL && !mat->rin) {
+        if (kpivs == NULL && kch == NULL && !mat->rin) {
             free(pivs[i]);
         }
         pivs[i] = NULL;
     }
     free(kpivs);
+    free_row_chunks(kch);
     kpivs = NULL;
 
     len_t npivs = 0; /* number of new pivots */
@@ -2533,6 +2539,10 @@ static LA_CF_T **LA_FF(sparse_AB_CD_linear_algebra)(
     }
     /* known pivot rows in one block in the order of their lead terms */
     hm_t *kpivs   = reducer_rows_to_block_opt(mat, rid != NULL);
+    hm_t **kch    = NULL;
+    if (kpivs == NULL && !mat->rin) {
+        kch = copy_rows_to_chunks(mat->rr, mat->nru);
+    }
     memcpy(pivs, mat->rr, (uint64_t)mat->nru * sizeof(hm_t *));
 
     /* unkown pivot rows we have to reduce with the known pivots first */
@@ -2638,7 +2648,7 @@ static LA_CF_T **LA_FF(sparse_AB_CD_linear_algebra)(
      * the caller frees them after constructing the trace, which needs
      * the basis indices and multipliers of the known pivots */
     for (i = 0; i < ncl; ++i) {
-        if (kpivs == NULL && !mat->rin) {
+        if (kpivs == NULL && kch == NULL && !mat->rin) {
             free(pivs[i]);
         }
         pivs[i] = NULL;
@@ -2647,6 +2657,7 @@ static LA_CF_T **LA_FF(sparse_AB_CD_linear_algebra)(
         mat->rrb = kpivs;
     } else {
         free(kpivs);
+        free_row_chunks(kch);
     }
     kpivs = NULL;
     free(pivs);

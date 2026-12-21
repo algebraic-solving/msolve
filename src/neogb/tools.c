@@ -129,6 +129,62 @@ static hm_t *copy_rows_to_block(
     return block;
 }
 
+/* number of hm_t of a chunk of reducer rows, see copy_rows_to_chunks() */
+#define RR_CHUNK_SIZE   (1UL << 16)
+
+/* like copy_rows_to_block(), but the rows are copied into several
+ * consecutive blocks of about RR_CHUNK_SIZE entries (a longer row gets its
+ * own), and the original rows of a chunk are freed before the next chunk
+ * is allocated. The order of the rows keeps its locality while the copy only
+ * needs the memory of one more chunk, not of all rows. The returned array
+ * of blocks is NULL terminated, free it with free_row_chunks(). */
+static hm_t **copy_rows_to_chunks(
+        hm_t **rows,
+        const len_t nr
+        )
+{
+    len_t i, j;
+    uint64_t tot = 0;
+
+    for (i = 0; i < nr; ++i) {
+        tot += (uint64_t)rows[i][LENGTH] + OFFSET;
+    }
+    hm_t **chunks = (hm_t **)calloc(tot / RR_CHUNK_SIZE + 3, sizeof(hm_t *));
+    len_t nc = 0;
+    i = 0;
+    while (i < nr) {
+        uint64_t sz = 0;
+        j = i;
+        while (j < nr && sz < RR_CHUNK_SIZE) {
+            sz += (uint64_t)rows[j][LENGTH] + OFFSET;
+            ++j;
+        }
+        hm_t *block = (hm_t *)malloc(sz * sizeof(hm_t));
+        sz = 0;
+        for (; i < j; ++i) {
+            const uint64_t len = (uint64_t)rows[i][LENGTH] + OFFSET;
+            memcpy(block + sz, rows[i], len * sizeof(hm_t));
+            free(rows[i]);
+            rows[i] = block + sz;
+            sz += len;
+        }
+        chunks[nc++] = block;
+    }
+    return chunks;
+}
+
+static void free_row_chunks(
+        hm_t **chunks
+        )
+{
+    if (chunks != NULL) {
+        for (len_t i = 0; chunks[i] != NULL; ++i) {
+            free(chunks[i]);
+        }
+        free(chunks);
+    }
+}
+
 /* returns the smallest column index of the row. Usually this is the
  * column of its lead term, but when reducing the final basis the lead
  * terms of the rows are no known pivots while terms of their tails may

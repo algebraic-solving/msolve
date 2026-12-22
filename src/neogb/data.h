@@ -73,18 +73,16 @@ typedef uint16_t cf16_t; /* coefficient type finite field (16 bit) */
 typedef uint32_t cf32_t; /* coefficient type finite field (32 bit) */
 typedef uint64_t cf64_t; /* coefficient type finite field (64 bit, primes
                           * < 2^52) */
-/* unsigned integers of 128 bits: unsigned __int128 on 64 bit platforms,
- * unsigned _BitInt(128) on the 32 bit ones where the compiler has it (GCC
- * >= 14 on i386, >= 15 on ARM), else none (GCC 14 on ARM). The products and
- * divisions of 128 bits below work in all cases; MSOLVE_NO_U128 forces the
- * case without u128_t, to test it on 64 bit platforms. */
+/* unsigned integers of 128 bits: unsigned __int128, which the compilers
+ * have on 64 bit platforms only. unsigned _BitInt(128) is not used on the
+ * 32 bit ones: GCC 14 does not have it on ARM, and with that of GCC 14 on
+ * i386 the lifting of lifting-gb-sig.c did not converge with several
+ * threads (it did with GCC 16). The products and divisions of 128 bits
+ * below work in all cases; MSOLVE_NO_U128 forces the case without u128_t,
+ * to test it on 64 bit platforms. */
 #if defined __SIZEOF_INT128__ && !defined MSOLVE_NO_U128
 #define HAVE_U128 1
 typedef unsigned __int128 u128_t;
-#elif defined __BITINT_MAXWIDTH__ && __BITINT_MAXWIDTH__ >= 128 \
-    && !defined MSOLVE_NO_U128
-#define HAVE_U128 1
-typedef unsigned _BitInt(128) u128_t;
 #else
 #define HAVE_U128 0
 #endif

@@ -277,6 +277,12 @@ static hm_t *reduce_dense_row_by_pivots_gf2(
     return row;
 }
 
+/* distance in terms for prefetching the scattered column words of dm in
+ * LA_FF-style reductions over GF(2): the term list of a pivot is read
+ * sequentially, so the column word of term j + GF2_PF_DIST can be
+ * prefetched while term j is reduced */
+#define GF2_PF_DIST 4
+
 /* Reduces the rows of the group dm, the GF2_LW words starting at
  * dm[GF2_LW*c] hold the entries of the rows in column c, by the known
  * pivots pivs[sc],...,pivs[ncl-1]. Afterwards the rows only have entries
@@ -305,7 +311,14 @@ static void reduce_dense_rows_by_known_pivots_gf2(
         const hm_t * const piv = pivs[i];
         const hm_t * const ds  = piv + OFFSET;
         const len_t len        = piv[LENGTH];
+        /* the terms of a pivot scatter over the columns of dm: prefetch
+         * the column word of a term a few iterations ahead, as the hash
+         * table does in hash.c (MUL_PF_DIST) */
         for (j = 1; j < len; ++j) {
+            if (j + GF2_PF_DIST < len) {
+                __builtin_prefetch(
+                        dm + (uint64_t)GF2_LW * ds[j + GF2_PF_DIST]);
+            }
             gf2_lanes_xor(dm + (uint64_t)GF2_LW * ds[j], m);
         }
     }

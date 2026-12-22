@@ -678,6 +678,9 @@ static int ml_dense_choice(
     if (ml->dense >= 0) {
         return ml->dense;
     }
+    if (__atomic_load_n(&tc->mlno, __ATOMIC_RELAXED)) {
+        return 0;
+    }
     const uint32_t t0 = __atomic_load_n(tc->mlt, __ATOMIC_RELAXED);
     const uint32_t t1 = __atomic_load_n(tc->mlt + 1, __ATOMIC_RELAXED);
     if (t0 == 0) {
@@ -714,7 +717,9 @@ static void ml_dense_record(
  * freed when its rows are converted. Returns 0, changing nothing but rc,
  * rv, rc2 and rv2, if the round does not apply so: not as many rows to be
  * reduced as new elements, a left column without a pivot, or pivots which
- * are not those of all active lanes. */
+ * are not those of all active lanes; -1 likewise if the dense rows of a
+ * part would take too much room, see mld_too_large(), unless
+ * NEOGB_MULTI_DENSE forces the dense elimination. */
 static int ml_dense_round(
         ml_t *ml,
         hm_t * const *rows,
@@ -781,6 +786,11 @@ static int ml_dense_round(
         ok = ok && nr[0] == 0 && nr[1] == 0;
     }
     ok = ok && mld_split(&d) == 0;
+    int room = 0;
+    if (ok && ml->dense != 1 && mld_too_large(&d)) {
+        ok   = 0;
+        room = 1;
+    }
     /* the rows of the new pivots, monic in the active lanes */
     hm_t **pr     = (hm_t **)malloc((unsigned long)(nn + 1) * sizeof(hm_t *));
     uint32_t **pv = (uint32_t **)malloc((unsigned long)(nn + 1) * sizeof(uint32_t *));
@@ -817,7 +827,7 @@ static int ml_dense_round(
     }
     free(pr);
     free(pv);
-    return ok;
+    return ok ? 1 : (room ? -1 : 0);
 }
 
 /* the positions of the columns ncl, ..., nc-1 of the round tc in the
@@ -967,9 +977,12 @@ static int64_t ml_round(
     const int dense = nlms != NULL && ml_dense_choice(ml, tc);
     const double rt = realtime();
     int dn = 0;
+    int refused = 0;
     if (dense) {
         dn = ml_dense_round(ml, rows, nru, nrl, ncl, nc, hc, nlms, nn, piv,
                 pcf, dr, dr2, rc, rv, rc2, rv2, np, npc, &nnp);
+        refused = dn < 0;
+        dn      = dn > 0;
     }
     for (i = 0; i < nord && ok && !dn; i += pairs ? 2 : 1) {
         const len_t np2 = pairs && i + 1 < nord ? 2 : 1;
@@ -1077,6 +1090,13 @@ static int64_t ml_round(
     }
     if (ok && nlms != NULL && dn == dense) {
         ml_dense_record(tc, dn, realtime() - rt);
+    }
+    if (ok && nlms != NULL && refused) {
+        /* the time of this application, the failed dense one included,
+         * for the trial passes of lifting-gb.c, see
+         * core_f4_multi_round_times(); the later ones are row by row */
+        ml_dense_record(tc, 1, realtime() - rt);
+        __atomic_store_n(&tc->mlno, 1, __ATOMIC_RELAXED);
     }
 
     int64_t ret = -1;
@@ -2077,7 +2097,7 @@ static len_t ml_trace_round_times(
             /* see ml_dense_record() */
             t[0] += (t0 - 1) * 1e-7;
             t[1] += (t1 - 1) * 1e-7;
-            t[2] += ((t0 < t1 ? t0 : t1) - 1) * 1e-7;
+            t[2] += ((t0 < t1 || tc->mlno ? t0 : t1) - 1) * 1e-7;
         } else if (t0 != 0 && tr->td[r].nlm > 0 && tc->nrl == tr->td[r].nlm) {
             /* see ml_dense_round() */
             n++;

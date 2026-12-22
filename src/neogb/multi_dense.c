@@ -912,6 +912,39 @@ static int mld_split(
     return bad;
 }
 
+/* A part whose dense rows take more than MLD_ROOM_MIN bytes and
+ * MLD_ROOM_RATIO times the room of its sparse rows, see mld_fill(), is not
+ * eliminated densely. In the rounds where the dense elimination pays
+ * (bruno, square1.sZ, lozenge1.sZ, KLYZ22) a part took at most 122 MB and
+ * 2.1 times its sparse rows; in the largest round of
+ * fekete-valdes-n6p0idealMaxRank3 (8611 new elements, 25572 columns) it
+ * took 6.7 GB, 4.04 times its sparse rows, and the run 7.2 GB instead of
+ * 2 GB row by row. */
+#define MLD_ROOM_MIN ((uint64_t)256 << 20)
+#define MLD_ROOM_RATIO 3
+
+/* 1 if the dense rows of a part of the matrix after mld_split() would take
+ * too much room, see MLD_ROOM_MIN: the round is then left to the
+ * elimination of the passes row by row */
+static int mld_too_large(
+        const mld_t * const d
+        )
+{
+    for (len_t q = 0; q < d->ns; ++q) {
+        const mld_t * const s = d->sub + q;
+        const uint64_t dense = (uint64_t)s->nb * s->w * ML * sizeof(int32_t);
+        uint64_t sparse = 0;
+        for (len_t r = 0; r < s->nb; ++r) {
+            sparse += (uint64_t)d->sn[s->ri[r]]
+                * (ML * sizeof(int32_t) + sizeof(len_t));
+        }
+        if (dense > MLD_ROOM_MIN && dense > MLD_ROOM_RATIO * sparse) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* the dense rows of the part q after mld_split(), its columns only, from
  * the sparse rows of the matrix, which are freed */
 static void mld_fill(

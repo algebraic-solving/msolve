@@ -409,6 +409,9 @@ struct tc_t
                       * and by the dense elimination with the known pivots
                       * (mlt[1]), 0 if not measured yet, see
                       * ml_dense_choice(); updated atomically */
+    uint8_t mlno;    /* 1 if the passes eliminate the round row by row
+                      * only: its dense elimination would take too much
+                      * room, see mld_too_large(); set atomically */
     uint32_t slt[2]; /* the least times of the eliminations of the dense
                       * block of the round in the applications at single
                       * primes, as mlt: by msolve's dense linear algebra

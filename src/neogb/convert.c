@@ -299,12 +299,24 @@ static void sba_convert_hashes_to_columns(
 /* sorts the columns hcm[0],...,hcm[n-1] w.r.t. hcm_cmp: blocks of hcm
  * are sorted in parallel and then merged. hcm_cmp is a total order on
  * the columns, so the result is the same as for a serial sort. */
+/* The keys of sort_columns_by_keys(): the column index in the low 32 bits,
+ * and the order of the column in the KEY_BITS bits above. Without u128_t,
+ * the keys have 64 bits, more columns are then sorted by cmp. */
+#if HAVE_U128
+typedef u128_t col_key_t;
+#define KEY_BITS 96
+#else
+typedef uint64_t col_key_t;
+#define KEY_BITS 32
+#endif
+
 /* DRL: sorts the columns by integer keys built once per column, in the
  * order of cmp: the known pivots first if split, then by decreasing
  * degree, then by increasing exponents from the last variable on. Each
  * field takes the bits the largest value in the columns needs; the keys
  * are sorted by a radix sort on 16 bits at a time. Columns whose keys
- * agree because not all variables fit into 96 bits are sorted by cmp. */
+ * agree because not all variables fit into KEY_BITS bits are sorted by
+ * cmp. */
 static void sort_columns_by_keys(
         hi_t *hcm,
         const len_t n,
@@ -331,22 +343,22 @@ static void sort_columns_by_keys(
     unsigned bits = 1 + w[0];
     len_t last    = 0;
     for (j = evl - 1; j > 0; --j) {
-        if (bits + w[j] > 96) {
+        if (bits + w[j] > KEY_BITS) {
             last = j;
             break;
         }
         bits += w[j];
     }
-    u128_t *k = (u128_t *)malloc(
-            (unsigned long)n * sizeof(u128_t));
-    u128_t *t = (u128_t *)malloc(
-            (unsigned long)n * sizeof(u128_t));
+    col_key_t *k = (col_key_t *)malloc(
+            (unsigned long)n * sizeof(col_key_t));
+    col_key_t *t = (col_key_t *)malloc(
+            (unsigned long)n * sizeof(col_key_t));
     for (i = 0; i < n; ++i) {
         const exp_t * const e = sht->ev[hcm[i]];
-        u128_t x = split && sht->hd[hcm[i]].idx != 2;
-        x = (x << w[0]) | (u128_t)(mx[0] - e[0]);
+        col_key_t x = split && sht->hd[hcm[i]].idx != 2;
+        x = (x << w[0]) | (col_key_t)(mx[0] - e[0]);
         for (j = evl - 1; j > last; --j) {
-            x = (x << w[j]) | (u128_t)e[j];
+            x = (x << w[j]) | (col_key_t)e[j];
         }
         k[i] = (x << 32) | hcm[i];
     }
@@ -364,7 +376,7 @@ static void sort_columns_by_keys(
         for (i = 0; i < n; ++i) {
             t[cnt[(uint64_t)(k[i] >> sh) & 0xFFFF]++] = k[i];
         }
-        u128_t *x = k;
+        col_key_t *x = k;
         k = t;
         t = x;
     }

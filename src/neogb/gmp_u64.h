@@ -109,7 +109,8 @@ static inline uint64_t mpz_fdiv_u64(const mpz_t a, const uint64_t d)
     uint64_t r = 0;
     size_t i;
     for (i = n; i > 0; --i) {
-        r = (uint64_t)((((u128_t)r << 32) | ap[i-1]) % d);
+        /* r < d, thus r >> 32 < d */
+        u128_divrem_u64(&r, r >> 32, (r << 32) | ap[i-1], d);
     }
 #else
     mp_limb_t r = mpn_mod_1(mpz_limbs_read(a), (mp_size_t)n, (mp_limb_t)d);

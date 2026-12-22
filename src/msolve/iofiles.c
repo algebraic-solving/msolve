@@ -126,11 +126,17 @@ static inline int64_t coefficient_mod_p(const char *term, int64_t field_char)
         }
         ++s;
     }
-    const u128_t p     = (u128_t)field_char;
-    u128_t r           = 0;
+    const uint64_t p   = (uint64_t)field_char;
+    uint64_t r         = 0;
     const char *digits = s;
     while (*s >= '0' && *s <= '9') {
-        r = (r * 10 + (unsigned)(*s - '0')) % p;
+        /* 10 r + digit < 10 p, its high word is < p */
+        const uint64_t digit = (uint64_t)(*s - '0');
+        uint64_t lo;
+        uint64_t hi = u64_mul_wide(&lo, r, 10);
+        lo += digit;
+        hi += lo < digit;
+        u128_divrem_u64(&r, hi, lo, p);
         ++s;
     }
     if (s == digits) {

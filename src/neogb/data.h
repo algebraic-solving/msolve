@@ -73,13 +73,94 @@ typedef uint16_t cf16_t; /* coefficient type finite field (16 bit) */
 typedef uint32_t cf32_t; /* coefficient type finite field (32 bit) */
 typedef uint64_t cf64_t; /* coefficient type finite field (64 bit, primes
                           * < 2^52) */
-#ifdef __SIZEOF_INT128__
+/* unsigned integers of 128 bits: unsigned __int128 on 64 bit platforms,
+ * unsigned _BitInt(128) on the 32 bit ones where the compiler has it (GCC
+ * >= 14 on i386, >= 15 on ARM), else none (GCC 14 on ARM). The products and
+ * divisions of 128 bits below work in all cases; MSOLVE_NO_U128 forces the
+ * case without u128_t, to test it on 64 bit platforms. */
+#if defined __SIZEOF_INT128__ && !defined MSOLVE_NO_U128
+#define HAVE_U128 1
 typedef unsigned __int128 u128_t;
-#elif defined __BITINT_MAXWIDTH__ && __BITINT_MAXWIDTH__ >= 128
+#elif defined __BITINT_MAXWIDTH__ && __BITINT_MAXWIDTH__ >= 128 \
+    && !defined MSOLVE_NO_U128
+#define HAVE_U128 1
 typedef unsigned _BitInt(128) u128_t;
 #else
-#error "msolve needs unsigned __int128 or unsigned _BitInt(128)"
+#define HAVE_U128 0
 #endif
+
+/* returns the high word of a * b, stores its low word in *lo */
+static inline uint64_t u64_mul_wide(
+        uint64_t *lo,
+        const uint64_t a,
+        const uint64_t b
+        )
+{
+#if HAVE_U128
+    const u128_t t = (u128_t)a * b;
+    *lo = (uint64_t)t;
+    return (uint64_t)(t >> 64);
+#else
+    const uint64_t a0 = (uint32_t)a, a1 = a >> 32;
+    const uint64_t b0 = (uint32_t)b, b1 = b >> 32;
+    const uint64_t p00 = a0 * b0, p01 = a0 * b1;
+    const uint64_t p10 = a1 * b0, p11 = a1 * b1;
+    const uint64_t mid = (p00 >> 32) + (uint32_t)p01 + (uint32_t)p10;
+    *lo = (mid << 32) | (uint32_t)p00;
+    return p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+#endif
+}
+
+/* returns floor(a * b / 2^64) */
+static inline uint64_t u64_mul_hi(
+        const uint64_t a,
+        const uint64_t b
+        )
+{
+    uint64_t lo;
+    return u64_mul_wide(&lo, a, b);
+}
+
+/* returns the quotient of hi * 2^64 + lo by d, stores the remainder in *r;
+ * needs hi < d, so that the quotient has 64 bits */
+static inline uint64_t u128_divrem_u64(
+        uint64_t *r,
+        uint64_t hi,
+        uint64_t lo,
+        const uint64_t d
+        )
+{
+#if HAVE_U128
+    const u128_t n = ((u128_t)hi << 64) | lo;
+    *r = (uint64_t)(n % d);
+    return (uint64_t)(n / d);
+#else
+    /* one bit of the quotient at a time, the remainder being hi */
+    for (int i = 0; i < 64; ++i) {
+        const uint64_t top = hi >> 63;
+        hi = (hi << 1) | (lo >> 63);
+        lo <<= 1;
+        if (top || hi >= d) {
+            hi -= d;
+            lo |= 1;
+        }
+    }
+    *r = hi;
+    return lo;
+#endif
+}
+
+/* returns (hi * 2^64 + lo) mod d for any hi */
+static inline uint64_t u128_mod_u64(
+        const uint64_t hi,
+        const uint64_t lo,
+        const uint64_t d
+        )
+{
+    uint64_t r;
+    u128_divrem_u64(&r, hi % d, lo, d);
+    return r;
+}
 typedef uint32_t val_t;  /* core values like hashes */
 typedef val_t hi_t;      /* index of hash table entries*/
 typedef hi_t hm_t;       /* hashed monomials for polynomial entries */

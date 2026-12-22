@@ -299,3 +299,51 @@ jobs:
       - name: show test-suite.log if test failed
         if: failure()
         run: cat test-suite.log || true
+
+  # The 32-bit tier 2 targets of doc/tier-policy.md, in Debian containers:
+  # GitHub's runners are 64-bit only, and the actions do not run in 32-bit
+  # containers, hence docker run. i686 runs natively, with make check;
+  # ARMv7 is emulated by QEMU, which is too slow for make check, thus only
+  # the library, the binary and the test programs are built.
+  build-32bit:
+    name: 32-bit (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: i686 Linux, platform: linux/386, check: make check }
+          - { target: ARMv7 Linux, platform: linux/arm/v7, check: make check TESTS= }
+    steps:
+      - uses: actions/checkout@v6
+      - name: Set up QEMU
+        if: matrix.platform != 'linux/386'
+        uses: docker/setup-qemu-action@v3
+      - name: Build and test in a Debian container
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          CHECK: ${{ matrix.check }}
+        run: |
+          # In the i386 container, the downloads of apt failed to resolve
+          # the names, apt 3 running them in a seccomp sandbox: it is
+          # disabled. apt-get update only warns about the indexes it could
+          # not fetch, hence APT::Update::Error-Mode.
+          docker run --rm --platform "$PLATFORM" -e CHECK \
+            --security-opt seccomp=unconfined \
+            -v "$PWD:/msolve" -w /msolve debian:trixie bash -ec '
+              getent hosts deb.debian.org || cat /etc/resolv.conf
+              apt="apt-get -o APT::Sandbox::Seccomp=false -o Acquire::Retries=3"
+              $apt -o APT::Update::Error-Mode=any update -q
+              $apt install -qy --no-install-recommends autoconf automake \
+                libtool make gcc libc6-dev libgmp-dev libflint-dev libmpfr-dev
+              gcc --version | head -1
+              ./autogen.sh
+              ./configure --enable-openmp=force
+              echo "architecture: $(dpkg --print-architecture), $(getconf LONG_BIT) bits"
+              make -j$(nproc)
+              $CHECK -j$(nproc)
+            '
+      - name: show test-suite.log if test failed
+        if: failure()
+        run: cat test-suite.log || true

@@ -62,10 +62,10 @@
  * Otherwise (la_ff_64.c)
  * the entries have 64 bits.
  *
- * If LA_FLINT_DENSE is defined (la_ff_32.c with FLINT 3.7 or later, see
- * NEOGB_FLINT_DENSE_LA in data.h), the dense block of the rows to be reduced of an
- * applied trace is put in reduced row echelon form by FLINT, see
- * LA_FF(known_pivots_dense_rref).
+ * If LA_FLINT_DENSE is defined (la_ff_32.c and la_ff_64.c with FLINT 3.7
+ * or later, see NEOGB_FLINT_DENSE_LA in data.h), the dense block of the
+ * rows to be reduced of an applied trace is put in reduced row echelon
+ * form by FLINT, see LA_FF(known_pivots_dense_rref).
  *
  * All macros are undefined at the end of this file. */
 

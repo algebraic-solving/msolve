@@ -1,0 +1,216 @@
+# Ideas for improving the bilinear implementation, and for visualizing F4 computations
+
+Date: 2026-12-23. Branch: `pr-bilinear` (on top of `pr-commutative`). This document is a
+pool of measured-or-measurable ideas for subagents. Nothing here is implemented yet.
+
+## Current state (what exists today)
+
+- `--bilinear-block=K` (`neogb_bilin_block`, used in `select_spairs_by_minimal_degree`
+  in `src/neogb/symbol.c`): among the pairs of minimal degree, select those of highest
+  degree in the first K variables.
+- `--hilbert-dim=D` / `=auto` (`neogb_hilbert_dim`, `hilbert_count` in `src/neogb/f4.c`):
+  stop when the leading ideal of the current basis has exactly D standard monomials
+  (D must be exact). `auto` pays a full first run.
+- `-l 44` (`zero_test_rows_gf2x` in `src/neogb/la_gf2_ext.c`, also GF(2) in the ff path):
+  probabilistic block test that trailing rows reduce to zero, GF(16)/GF(256) too for
+  matrices with >= `NEOGB_ZT_MIN_ROWS` (8192) rows. Failure probability per block
+  <= (1/(q-1))^32.
+- Inputs (in `/home/ederc/nc-work/bil/`): `blin_deg_1_p_3_n_{14..34}-*.ms` (bilinear in
+  the 3 Lagrange variables l1..l3 and n x-variables, fields p65521, GF(16), GF(256),
+  GF(p)), `lag_deg_2_p_3_n_*.ms` (quadratic in x plus linear). Master reference binary:
+  `/home/ederc/repos/bilin-msolve/msolve`.
+- Measured (t8, K=5 on p5 = n14): GF(16) `--bilinear-block=5 -l 44` 246 s / 11.1 GB vs
+  master 866 s / 15.5 GB (identical output); GF(p) 249 s / 12.0 GB, master times out at
+  900 s. n16 and all lag p5 runs time out at 900 s in every variant. p3/p4 inputs: 2-5x
+  faster than master with K -l 44.
+
+## Standing rules for every task
+
+- Work in a fresh worktree/branch off `pr-bilinear`; never touch
+  `/home/ederc/repos/bilin-msolve` master. Nothing is pushed.
+- Output must stay byte-identical to master (`md5sum` of `-o` output) on all inputs in
+  `/home/ederc/nc-work/bil/` and on the `make check` suite
+  (`TMPDIR=/home/ederc/nc-work/tmpchk make check`).
+- One change at a time; keep only wins >= 3% time or a real memory win, measured as
+  medians of 3 interleaved runs, one benchmark at a time, pinned
+  (`taskset -c 17` t1, `17-23` t8; cores 4-11 may be busy), `/usr/bin/time -f "%e %M"`,
+  big outputs only under `/home/ederc/nc-work` (never /tmp, it is a RAM tmpfs).
+- New features get tests in `test/diff/` + `Makefile.am`; regenerate Makefile.in/Makefile
+  with automake. Commits: short lowercase verb-first title + trailer line
+  `Assisted-by: Generative AI` exactly, no Co-authored-by.
+
+## A. Exploitable matrix / ideal structure
+
+1. **Tag the variable partition and the monomial classes.** At input time (or when
+   `--bilinear-block=K` is given) record the split: first K variables = block A (the
+   l's), rest = block B (the x's). Every monomial then has a class:
+   A^2 / A·B / B^2 / A / B / 1 (degree <= 2 for the inputs at hand, but keep it general).
+   Store the class in the top bits of the degree slot or a parallel array. Use it for
+   (a) packed column-sort keys (class as most significant key part after the order —
+   the wide-key sort from pr-commutative makes this cheap), (b) the reducer search, see
+   B, (c) block-structure statistics per round (fill-in per class block).
+2. **Linearity in the first block (biggest structural lever).** The blin inputs are
+   linear in the l's: each equation is a row of a matrix M(x) times l plus b(x).
+   The ideal is then computed much cheaper by linear algebra over F[x] in the l's
+   (elimination of the l-block, i.e. a module/syzygy computation over the x's — the
+   module GB machinery being built in the `modules-*` branches applies directly), or
+   by a dedicated "linear-in-A" F4 variant that never forms monomials containing two
+   A-variables. Experiment: measure on blin n14-n22 whether computing the x-elimination
+   ideal first and lifting gives the full GB faster; the output GB must still be the
+   degrevlex GB (byte-identical), so a conversion (FGLM for zero-dimensional, or a
+   second F4 pass seeded with the elimination basis) is part of the task.
+3. **Block order + FGLM.** Compute the GB in a block order (A before B, or A after B —
+   whichever is faster) and convert to degrevlex with FGLM when the ideal is
+   zero-dimensional (bilinear crypto systems usually are). fast does exactly this for
+   elimination orders (`--elim-drl`). Measure the block-order GB time vs the degrevlex
+   time on the same inputs first; only build if the win is large.
+4. **Block-triangular echelon.** Check per round whether the matrix splits into
+   independent class blocks (union-find over columns sharing a row, as in the module
+   component-parts split, but by monomial class). If yes, run the echelon per block.
+   Measure the part counts first on n14-n22 at -v 2; build only if > 1 part in the big
+   rounds.
+
+## B. Reducer search
+
+5. **Class-aware divisor masks.** Extend the divisor masks (and the rarest-variable
+   buckets from pr-commutative) with the monomial class: a lead of class c can only
+   divide a monomial of class >= c componentwise. Precompute per-bucket class masks and
+   skip buckets whose class cannot divide the column. Measure on the big rounds.
+6. **Degree-bounded lead lists.** In bilinear inputs most leads have degree <= 2 (in
+   the block sense). Keep per-degree lead lists so the reducer search for a degree-2
+   column only scans degree-<=2 leads. (Watch out: after the first rounds, leads of
+   higher degree appear; the lists must grow, just bucketed.)
+7. **Reducer choice by new-monomial count.** For the bilinear block, prefer the reducer
+   that introduces the fewest new monomials (fast's `ReducerIndex::find_reducer_ties`
+   trick for elimination orders) instead of the shortest/newest one. Measure on
+   jac/syz-style and blin inputs.
+
+## C. Pair selection
+
+8. **Selection variants, measured.** Current: highest degree in A among minimal total
+   degree. Alternatives to try one at a time in `select_spairs_by_minimal_degree`:
+   (a) lowest degree in B among minimal degree, (b) highest A-degree among minimal
+   lcm-degree (no total-degree filter), (c) sugar = A-degree only, (d) prefer pairs
+   whose lcm introduces fewest new columns. Each variant must keep the output
+   byte-identical (selection order changes intermediate matrices but not the final GB)
+   and is kept only if >= 3% faster on the p3/p4/p5 set.
+9. **Install Gebauer-Möller updates restricted to the block.** When a new element
+   arrives, its pairs with the l-leads are the productive ones; check whether the chain
+   criterion can be applied more aggressively for pairs whose lcm has class B^2.
+
+## D. Termination and trailing zero rounds
+
+10. **Cheaper `--hilbert-dim=auto`.** Pass 1 currently costs a full run. Make pass 1
+    run with aggressive `-l 44`-style zero tests and the bilinear selection (fast but
+    probabilistic trailing rounds) just to obtain D, then pass 2 runs exact with D.
+    The final output still comes from the exact pass. Must stay byte-identical.
+11. **Incremental standard-monomial count.** `hilbert_count` re-enumerates the
+    staircase every round (DFS, each standard monomial once, divisor test per lead).
+    Keep the standard monomials of the current lead ideal incrementally: when a new
+    lead arrives, remove the monomials it divides (descendants only) instead of a full
+    re-enumeration; keep the count and the by-degree histogram (the Hilbert function),
+    which also enables stopping when the count is stable AND equals a sound lower
+    bound. Profile `hilbert_count` share first on p5 n14.
+12. **Exact zero-round detection.** Instead of only the probabilistic `-l 44` block
+    test, detect a whole round whose matrix reduces to zero exactly but cheaply: if
+    the number of to-be-reduced rows exceeds the number of known pivot columns by a
+    large factor and the first exact reduced rows are zero, finish the round exactly
+    (the LA already produces the new rows; the question is skipping the reduction of
+    the rest only when sound — currently only probabilistic, keep it that way, but
+    shrink the tested block: test the rows most likely to be nonzero, e.g. those
+    whose lead column is newest).
+
+## E. Linear algebra kernels and memory
+
+13. **GF(16) nibble-packed dense accumulators.** fast packs two GF(16) coefficients per
+    byte in the dense phase and has nibble SIMD kernels (`gf_nibble_simd`). Port the
+    idea to `src/neogb/la_gf2_ext.c` dense rows for q=16 (halves memory bandwidth of
+    the accumulator); keep q=256 as is. Measure on the gf16 inputs (blin n14-n22).
+14. **Shoup/Barrett kernels for 31-bit primes in the ff echelon.** Check which
+    multiplication `la_ff.c` uses for p near 2^31 and compare with fast's
+    Field64Small/Field64Large Barrett kernels; port the faster one if there is a gap
+    (the module work found the 31-bit prime path was a real gap there too).
+15. **Lazy reducer rows (memory).** For rounds whose reducer rows dwarf the rows to be
+    reduced, do not materialize the multiplied reducer rows (fast's `LazyReducers`):
+    the symbolic preprocessing only lists their monomials and lead columns, rows are
+    rebuilt on demand in blocks. This is the main lever for the 11-12 GB peaks on p5
+    n14 and for making n16 fit in memory. Big change; do it behind an env switch,
+    default off until measured.
+16. **Phase-2 variants.** fast runs a parallel CAS phase 2 with a dense accumulator per
+    remainder only when the serial sparsity criterion holds for < half the rows.
+    Compare msolve's phase-2 variants on the big trailing matrices at t8 and pick the
+    better default for bilinear-sized matrices.
+
+## F. Data representation
+
+17. **Input as a matrix.** For blin inputs (linear in A), parse each equation directly
+    into a K x n coefficient matrix + constant/linear-in-B part, skipping the generic
+    polynomial machinery; feed the F4 with the structured form. Low priority, but it
+    also validates the block detection for A.1.
+18. **Low-degree exponent packing.** With degrees <= 2 per variable in the early
+    rounds, exponents fit in 2 bits; a packed representation could shrink the hash
+    table entries and speed up comparisons/insertion. Risky and invasive (exp_t is
+    uint16 everywhere); only as a measured experiment on the hash-insertion profile.
+
+## G. Parallelism
+
+19. **t8 efficiency profile on p5.** p5 n14 GF(16) took 246 s at t8; measure the t1 time
+    and the per-phase t8 scaling (symbolic preprocessing vs LA vs convert) with `-v 2`.
+    If the trailing huge matrices scale poorly, look at the phase-2 parallelization and
+    the pair sort (already parallel from pr-commutative) on those rounds only.
+
+## H. Visualizing F4 computations (observability + a possible user feature)
+
+Goal: make an F4 run inspectable at a glance — where the time, memory and fill-in go,
+and how the basis evolves. Two deliverables: (1) a machine-readable profile output in
+msolve, (2) a standalone plotting script that turns it into SVG/HTML (no external
+deps, Python stdlib only) so it works everywhere.
+
+20. **`--prof FILE` (JSON lines, one per round).** In `src/neogb/f4.c` emit per round:
+    round number, pairs selected/total, matrix rows/cols/lead columns, new elements,
+    time split (select / symbolic preprocessing / convert / LA phase 1+2 / final
+    reduce / output), peak RSS and current RSS (mallinfo2), hash table size and load,
+    number of reducer rows and their total nnz, component/class parts if any, sugar
+    degree range, zero-test blocks used. Data sources: the existing `-v 2` round table
+    plus timers around the phases in the F4 driver; keep the overhead < 1% (buffered
+    writes, sampled RSS).
+21. **Plot script `scripts/plot_f4.py`.** Reads the JSONL and writes a single
+    self-contained HTML/SVG: (a) timeline stacked bar per round with the phase split,
+    (b) memory curve (RSS + hash table), (c) pairs selected vs total and new elements
+    per round (log scale), (d) matrix density (nnz/rows/cols) per round, (e) lead
+    monomial degree histogram per round (shows the staircase growing), (f) for module
+    inputs, the per-component part sizes. Also a `--staircase` dump: the standard
+    monomials by degree at the end (from the lead ideal) drawn as a Young-diagram-like
+    degree histogram, and optionally the border of the staircase.
+22. **Matrix snapshots.** Optional `--dump-matrix=round[,format]`: write one round's
+    matrix as MatrixMarket (or a sparse text) so fill-in can be inspected in external
+    tools; plus a built-in ASCII/PNG sparsity heatmap per round in the HTML report
+    (downsampled to <= 512x512).
+23. **Flamegraph/perf integration.** Document `perf record -g ./msolve ...` +
+    `perf script` into the HTML report page (link, not embed) for kernel-level views;
+    provide `scripts/flame.sh` that runs perf and produces an SVG flamegraph when
+    `perf` is available, degrading gracefully.
+24. **Pair-set evolution.** Log per round the pair set size by degree and the number
+    removed by chain criterion vs by reduction; plot as stacked bars — this shows
+    whether the bilinear selection is doing its job (few residual pairs) and where.
+25. **Comparison mode.** `plot_f4.py --compare runA.jsonl runB.jsonl` overlays two
+    runs (e.g. master vs `--bilinear-block -l 44`) per round: time delta per phase,
+    matrix size delta, memory delta. This is the main benchmarking visual for the
+    bilinear work above.
+
+Acceptance for H: `make check` green with a small test that runs a tiny input with
+`--prof` and validates the JSONL schema; the HTML renders from the p3 n14 profile;
+overhead of `--prof` measured < 1% on p4 n18; outputs byte-identical with and
+without `--prof`.
+
+## Suggested subagent task split (max 2 implementation + 1 review)
+
+- Task 1 (structure): A.1 + A.4 measurement, then B.5/B.6 if the profile justifies;
+  C.8 selection variants. Files: `symbol.c`, `hash.c`, `convert.c`, `iofiles.c`.
+- Task 2 (termination + LA): D.10 + D.11, E.13, E.14 on the gf16/p31bit inputs.
+  Files: `f4.c`, `la_gf2_ext.c`, `la_ff.c`, `main.c`.
+- Task 3 (big lever, separate branch): A.2 linear-in-A elimination experiment (measure
+  first, build only on a measured win) or E.15 lazy reducer rows.
+- Task 4 (observability): H.20-H.25, `--prof` + `scripts/plot_f4.py`, independent of
+  the speed tasks (own files: new `prof.c`/`prof.h`, `scripts/plot_f4.py`, tests).
+- Review agent last over the merged result.

@@ -361,6 +361,9 @@ struct td_t
     hm_t *nlms;   /* hashes of new leading monomials represented
                    * in basis hash table */
     rba_t **rba;  /* reducer binary array for each to be reduced row */
+    uint64_t *trw; /* multiply-adds of the reduction of each row to be
+                    * reduced by its known pivots, see construct_trace() */
+    len_t ld0;    /* basis index of the first new element of the round */
     deg_t deg;    /* degree of elements in trace */
     len_t rld;    /* load of reducer rows information*/
     len_t tld;    /* load of to be reduced rows information*/
@@ -513,6 +516,59 @@ typedef struct
 #define RC_MIN_PERCENT  45
 #define RC_BAD_WINDOWS  2
 
+/* The data of the relearning of a trace without the rows to be reduced
+ * of the elements it does not need, see relearn_trace() in lifting-gb.c.
+ * When the trace is applied at the prime of its learning, rec[r] != 0 for
+ * the rounds r whose rows are recorded in the coordinates of their new
+ * elements, see record_round(): ta[r] holds them by increasing lead
+ * column, tcel[r][q] being the new element (offset in the round) of the
+ * q-th lead column. When the trace is learned again, only the rows to be
+ * reduced whose keys (see relearn_row_key()) are in keep are kept, and
+ * the lead terms of the new elements are looked up in lms, see
+ * relearn_check_lead_terms(). */
+/* the most new elements of a round whose rows are recorded, see rl_t:
+ * its matrix is inverted, see greedy_drop_rows() in f4.c */
+#define RL_MAX_ROUND 6000
+typedef struct rl_t rl_t;
+struct rl_t
+{
+    const uint8_t *rec;
+    uint32_t **ta;
+    len_t **tcel;
+    uint32_t *dm;         /* the rows of the current round reduced by the
+                           * known pivots, ncr entries each, see
+                           * record_round() */
+    const uint64_t *keep; /* sorted keys of the rows to be reduced kept */
+    len_t nkeep;
+    len_t nin;            /* number of input elements */
+    const uint64_t *lms;  /* lead terms of the elements of the first trace
+                           * with their round and whether they are expected,
+                           * sorted, see trace_dead_rows() */
+    len_t nlms;
+    uint8_t *seen;        /* seen[i] if the lead term lms[i] was given */
+    uint8_t *badr;        /* rounds of the first trace whose unexpected lead
+                           * terms were given */
+    int64_t fnew;         /* the first round giving a lead term of no
+                           * element of the first trace, times 2, plus 1 if
+                           * no row was dropped before; -1 if none */
+    uint64_t ndrop;       /* rows to be reduced dropped */
+};
+
+/* the key of the row m * g of a trace, g the basis element of index bi and
+ * lead term lm: the index if g is one of the nin input elements, else the
+ * lead term, which does not depend on the elements of the run before it,
+ * see rl_t */
+static inline uint64_t relearn_row_key(
+        const len_t bi,
+        const hm_t lm,
+        const len_t nin,
+        const hm_t m
+        )
+{
+    const uint64_t g = bi < nin ? bi : (0x80000000u | (uint32_t)lm);
+    return (g << 32) | (uint32_t)m;
+}
+
 typedef struct md_t md_t;
 struct md_t
 {
@@ -627,6 +683,7 @@ struct md_t
                            * run hands over which F4 still has to reduce:
                            * bit b of row a, b < a, see sg_keep_pairs() */
     len_t sg_nkeep;       /* number of rows of sg_keep */
+    rl_t *rl;             /* NULL unless a trace is relearned, see rl_t */
     /* the CPU time after which the run stops with the error 5, 0 for none,
      * see core_f4() */
     double run_deadline;

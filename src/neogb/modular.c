@@ -117,6 +117,7 @@ void free_trace(
             }
             free(tr->td[i].rba);
             free(tr->td[i].nlms);
+            free(tr->td[i].trw);
         }
         free_trace_cache(tr);
         free(tr->lm);

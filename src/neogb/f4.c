@@ -1033,6 +1033,105 @@ static void zz_rows_of_new_elements(
     free(lo);
 }
 
+static int relearn_cmp_u64(
+        const void *a,
+        const void *b
+        )
+{
+    const uint64_t x = *(const uint64_t *)a;
+    const uint64_t y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+/* When the trace is applied at the prime of its learning for its
+ * relearning, see rl_t: the remainders md->rl->dm of the rows of the round
+ * by the known pivots, recorded by the linear algebra in the order of the
+ * rows of the trace, are stored in the coordinates of the new elements,
+ * i.e. on the lead columns of the new pivots mat->tr[0], ...,
+ * mat->tr[np-1] in increasing order, the i-th new pivot being the new
+ * element np-1-i of the round, see
+ * convert_sparse_matrix_rows_to_basis_elements(). */
+static void record_round(
+        md_t *md,
+        const mat_t * const mat,
+        const bs_t * const bs
+        )
+{
+    len_t i, j;
+
+    rl_t * const rl = md->rl;
+    uint32_t * const d = rl->dm;
+    rl->dm = NULL;
+    const len_t r = md->trace_rd;
+    const td_t * const td = md->tr->td + r;
+    const len_t np = mat->np;
+    if (d == NULL || np == 0 || np != td->nlm || np != td->tld / 2
+            || bs->ld != td->ld0) {
+        free(d);
+        return;
+    }
+    const len_t ncl = mat->ncl;
+    const len_t ncr = mat->ncr;
+    uint64_t *ci = (uint64_t *)malloc((unsigned long)np * sizeof(uint64_t));
+    for (i = 0; i < np; ++i) {
+        ci[i] = ((uint64_t)mat->tr[i][OFFSET] << 32) | i;
+    }
+    qsort(ci, (unsigned long)np, sizeof(uint64_t), relearn_cmp_u64);
+    uint32_t *a = (uint32_t *)malloc((unsigned long)np * np * sizeof(uint32_t));
+    len_t *c    = (len_t *)malloc((unsigned long)np * sizeof(len_t));
+    for (i = 0; i < np; ++i) {
+        c[i] = np - 1 - (len_t)(ci[i] & 0xffffffffu);
+    }
+    for (j = 0; j < np; ++j) {
+        const uint32_t * const x = d + (uint64_t)j * ncr;
+        for (i = 0; i < np; ++i) {
+            a[(uint64_t)j * np + i] = x[(ci[i] >> 32) - ncl];
+        }
+    }
+    free(ci);
+    free(d);
+    rl->ta[r]   = a;
+    rl->tcel[r] = c;
+}
+
+/* When the trace is learned again, see rl_t: the lead terms of the new
+ * elements bs->hm[bs->ld], ... of the round are looked up in the ones of
+ * the first trace. rl->fnew is set at the first one which is none of
+ * them, from where on F4 no longer follows the first trace; before, the
+ * rounds of the first trace giving lead terms which are not expected are
+ * marked in rl->badr. */
+static void relearn_check_lead_terms(
+        md_t *md,
+        const bs_t * const bs
+        )
+{
+    len_t i;
+
+    rl_t * const rl = md->rl;
+    for (i = 0; i < md->np; ++i) {
+        const uint64_t h = bs->hm[bs->ld + i][OFFSET];
+        len_t lo = 0, hi = rl->nlms;
+        while (lo < hi) {
+            const len_t m = lo + (hi - lo) / 2;
+            if ((rl->lms[m] >> 32) < h) {
+                lo = m + 1;
+            } else {
+                hi = m;
+            }
+        }
+        if (lo == rl->nlms || (rl->lms[lo] >> 32) != h) {
+            if (rl->fnew < 0) {
+                rl->fnew = ((int64_t)md->tr->ltd << 1) | (rl->ndrop == 0);
+            }
+            continue;
+        }
+        rl->seen[lo] = 1;
+        if ((rl->lms[lo] & 1) == 0 && rl->fnew < 0) {
+            rl->badr[(rl->lms[lo] & 0xffffffffu) >> 1] = 1;
+        }
+    }
+}
+
 #ifdef NEOGB_FLINT_DENSE_LA
 static int cmp_hm(
         const void *a,
@@ -1196,6 +1295,10 @@ static int32_t compute_new_elements(
             return 1;
         }
     }
+    if (md->rl != NULL && md->rl->rec != NULL
+            && md->trace_level == APPLY_TRACER) {
+        record_round(md, mat, bs);
+    }
 #ifdef NEOGB_FLINT_DENSE_LA
     /* the columns of the new pivots, before they are mapped back */
     hm_t *npc = new_pivot_columns(md->tr, md, mat);
@@ -1235,6 +1338,10 @@ static int32_t compute_new_elements(
         }
     }
     if (md->trace_level == LEARN_TRACER && md->np > 0) {
+        md->tr->td[md->tr->ltd].ld0 = bs->ld;
+        if (md->rl != NULL && md->rl->lms != NULL) {
+            relearn_check_lead_terms(md, bs);
+        }
         add_lms_to_trace(md->tr, bs, md->np);
         md->tr->ltd++;
     }
@@ -3953,4 +4060,335 @@ int64_t export_f4(
             (uint64_t)field_char, mon_order, elim_block_len, nr_vars,
             nr_gens, ht_size, nr_threads, max_nr_pairs, reset_ht,
             la_option, reduce_gb, pbm_file, info_level);
+}
+
+#ifdef HAVE_FLINT_NMOD_H
+#include <flint/nmod.h>
+#endif
+#include <flint/nmod_vec.h>
+#include <flint/ulong_extras.h>
+#include <flint/nmod_mat.h>
+
+/* Which rows of a round of a trace can be dropped while the span of the
+ * others still has the needed new elements. A is the n x n matrix of the
+ * rows of the round in the coordinates of its new elements, by increasing
+ * lead column (see rl_t), nc[q] != 0 if the element of the coordinate q
+ * is needed, wt[j] the work of the reduction of the row j by the known
+ * pivots. With T = A^-1, the rows of T are the new elements b_k = sum_j
+ * T[k][j] a_j in the rows a_j, b_k of lead coordinate k. Dropping the row
+ * i takes the lead coordinate k* = max{k : T[k][i] != 0} away and no
+ * other one: b_k -= T[k][i] / T[k*][i] b_k* for the other k with T[k][i]
+ * != 0 (k < k*, the lead coordinates stay) and b_k* is removed. So the
+ * row i can be dropped if T[k][i] = 0 for all needed k: the needed b_k
+ * stay. That k* is not needed does not suffice: the needed b_k with
+ * T[k][i] != 0 keep their lead terms but not their other terms, so the
+ * rows of the later rounds which F4 builds from them are not those of
+ * the trace (on akt-1, learned with 8 threads, a kept row of a later round
+ * then reduces to zero). The rows are dropped one by one, the one of most
+ * work first; as the needed b_k stay, all rows which can be dropped are.
+ * Sets rk[j] to 1 for the rows kept and alive[q] to 1 for the lead
+ * coordinates of their span; returns the number of rows dropped, -1 if A
+ * is singular (all rows kept). */
+static int64_t greedy_drop_rows(
+        const uint32_t * const A,
+        const len_t n,
+        const uint8_t * const nc,
+        const uint64_t * const wt,
+        const uint64_t p,
+        uint8_t *rk,
+        uint8_t *alive
+        )
+{
+    len_t i, j, k;
+
+    for (i = 0; i < n; ++i) {
+        rk[i]    = 1;
+        alive[i] = 1;
+    }
+    nmod_mat_t M, T;
+    nmod_mat_init(M, n, n, p);
+    nmod_mat_init(T, n, n, p);
+    for (i = 0; i < n; ++i) {
+        for (j = 0; j < n; ++j) {
+            nmod_mat_entry(M, i, j) = A[(uint64_t)i * n + j] % p;
+        }
+    }
+    /* one thread, as for the linear algebra of the trace */
+    const int fthrds = flint_get_num_threads();
+    flint_set_num_threads(1);
+    const int ok = nmod_mat_inv(T, M);
+    flint_set_num_threads(fthrds);
+    nmod_mat_clear(M);
+    if (!ok) {
+        nmod_mat_clear(T);
+        return -1;
+    }
+    const nmod_t mod = T->mod;
+    int64_t nd = 0;
+    while (1) {
+        /* the row of most work which can be dropped */
+        len_t best = UINT32_MAX, bk = 0;
+        for (i = 0; i < n; ++i) {
+            if (!rk[i]) {
+                continue;
+            }
+            /* k* of the row i, none if a needed b_k uses it */
+            len_t ks = UINT32_MAX;
+            for (k = n; k > 0; --k) {
+                if (alive[k-1] && nmod_mat_entry(T, k-1, i) != 0) {
+                    if (nc[k-1]) {
+                        break;
+                    }
+                    if (ks == UINT32_MAX) {
+                        ks = k - 1;
+                    }
+                }
+            }
+            if (ks == UINT32_MAX || k > 0) {
+                continue;
+            }
+            if (best == UINT32_MAX || wt[i] > wt[best]
+                    || (wt[i] == wt[best] && i > best)) {
+                best = i;
+                bk   = ks;
+            }
+        }
+        if (best == UINT32_MAX) {
+            break;
+        }
+        const ulong ti = n_invmod(nmod_mat_entry(T, bk, best), p);
+        const ulong * const rb = nmod_mat_entry_ptr(T, bk, 0);
+        for (k = 0; k < bk; ++k) {
+            if (!alive[k] || nmod_mat_entry(T, k, best) == 0) {
+                continue;
+            }
+            ulong * const r = nmod_mat_entry_ptr(T, k, 0);
+            const ulong f = nmod_neg(nmod_mul(r[best], ti, mod), mod);
+            for (j = 0; j < n; ++j) {
+                if (rk[j] && rb[j] != 0) {
+                    r[j] = nmod_add(r[j], nmod_mul(f, rb[j], mod), mod);
+                }
+            }
+        }
+        alive[bk] = 0;
+        rk[best]  = 0;
+        nd++;
+    }
+    nmod_mat_clear(T);
+    return nd;
+}
+
+static int cmp_u64_decreasing(
+        const void *a,
+        const void *b
+        )
+{
+    const uint64_t x = *(const uint64_t *)a;
+    const uint64_t y = *(const uint64_t *)b;
+    return (x < y) - (x > y);
+}
+
+/* The elements computed by the trace tr which are needed: those of the
+ * minimal basis and the ones the final reduction uses, and backwards over
+ * the rounds the generators of the rows to be reduced which are kept and
+ * the known pivots these rows use. The other elements ("dead") are never
+ * used after their round, but the rows giving them are coupled with the
+ * ones giving needed elements: in a round whose rows are recorded in rl,
+ * see rl_t, the rows which can be dropped are found by
+ * greedy_drop_rows(), unless whole[r] != 0; in the other rounds all rows
+ * are kept. If rl is NULL, the rows are dropped in no round, and *gainp is
+ * only an estimate: in each round of at most RL_MAX_ROUND new elements as
+ * many rows as dead elements are dropped, those of most work.
+ *
+ * *gainp is the share of the work of an application the dropped rows
+ * take, of the reduction by the known pivots or of the interreduction of
+ * the rows of their rounds (about quadratic in the rows), the larger one;
+ * *ndrp the number of rows dropped. If wp is not NULL, the sorted keys of
+ * the rows kept (see relearn_row_key()) are written to *wp, their number
+ * to *nwp, and to *lp the lead terms of the new elements, their round and
+ * whether they are the lead terms of the span of the rows kept, see rl_t,
+ * their number to *nlp. Returns the number of dead elements, -1 if the
+ * trace does not have the data needed. */
+int64_t trace_dead_rows(
+        const trace_t * const tr,
+        const rl_t * const rl,
+        const uint64_t fc,
+        const uint8_t * const whole,
+        uint64_t **wp,
+        len_t *nwp,
+        uint64_t **lp,
+        len_t *nlp,
+        double *gainp,
+        uint64_t *ndrp
+        )
+{
+    len_t r, j;
+
+    const len_t R = tr->ltd;
+    *gainp = 0;
+    *ndrp  = 0;
+    if (R == 0 || tr->lts > 0 || fc == 0) {
+        return -1;
+    }
+    for (r = 0; r < R; ++r) {
+        if (tr->td[r].trw == NULL || tr->td[r].nlm == 0) {
+            return -1;
+        }
+    }
+    const len_t nin = tr->td[0].ld0;
+    const len_t ne  = tr->td[R-1].ld0 + tr->td[R-1].nlm;
+    hm_t *elm = (hm_t *)calloc((unsigned long)ne + 1, sizeof(hm_t));
+    uint8_t *need = (uint8_t *)calloc((unsigned long)ne + 1, sizeof(uint8_t));
+    uint64_t nrows = 0;
+    for (r = 0; r < R; ++r) {
+        const td_t * const td = tr->td + r;
+        for (j = 0; j < td->nlm; ++j) {
+            elm[td->ld0 + j] = td->nlms[j];
+        }
+        nrows += td->tld / 2;
+    }
+    for (j = 0; j < tr->lml; ++j) {
+        need[tr->lmps[j]] = 1;
+    }
+    if (tr->fin) {
+        const td_t * const f = tr->td + R;
+        for (j = 0; j < f->tld / 2; ++j) {
+            need[f->tri[2*j]] = 1;
+        }
+        for (j = 0; j < f->rld / 2; ++j) {
+            need[f->rri[2*j]] = 1;
+        }
+    }
+    uint64_t *w = NULL;
+    uint64_t nw = 0;
+    if (wp != NULL) {
+        w = (uint64_t *)malloc((unsigned long)(nrows + 1) * sizeof(uint64_t));
+    }
+    uint64_t wtot = 0, wdead = 0, rtot = 0, rdead = 0, ndr = 0;
+    for (r = R; r > 0; --r) {
+        const td_t * const td = tr->td + r - 1;
+        const len_t nr = td->tld / 2;
+        const len_t n  = td->nlm;
+        uint8_t *rk    = (uint8_t *)malloc((unsigned long)nr + 1);
+        uint8_t *alive = (uint8_t *)malloc((unsigned long)n + 1);
+        for (j = 0; j < nr; ++j) {
+            rk[j] = 1;
+        }
+        for (j = 0; j < n; ++j) {
+            alive[j] = 1;
+        }
+        len_t ndel = 0;
+        for (j = 0; j < n; ++j) {
+            ndel += (need[td->ld0 + j] & 1) == 0;
+        }
+        len_t dr = 0;
+        if (ndel > 0 && (whole == NULL || whole[r-1] == 0)) {
+            if (rl != NULL && rl->ta[r-1] != NULL && nr == n) {
+                const len_t * const c = rl->tcel[r-1];
+                uint8_t *nc = (uint8_t *)malloc((unsigned long)n + 1);
+                for (j = 0; j < n; ++j) {
+                    nc[j] = (need[td->ld0 + c[j]] & 1) != 0;
+                }
+                const int64_t k = greedy_drop_rows(rl->ta[r-1], n, nc,
+                        td->trw, fc, rk, alive);
+                free(nc);
+                if (k > 0) {
+                    /* alive is indexed by the lead coordinates */
+                    uint8_t *ae = (uint8_t *)calloc((unsigned long)n + 1, 1);
+                    for (j = 0; j < n; ++j) {
+                        ae[c[j]] = alive[j];
+                    }
+                    memcpy(alive, ae, (unsigned long)n);
+                    free(ae);
+                    dr = (len_t)k;
+                } else {
+                    for (j = 0; j < n; ++j) {
+                        rk[j]    = 1;
+                        alive[j] = 1;
+                    }
+                }
+            } else if (rl == NULL && n <= RL_MAX_ROUND) {
+                /* the estimate */
+                uint64_t *x = (uint64_t *)malloc((unsigned long)nr * sizeof(uint64_t));
+                memcpy(x, td->trw, (unsigned long)nr * sizeof(uint64_t));
+                qsort(x, (unsigned long)nr, sizeof(uint64_t), cmp_u64_decreasing);
+                const len_t d = ndel < nr ? ndel : nr;
+                for (j = 0; j < d; ++j) {
+                    wdead += x[j];
+                }
+                free(x);
+                rdead += (uint64_t)nr * nr - (uint64_t)(nr - d) * (nr - d);
+                ndr   += d;
+            }
+        }
+        for (j = 0; j < n; ++j) {
+            if (alive[j]) {
+                need[td->ld0 + j] |= 2;
+            }
+        }
+        const len_t nred = td->rld / 2;
+        const len_t lr   = nred / 32 + ((nred % 32) != 0);
+        for (j = 0; j < nr; ++j) {
+            wtot += td->trw[j];
+            rtot += nr;
+            if (!rk[j]) {
+                wdead += td->trw[j];
+                continue;
+            }
+            const len_t g = td->tri[2*j];
+            need[g] |= 1;
+            if (w != NULL) {
+                w[nw++] = relearn_row_key(g, elm[g], nin, td->tri[2*j+1]);
+            }
+            for (len_t b = 0; b < lr; ++b) {
+                rba_t x = td->rba[j][b];
+                while (x != 0) {
+                    need[td->rri[2*(32*b + __builtin_ctz(x))]] |= 1;
+                    x &= x - 1;
+                }
+            }
+        }
+        if (dr > 0) {
+            ndr   += dr;
+            rdead += (uint64_t)nr * nr - (uint64_t)(nr - dr) * (nr - dr);
+        }
+        free(rk);
+        free(alive);
+    }
+    int64_t ndead = 0;
+    for (j = nin; j < ne; ++j) {
+        ndead += (need[j] & 1) == 0;
+    }
+    if (lp != NULL) {
+        uint64_t *l = (uint64_t *)malloc((unsigned long)(ne - nin + 1) * sizeof(uint64_t));
+        len_t nl = 0;
+        for (r = 0; r < R; ++r) {
+            const td_t * const td = tr->td + r;
+            for (j = 0; j < td->nlm; ++j) {
+                l[nl++] = ((uint64_t)td->nlms[j] << 32)
+                    | ((uint64_t)r << 1) | ((need[td->ld0 + j] & 2) != 0);
+            }
+        }
+        qsort(l, (unsigned long)nl, sizeof(uint64_t), relearn_cmp_u64);
+        *lp  = l;
+        *nlp = nl;
+    }
+    if (wp != NULL) {
+        qsort(w, (unsigned long)nw, sizeof(uint64_t), relearn_cmp_u64);
+        uint64_t k = 0;
+        for (uint64_t i = 0; i < nw; ++i) {
+            if (k == 0 || w[i] != w[k-1]) {
+                w[k++] = w[i];
+            }
+        }
+        *wp  = w;
+        *nwp = (len_t)k;
+    }
+    const double ga = (double)wdead / (wtot > 0 ? wtot : 1);
+    const double gr = (double)rdead / (rtot > 0 ? rtot : 1);
+    *gainp = ga > gr ? ga : gr;
+    *ndrp  = ndr;
+    free(elm);
+    free(need);
+    return ndead;
 }

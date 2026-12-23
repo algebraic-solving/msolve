@@ -459,6 +459,31 @@ static void select_least_pairs(
 by minial degree of the spairs is supported
 
 NOTE: The pair list is already sorted! */
+static int cmp_row_key(
+        const void *a,
+        const void *b
+        )
+{
+    const uint64_t x = *(const uint64_t *)a;
+    const uint64_t y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+/* whether the row m * g, g the basis element of index bi and lead term lm,
+ * is one of the rows to be reduced the relearning of the trace keeps, see
+ * rl_t */
+static int relearn_keeps_row(
+        const rl_t * const rl,
+        const len_t bi,
+        const hm_t lm,
+        const hi_t m
+        )
+{
+    const uint64_t k = relearn_row_key(bi, lm, rl->nin, m);
+    return bsearch(&k, rl->keep, (unsigned long)rl->nkeep, sizeof(uint64_t),
+            cmp_row_key) != NULL;
+}
+
 static int32_t select_spairs_by_minimal_degree(
         mat_t *mat,
         bs_t *bs,
@@ -788,6 +813,14 @@ static int32_t select_spairs_by_minimal_degree(
 #else
                 mhs[nr] = insert_in_hash_table(em, bs->ht);
 #endif
+                /* when the trace is learned again, only the rows to be
+                 * reduced which give needed elements are kept, see rl_t */
+                if (md->rl != NULL && md->rl->keep != NULL && isrr[nr] == 0
+                        && !relearn_keeps_row(md->rl, gens[k],
+                            b[OFFSET], mhs[nr])) {
+                    md->rl->ndrop++;
+                    continue;
+                }
             }
             nr++;
         }

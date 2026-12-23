@@ -3480,9 +3480,13 @@ static void LA_FF(exact_sparse_linear_algebra)(
      * than for the rows of the other runs, which include rows reduced to
      * zero */
     const uint64_t dense_ratio = st->trace_level == APPLY_TRACER ? 5 : 2;
+    /* the rows of a round recorded for the relearning of the trace are
+     * their remainders by the known pivots, see rl_t */
+    const int rec = st->rl != NULL && st->rl->rec != NULL
+        && st->trace_level == APPLY_TRACER && st->rl->rec[st->trace_rd];
     if (st->nf == 0 && st->in_final_reduction_step == 0 && mat->nrl > 0
             && st->zz_unit == 0
-            && dense_ratio * nnz >= (uint64_t)mat->nrl * mat->ncr) {
+            && (rec || dense_ratio * nnz >= (uint64_t)mat->nrl * mat->ncr)) {
         /* when learning the trace we need to know which rows of mat->tr
          * reduce to new pivots and which known pivots they used */
         const int learn = st->trace_level == LEARN_TRACER;
@@ -3491,6 +3495,19 @@ static void LA_FF(exact_sparse_linear_algebra)(
         uint8_t *kept   = NULL;
         LA_CF_T **dm    = LA_FF(sparse_AB_CD_linear_algebra)(
                 mat, tbr, bs, st, learn ? &rid : NULL);
+        if (rec && mat->np == nrl) {
+            /* the remainders of the rows in their order in the trace */
+            const len_t ncr = mat->ncr;
+            uint32_t *d = (uint32_t *)malloc(
+                    (uint64_t)nrl * ncr * sizeof(uint32_t) + 1);
+            for (len_t i = 0; i < nrl; ++i) {
+                for (len_t k = 0; k < ncr; ++k) {
+                    d[(uint64_t)i * ncr + k] = (uint32_t)dm[i][k];
+                }
+            }
+            free(st->rl->dm);
+            st->rl->dm = d;
+        }
         if (learn) {
             kept = (uint8_t *)calloc((uint64_t)nrl, sizeof(uint8_t));
         }

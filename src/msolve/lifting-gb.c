@@ -1111,6 +1111,208 @@ static inline int lifted_nvars(const md_t *st){
   return lift_elim_ideal_only(st) ? st->nvars - st->nev : st->nvars;
 }
 
+/* The trace st->tr learned by F4 at the prime fc, of reduced basis bs,
+   computes elements which it uses nowhere later ("dead" ones, see
+   trace_dead_rows()): on cyclic9, KLYZ12, akt-1 or the visual servoing
+   systems up to a third of the work of an application. Their rows can be
+   dropped if the others still give the needed elements: the rows of the
+   rounds are recorded by an application of the trace at fc, see rl_t,
+   the rows which can be dropped are chosen by trace_dead_rows(), and F4
+   learns the trace again without them. As the rows are coupled, a round
+   of F4 may then give lead terms of dead elements, or of no element of
+   the first trace: the rounds of the first trace giving them are kept
+   whole and F4 starts again, until it gives the reduced basis bs: the new
+   trace then replaces the first one. The trace is relearned
+   only if the dropped rows take at least RL_GAIN_MIN percent of the work
+   of an application, and given up once F4 gives a lead term of no
+   element of the first trace before any row is dropped, or in no later
+   round than the attempt before: F4 then does not repeat the first
+   learning. NEOGB_RELEARN=0 keeps the first trace. Returns the reduced
+   basis computed with the trace kept. */
+#define RL_GAIN_MIN 5
+static bs_t *relearn_trace(bs_t *bs_qq, md_t *st, const int32_t fc, bs_t *bs,
+                           const int info_level){
+  trace_t *old = st->tr;
+  const char *e = getenv("NEOGB_RELEARN");
+  if(bs == NULL || old == NULL || old->sgr != NULL || st->nev > 0
+     || (e != NULL && atoi(e) == 0)){
+    return bs;
+  }
+  const double t0 = realtime();
+  const len_t R = old->ltd;
+  double gain = 0;
+  uint64_t ndr = 0;
+  /* an estimate first, without the application */
+  int64_t nd = trace_dead_rows(old, NULL, (uint64_t)fc, NULL, NULL, NULL,
+                               NULL, NULL, &gain, &ndr);
+  if(nd <= 0 || gain < RL_GAIN_MIN / 100.0){
+    if(info_level > 1 && nd >= 0){
+      fprintf(VERBSTREAM, "Trace kept: %ld dead elements, at most about "
+              "%.1f%% of an application dropped (%.2f s)\n", (long)nd,
+              100 * gain, realtime() - t0);
+    }
+    return bs;
+  }
+  rl_t rl;
+  memset(&rl, 0, sizeof(rl_t));
+  uint8_t *rec = (uint8_t *)calloc((size_t)R + 1, sizeof(uint8_t));
+  for(len_t r = 0; r < R; r++){
+    rec[r] = old->td[r].nlm <= RL_MAX_ROUND
+      && old->td[r].tld / 2 == old->td[r].nlm;
+  }
+  rl.rec  = rec;
+  rl.ta   = (uint32_t **)calloc((size_t)R + 1, sizeof(uint32_t *));
+  rl.tcel = (len_t **)calloc((size_t)R + 1, sizeof(len_t *));
+  rl.fnew = -1;
+  int32_t err = 0;
+  const int oil = st->info_level;
+  st->info_level = 0;
+  st->rl = &rl;
+  bs_t *bsa = core_gba(bs_qq, st, &err, fc);
+  st->rl = NULL;
+  st->info_level = oil;
+  free(rl.dm);
+  rl.dm  = NULL;
+  rl.rec = NULL;
+  if(bsa != NULL){
+    free_basis_and_only_local_hash_table_data(&bsa);
+  }
+  const double t1 = realtime();
+  nd = err ? -1 : trace_dead_rows(old, &rl, (uint64_t)fc, NULL, NULL, NULL,
+                                  NULL, NULL, &gain, &ndr);
+  bs_t *res = NULL;
+  int it = 0;
+  const char *why = NULL;
+  if(nd > 0 && gain >= RL_GAIN_MIN / 100.0){
+    const int otl = st->trace_level;
+    uint8_t *whole = (uint8_t *)calloc((size_t)R + 1, sizeof(uint8_t));
+    /* see rl_t.fnew, for the attempt before */
+    int64_t pnew = -1;
+    for(it = 0; it <= (int)R; it++){
+      uint64_t *w = NULL, *l = NULL;
+      len_t nw = 0, nl = 0;
+      double g;
+      uint64_t n;
+      trace_dead_rows(old, &rl, (uint64_t)fc, whole, &w, &nw, &l, &nl, &g,
+                      &n);
+      uint8_t *badr = (uint8_t *)calloc((size_t)R + 1, sizeof(uint8_t));
+      rl.keep  = w;
+      rl.nkeep = nw;
+      rl.nin   = old->td[0].ld0;
+      rl.lms   = l;
+      rl.nlms  = nl;
+      rl.seen  = (uint8_t *)calloc((size_t)nl + 1, sizeof(uint8_t));
+      rl.badr  = badr;
+      rl.fnew  = -1;
+      rl.ndrop = 0;
+      st->tr = NULL;
+      st->trace_level = NO_TRACER;
+      const int32_t osig = neogb_sig_f4;
+      neogb_sig_f4 = 0;
+      err = 0;
+      st->info_level = 0;
+      st->rl = &rl;
+      bs_t *bs2 = core_gba(bs_qq, st, &err, fc);
+      st->rl = NULL;
+      st->info_level = oil;
+      neogb_sig_f4 = osig;
+      const int same = err == 0 && bs2 != NULL && st->tr != NULL
+        && same_reduced_basis(bs2, bs);
+      /* the rounds of the first trace to keep whole: those whose
+         unexpected lead terms F4 gave, else the first one with an
+         expected lead term F4 did not give */
+      len_t nbad = 0;
+      for(len_t r = 0; r < R; r++){
+        nbad += badr[r] && !whole[r];
+      }
+      if(nbad == 0 && !same){
+        int64_t mr = -1;
+        for(len_t i = 0; i < nl; i++){
+          if((l[i] & 1) && !rl.seen[i]){
+            const int64_t r = (int64_t)((l[i] & 0xffffffffu) >> 1);
+            if(!whole[r] && (mr < 0 || r < mr)){
+              mr = r;
+            }
+          }
+        }
+        if(mr >= 0){
+          badr[mr] = 1;
+          nbad = 1;
+        }
+      }
+      ndr = rl.ndrop;
+      free(w);
+      free(l);
+      free(rl.seen);
+      rl.keep = NULL;
+      rl.lms  = NULL;
+      rl.seen = NULL;
+      rl.badr = NULL;
+      if(same){
+        free(badr);
+        res = bs2;
+        break;
+      }
+      if(st->tr != NULL){
+        free_trace(&(st->tr));
+      }
+      if(bs2 != NULL){
+        free_basis_without_hash_table(&bs2);
+      }
+      if(nbad == 0){
+        why = "no round to keep whole";
+        free(badr);
+        break;
+      }
+      if(rl.fnew >= 0 && ((rl.fnew & 1)
+                          || (pnew >= 0 && (rl.fnew >> 1) <= (pnew >> 1)))){
+        why = (rl.fnew & 1) ? "a new lead term before any dropped row"
+          : "a new lead term no later than before";
+        free(badr);
+        break;
+      }
+      pnew = rl.fnew;
+      for(len_t r = 0; r < R; r++){
+        whole[r] |= badr[r];
+      }
+      free(badr);
+    }
+    free(whole);
+    if(res == NULL){
+      st->tr = old;
+      st->trace_level = otl;
+    }
+  }
+  for(len_t r = 0; r < R; r++){
+    free(rl.ta[r]);
+    free(rl.tcel[r]);
+  }
+  free(rl.ta);
+  free(rl.tcel);
+  free(rec);
+  if(info_level > 1){
+    if(res != NULL){
+      fprintf(VERBSTREAM, "Trace relearned without %lu rows to be reduced "
+              "(%.1f%% of an application, %ld dead elements) after %d "
+              "attempts: %.2f s, %.2f s of them recording its rounds\n",
+              (unsigned long)ndr, 100 * gain, (long)nd, it + 1,
+              realtime() - t0, t1 - t0);
+    }
+    else{
+      fprintf(VERBSTREAM, "Trace kept: %ld dead elements, %.1f%% of an "
+              "application to drop%s%s (%.2f s)\n", (long)nd, 100 * gain,
+              why != NULL ? ", given up: " : "", why != NULL ? why : "",
+              realtime() - t0);
+    }
+  }
+  if(res != NULL){
+    free_trace(&old);
+    free_basis_without_hash_table(&bs);
+    return res;
+  }
+  return bs;
+}
+
 static int32_t gb_modular_trace_learning(gb_modpoly_t modgbs,
                                            int32_t *mgb,
                                            int32_t *num_gb,
@@ -1155,6 +1357,7 @@ static int32_t gb_modular_trace_learning(gb_modpoly_t modgbs,
       fprintf(ERRSTREAM,"Problem with F4, stopped computation.\n");
       exit(1);
     }
+    bs = relearn_trace(bs_qq, st, (int32_t)fc, bs, info_level);
 
     /* rt = realtime()-ca0; */
     st->learning_rtime = realtime()-ca0;

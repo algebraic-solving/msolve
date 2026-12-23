@@ -123,6 +123,20 @@ len_t core_f4_multi_round_times(
         double *t
         );
 
+/* the rows of the trace tr giving elements it does not need, see f4.c */
+int64_t trace_dead_rows(
+        const trace_t * const tr,
+        const rl_t * const rl,
+        const uint64_t fc,
+        const uint8_t * const whole,
+        uint64_t **wp,
+        len_t *nwp,
+        uint64_t **lp,
+        len_t *nlp,
+        double *gainp,
+        uint64_t *ndrp
+        );
+
 int64_t export_results_from_gba(
     /* return values */
     int32_t *bld,   /* basis load */

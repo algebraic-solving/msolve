@@ -2359,7 +2359,10 @@ static void start_trace_cache(
     md->tc_state  = 0;
     md->tcoff     = 1;
     md->tcok      = NULL;
-    if (tr->tc == NULL) {
+    /* the application recording the rounds of the trace for its
+     * relearning (see rl_t) stores no matrix: the trace kept stores them
+     * at its next application */
+    if (tr->tc == NULL || (md->rl != NULL && md->rl->rec != NULL)) {
         return;
     }
     /* the stored data refers to the basis hash table at the start of the

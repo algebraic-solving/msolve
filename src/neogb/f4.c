@@ -4113,10 +4113,21 @@ static int64_t greedy_drop_rows(
             nmod_mat_entry(M, i, j) = A[(uint64_t)i * n + j] % p;
         }
     }
-    /* one thread, as for the linear algebra of the trace */
+    /* one thread, as for the linear algebra of the trace; T = M^-1 by the
+     * LU decomposition of M in place, P M = L U, as nmod_mat_inv() does
+     * but without its three other n x n matrices */
     const int fthrds = flint_get_num_threads();
     flint_set_num_threads(1);
-    const int ok = nmod_mat_inv(T, M);
+    slong *P = (slong *)malloc((unsigned long)n * sizeof(slong));
+    const int ok = nmod_mat_lu(P, M, 1) == (slong)n;
+    if (ok) {
+        for (i = 0; i < n; ++i) {
+            nmod_mat_entry(T, i, P[i]) = 1;
+        }
+        nmod_mat_solve_tril(T, M, T, 1);
+        nmod_mat_solve_triu(T, M, T, 0);
+    }
+    free(P);
     flint_set_num_threads(fthrds);
     nmod_mat_clear(M);
     if (!ok) {

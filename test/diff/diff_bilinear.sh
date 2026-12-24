@@ -81,6 +81,19 @@ for file in bilin-lag-n10-p65521 bilin-blin-n10-gf16 bilin-lag-n10-gf256 bilin-b
             fi
         done
     done
+    # NEOGB_LAZY_TBR=1: the rows to be reduced are made again in the
+    # linear algebra (GF(p), -l 44) in every round
+    for t in 1 4; do
+        NEOGB_LAZY_TBR=1 $(pwd)/msolve -g 2 -t $t -l 44 --bilinear-block=3 \
+            -f input_files/$file.ms -o test/diff/$file.res
+        if [ $? -gt 0 ]; then
+            print_exit 15
+        fi
+        diff test/diff/$file.res test/diff/$file.ref
+        if [ $? -gt 0 ]; then
+            print_exit 16
+        fi
+    done
     # NEOGB_BWIDEN: all pairs of a degree after a round without new elements
     for l in 2 44; do
         NEOGB_BWIDEN=1 NEOGB_ZT_MIN_ROWS=1 $(pwd)/msolve -g 2 -t 2 -l $l \

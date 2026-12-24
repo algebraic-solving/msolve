@@ -1239,6 +1239,14 @@ static len_t LA_FF(probabilistic_reduce_block)(
     const int32_t nbl   = (int32_t)b1;
     const int32_t nrbl  = (int32_t)(b1 - b0);
     (void)ncl;
+    if (mat->lz_n > 0) {
+        /* rows to be reduced kept as headers, see lazy_tbr_row() */
+        for (m = b0; m < b1; ++m) {
+            hm_t *head  = upivs[m];
+            ((hm_t **)upivs)[m] = lazy_tbr_row(mat, head);
+            free(head);
+        }
+    }
 
         hm_t *npiv  = NULL;
         LA_CF_T *cfs;

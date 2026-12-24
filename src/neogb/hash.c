@@ -2962,3 +2962,38 @@ static void multiplied_polys_to_matrix_rows(
     free(nmiss);
     add_matrix_columns(sht, rows, nr);
 }
+
+/* The terms of the row to be reduced with the header row[], as in
+ * multiplied_polys_to_matrix_rows(), but as columns: the product terms
+ * are in the hash table of the columns, which only needs lookups. */
+static hm_t *lazy_tbr_row(
+    const mat_t * const mat,
+    const hm_t * const head
+    )
+{
+    const ht_t * const sht  = mat->lz_sht;
+    const ht_t * const bht  = mat->lz_bht;
+    const len_t evl         = bht->evl;
+    const hd_t * const hdb  = bht->hd;
+    const exp_t * const evb = bht->ev[0];
+    const len_t k           = head[MULT];
+    const hm_t * const poly = mat->lz_poly[k];
+    const exp_t * const em  = mat->lz_em + (uint64_t)k * evl;
+    const val_t h           = mat->lz_h[k];
+    const len_t len         = poly[LENGTH] + OFFSET;
+    hm_t *row = (hm_t *)malloc((uint64_t)len * sizeof(hm_t));
+    memcpy(row, head, OFFSET * sizeof(hm_t));
+    for (len_t l = OFFSET; l < len; ++l) {
+        prefetch_multiplied_terms(h, poly, l, len, hdb, sht);
+        row[l] = find_multiplied_in_hash_table(h + hdb[poly[l]].val,
+                em, evb + (uint64_t)poly[l] * evl, sht);
+    }
+    const hd_t * const hds = sht->hd;
+    for (len_t l = OFFSET; l < len; ++l) {
+        if (l + 8 < len) {
+            __builtin_prefetch(hds + row[l + 8]);
+        }
+        row[l] = hds[row[l]].idx;
+    }
+    return row;
+}

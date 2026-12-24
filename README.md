@@ -285,6 +285,15 @@ a block costs the same number of dense row reductions whether it has many or few
 rows (plus one per new pivot), so large blocks make the rounds that reduce to
 zero cheap. `NEOGB_PB_NBDIV=f` sets the factor 16 (1: sqrt(rows/3) blocks).
 
+Over GF(p) with `-l 44`, a matrix whose rows to be reduced have at least
+`NEOGB_LAZY_TBR` terms (default 2^30, 0: never) does not keep these rows: after
+the symbolic preprocessing only their headers stay, and each block of rows is
+made again from the columns' hash table when the linear algebra reduces it. This
+saves the memory of the rows (blin p3 n26 over p65521: 23.3 GB to 16.2 GB, and
+198 s to 162 s with 8 threads; with `NEOGB_LAZY_TBR=268435456` p5 n14: 11.95 GB
+to 8.86 GB at the same time) and costs time where the matrices are smaller than
+the memory is (p3 n22: 5.95 GB to 4.75 GB, but 28.8 s to 30.8 s).
+
 ## Bilinear systems
 
 For systems of two groups of variables in which every equation is bilinear

@@ -141,6 +141,15 @@ static void clear_matrix(
     mat->cf_qq  = NULL;
     free(mat->cf_ab_qq);
     mat->cf_ab_qq  = NULL;
+    if (mat->lz_n > 0) {
+        free(mat->lz_poly);
+        free(mat->lz_h);
+        free(mat->lz_em);
+        mat->lz_n = 0;
+    }
+    mat->lz_poly  = NULL;
+    mat->lz_h     = NULL;
+    mat->lz_em    = NULL;
 }
 
 #if 0

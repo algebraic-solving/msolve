@@ -288,6 +288,12 @@ struct mat_t
     double deadline;    /* the CPU time after which the linear algebra stops,
                          * 0 for none */
     int32_t work_stop;  /* 1 if the deadline is passed */
+    hm_t **lz_poly;     /* lazy rows to be reduced: the polynomials, the */
+    val_t *lz_h;        /* hash values of the multipliers, the exponents */
+    exp_t *lz_em;       /* of the multipliers, indexed by the field MULT */
+    len_t lz_n;         /* of the header row, see lazy_tbr_row(), */
+    ht_t *lz_sht;       /* number of them (0: no lazy rows) and the hash */
+    ht_t *lz_bht;       /* tables */
 };
 
 /* signature matrix stuff, stores information from previous and current step */

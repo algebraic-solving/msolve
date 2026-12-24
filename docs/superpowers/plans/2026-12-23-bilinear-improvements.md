@@ -214,3 +214,23 @@ without `--prof`.
 - Task 4 (observability): H.20-H.25, `--prof` + `scripts/plot_f4.py`, independent of
   the speed tasks (own files: new `prof.c`/`prof.h`, `scripts/plot_f4.py`, tests).
 - Review agent last over the merged result.
+
+## Results (branch bilinear-abc, clusters A-C, partial)
+
+Reference: this branch's HEAD before changes (`~/nc-work/bil/ref_msolve`), t8 on cores
+17-23, `-l 44 --bilinear-block=K`. Single runs, not medians of 3.
+
+- Profile (p4 n14 GF(16), 12.6 s): linear algebra 70%, symbolic prep 14%, select 11%.
+  The degree-6 rounds (6.3 s) reduce every row to zero. Of `select`, the pair
+  choice (min degree, bilinear key, sort) takes under 0.01 s per round. The time is row
+  generation (`multiplied_polys_to_matrix_rows`, 0.7 s for 36313 pairs), i.e. hash
+  insertion, so no pair-selection change can win there. p3 n26 GF(p) (227 s, 23 GB)
+  shows the same split (LA 84%, select 11%).
+- C.8 weighted selection (select pairs minimizing wa*Adeg + wb*Bdeg over all pairs,
+  ties by total degree; env prototype, output md5 identical to reference), p4 n14-16:
+  reference 13.9 s / 1.57 GB; (1,2) 18.9 s / 2.13 GB; (1,3) 112 s / 18.5 GB;
+  (2,3) 15.4 s / 1.73 GB; (0,1) timeout at 120 s. All dropped, code reverted.
+  (Variant "lowest B-degree among minimal degree" is the current rule: the total is fixed.)
+- Not done: A.1 class tags, A.4 block-triangular split, B.5-B.7, C.8(d), C.9. The profile
+  says the remaining time is in the zero-reduction rounds (LA) and hash insertion, which
+  these ideas do not touch; they were not measured.

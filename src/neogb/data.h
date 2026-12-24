@@ -37,6 +37,7 @@
 typedef int omp_int_t;
 static inline omp_int_t omp_get_thread_num(void) { return 0;}
 static inline omp_int_t omp_get_max_threads(void) { return 1;}
+static inline omp_int_t omp_get_num_threads(void) { return 1;}
 #endif
 
 #define PARALLEL_HASHING 0

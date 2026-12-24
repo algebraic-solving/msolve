@@ -479,18 +479,38 @@ static inline int lazy_tbr_wanted(
         && !bht->boolean && md->nf == 0;
 }
 
-/* NEOGB_BWIDEN=1: after a round of a degree without new elements the next
- * round takes all pairs of the degree (not only those of the next least
- * degree in the other variables); fewer, larger matrices of the zero rounds,
- * about 20% more memory */
-static inline int bilin_widen(void)
+/* After a round of a degree without new elements the next round takes all
+ * pairs of the degree, not only those of the next least degree in the
+ * other variables: fewer, larger matrices of the zero rounds, faster but
+ * with more memory. NEOGB_BWIDEN=1 always does it, 0 never; by default
+ * (auto) it is done if the terms of the polynomials of the pairs (an
+ * estimate of the terms of the matrix) are at most NEOGB_BWIDEN_NNZ
+ * (default 2^28), which bounds the memory that it adds. */
+static inline int bilin_widen(
+        const bs_t * const bs,
+        const spair_t * const ps,
+        const len_t np
+        )
 {
     static int v = -1;
+    static int64_t cap = 0;
     if (v < 0) {
         const char *e = getenv("NEOGB_BWIDEN");
-        v = e != NULL ? atoi(e) : 0;
+        v = e != NULL ? atoi(e) : 2;
+        const char *c = getenv("NEOGB_BWIDEN_NNZ");
+        cap = c != NULL ? atoll(c) : ((int64_t)1 << 28);
     }
-    return v;
+    if (v != 2) {
+        return v;
+    }
+    int64_t nnz = 0;
+    for (len_t i = 0; i < np; ++i) {
+        nnz += bs->hm[ps[i].gen2][LENGTH];
+        if (nnz > cap) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 /* selection of spairs, at the moment only selection
@@ -559,7 +579,8 @@ static int32_t select_spairs_by_minimal_degree(
      * the first block, are selected; the other ones stay in the pair set
      * and are often removed by the elements of this matrix */
     if (neogb_bilin_block > 0 && j > 1 && md->glcm == NULL
-            && !(bilin_widen() && md->np == 0 && md->current_deg == mdeg)) {
+            && !(md->np == 0 && md->current_deg == mdeg
+                && bilin_widen(bs, ps, j))) {
         const len_t bk = (len_t)neogb_bilin_block < evl - 1
             ? (len_t)neogb_bilin_block : evl - 1;
         int32_t best = -1;

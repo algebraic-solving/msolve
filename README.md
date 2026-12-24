@@ -310,10 +310,14 @@ ideal of the basis has `D` standard monomials, with `--hilbert-dim=D`, if
 `D` by a first run, which costs about as much as the whole computation, so it
 pays only if the second run is much cheaper than the first.
 
-With the environment variable `NEOGB_BWIDEN=1` a round after a round of the
-same degree without new elements takes all pairs of the degree, not only the
-next ones of highest degree in the first block: the rounds that reduce to
-zero are fewer and larger (p4 n14: 13.0 s to 10.6 s, 1.7 GB to 2.1 GB).
+After a round of a degree without new elements the next round takes all pairs
+of that degree, not only the next ones of highest degree in the first block, as
+long as the polynomials of these pairs have at most `NEOGB_BWIDEN_NNZ` terms
+(default 2^28, an estimate of the terms of the matrix, which bounds the memory
+that this adds); `NEOGB_BWIDEN=1` always does it, `NEOGB_BWIDEN=0` never. The
+rounds that reduce to zero are then fewer and larger (p4 n14 over p65521: 12.8 s
+to 10.5 s, 1.71 GB to 2.08 GB; over GF(16) 13.2 s to 10.7 s, 1.57 GB to
+1.91 GB; the larger inputs p3 n22 and p5 n14 are above the limit and unchanged).
 
 # Solving over the real numbers
 

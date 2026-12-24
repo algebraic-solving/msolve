@@ -250,3 +250,13 @@ single digits are noise.
 | E.13/E.14 kernel work | not done | no profiler: perf is missing, valgrind rejects the AVX512 build (`-march=native`); the zero rounds of GF(16) are no longer LA bound after widening (select+symbolic 2.7 s of 10.4 s) |
 | E.15 lazy reducer rows (p3 n26 23 GB) | not done | too large for this pass |
 | A.1/A.4/B.5-B.7 | not done | profile: reducer search/symbolic prep is 11-18% (p4 n14), hash insertion dominates select, below the 10% reducer-search trigger |
+
+### Results, third pass (memory, widening default, profile)
+
+Same rules as above; t8 on cores 17-23, `-l 44`, outputs byte-identical to the reference.
+
+| idea | outcome | numbers (before -> after) |
+|---|---|---|
+| E.15 rows to be reduced kept as headers and made again in the probabilistic echelon (GF(p), `NEOGB_LAZY_TBR`, default when the terms of these rows are >= 2^30) | **kept** (91d0de61) | p3 n26 p65521 (1 run each): 198 s / 23.3 GB -> 162 s / 16.2 GB (-30% memory, -18% time: less paging/allocation). p3 n22 (median of 3, forced at 100000 terms): 28.8 s / 5.95 GB -> 30.8 s / 4.75 GB (+7% time), so below 2^30 it stays off. p5 n14 p65521 (1 run each): 204 s / 11.95 GB -> 200 s / 8.86 GB with `NEOGB_LAZY_TBR=268435456` (opt-in, the 2^30 default does not engage there); p4 n14 forced: 13.0 s / 1.71 GB -> 13.4 s / 1.51 GB. The cost is the second pass over the hash table (about 17 ns per term). Reducer rows are not lazy (about a third of the matrix memory; next lever). Test: `diff_bilinear.sh` with `NEOGB_LAZY_TBR=1` at t1 and t4. |
+| BWIDEN default auto: widen if the pairs' polynomials have <= `NEOGB_BWIDEN_NNZ` (2^28) terms | **kept** (f6b073bc) | p4 n14 p65521 12.8 -> 10.5 s, 1.71 -> 2.08 GB; GF(16) 13.2 -> 10.7 s, 1.57 -> 1.91 GB; lag p4 n14 24.8 -> 21.3 s, 1.55 -> 1.98 GB; p3 n22 and p5 n14 GF(16) are above the limit, unchanged (28.3 -> 28.1 s; 275 -> 282 s, 11.04 -> 11.07 GB, 1 run). The added memory is bounded by the limit (about 1 GB of column indices at most). |
+| E.13/E.14 kernel work with gprof | not done | `-pg -fno-inline-functions --disable-shared` build works, but the TU `gb.c` includes all sources and the static kernels have no symbols, so gprof names the samples after the preceding symbol (`store_matrix_in_trace_cache` for the GF(16) lane reductions). Readable: GF(16) t1 (39 s): reduction of single dense rows by sparse pivots `reduce_dense_row_by_pivots_gf2x` 29% (scalar gather/scatter with table lookups, 10005 calls), the lane/zero-test reductions about 37%, `insert_multiplied_poly_in_hash_table_columns` 19%; GF(p) t1 (29 s after the block change): hash insertion about 28%. No kernel was changed. |

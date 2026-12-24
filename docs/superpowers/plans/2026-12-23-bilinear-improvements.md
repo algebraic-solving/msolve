@@ -234,3 +234,19 @@ Reference: this branch's HEAD before changes (`~/nc-work/bil/ref_msolve`), t8 on
 - Not done: A.1 class tags, A.4 block-triangular split, B.5-B.7, C.8(d), C.9. The profile
   says the remaining time is in the zero-reduction rounds (LA) and hash insertion, which
   these ideas do not touch; they were not measured.
+
+### Results, second pass (linear algebra and zero rounds)
+
+All outputs byte-identical to `~/nc-work/bil/ref_msolve` (md5 of `-o`). Medians of 3 interleaved
+runs unless noted; `-l 44 --bilinear-block=K`; the machine was shared (load up to 28), so
+single digits are noise.
+
+| idea | outcome | numbers (before -> after) |
+|---|---|---|
+| GF(p) `-l 44`: 16x larger blocks of the probabilistic echelon (`NEOGB_PB_NBDIV`, default 16) | **kept** (7fea647a) | p4 n14 GF(p) t8 16.7 -> 13.2 s; t1 104-112 -> 52-71 s (one rep at t1 gave 52, two others 62-71); lag p4 n14 t8 30.8 -> 26.5 s; blin p3 n22 t8 40.7 -> 30.5 s; lag p3 n22 t1 99.6 -> 84.8-91.5 s (1 rep); p5 n14 GF(p) t8 (one run each) 308 -> 235 s, 11.95 -> 11.90 GB. Reason: a block costs zs dense reductions when it reduces to zero, plus one per new pivot, whatever its size. |
+| widen zero rounds: after a round of the same degree without new elements take all pairs (`NEOGB_BWIDEN=1`) | **kept as opt-in** (4448e75e), README | p4 n14 GF(p) 13.0 -> 10.6 s, memory +21% (1.71 -> 2.08 GB); GF(16) 13.3 -> 11.1 s, +21% memory; lag p4 n14 25.7 -> 22.0 s, +28%; blin p3 n22 unchanged. Not the default because of the memory. |
+| GF(16)/GF(256) zero-test blocks: 2/4/16/32/128/512 groups instead of 8 | dropped | 8 is the optimum (2: +18%, 4: +5%, 16: +2%, 32: +20%, 128: +120%, 512: +36%, noisy) |
+| hierarchical zero test (super block of 4/16/64 blocks tested whole first, `NEOGB_ZT_SUPER`) | dropped | 13.8/15.0/13.3 s against 14.2 s, within noise (<3%) |
+| E.13/E.14 kernel work | not done | no profiler: perf is missing, valgrind rejects the AVX512 build (`-march=native`); the zero rounds of GF(16) are no longer LA bound after widening (select+symbolic 2.7 s of 10.4 s) |
+| E.15 lazy reducer rows (p3 n26 23 GB) | not done | too large for this pass |
+| A.1/A.4/B.5-B.7 | not done | profile: reducer search/symbolic prep is 11-18% (p4 n14), hash insertion dominates select, below the 10% reducer-search trigger |

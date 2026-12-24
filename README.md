@@ -301,6 +301,11 @@ ideal of the basis has `D` standard monomials, with `--hilbert-dim=D`, if
 `D` by a first run, which costs about as much as the whole computation, so it
 pays only if the second run is much cheaper than the first.
 
+With the environment variable `NEOGB_BWIDEN=1` a round after a round of the
+same degree without new elements takes all pairs of the degree, not only the
+next ones of highest degree in the first block: the rounds that reduce to
+zero are fewer and larger (p4 n14: 13.0 s to 10.6 s, 1.7 GB to 2.1 GB).
+
 # Solving over the real numbers
 
 When the input polynomial system has rational coefficients and when 

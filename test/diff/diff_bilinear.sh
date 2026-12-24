@@ -81,6 +81,18 @@ for file in bilin-lag-n10-p65521 bilin-blin-n10-gf16 bilin-lag-n10-gf256 bilin-b
             fi
         done
     done
+    # NEOGB_BWIDEN: all pairs of a degree after a round without new elements
+    for l in 2 44; do
+        NEOGB_BWIDEN=1 NEOGB_ZT_MIN_ROWS=1 $(pwd)/msolve -g 2 -t 2 -l $l \
+            --bilinear-block=3 -f input_files/$file.ms -o test/diff/$file.res
+        if [ $? -gt 0 ]; then
+            print_exit 13
+        fi
+        diff test/diff/$file.res test/diff/$file.ref
+        if [ $? -gt 0 ]; then
+            print_exit 14
+        fi
+    done
     rm test/diff/$file.res test/diff/$file.log test/diff/$file.ref
 done
 

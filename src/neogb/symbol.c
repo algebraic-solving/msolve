@@ -455,6 +455,20 @@ static void select_least_pairs(
     }
 }
 
+/* NEOGB_BWIDEN=1: after a round of a degree without new elements the next
+ * round takes all pairs of the degree (not only those of the next least
+ * degree in the other variables); fewer, larger matrices of the zero rounds,
+ * about 20% more memory */
+static inline int bilin_widen(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("NEOGB_BWIDEN");
+        v = e != NULL ? atoi(e) : 0;
+    }
+    return v;
+}
+
 /* selection of spairs, at the moment only selection
 by minial degree of the spairs is supported
 
@@ -520,7 +534,8 @@ static int32_t select_spairs_by_minimal_degree(
      * of least degree in the other variables, i.e. of highest degree in
      * the first block, are selected; the other ones stay in the pair set
      * and are often removed by the elements of this matrix */
-    if (neogb_bilin_block > 0 && j > 1 && md->glcm == NULL) {
+    if (neogb_bilin_block > 0 && j > 1 && md->glcm == NULL
+            && !(bilin_widen() && md->np == 0 && md->current_deg == mdeg)) {
         const len_t bk = (len_t)neogb_bilin_block < evl - 1
             ? (len_t)neogb_bilin_block : evl - 1;
         int32_t best = -1;

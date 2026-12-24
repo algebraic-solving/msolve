@@ -66,16 +66,20 @@ for file in bilin-lag-n10-p65521 bilin-blin-n10-gf16 bilin-lag-n10-gf256 bilin-b
     if [ $? -gt 0 ]; then
         print_exit 10
     fi
+    # NEOGB_PB_NBDIV: blocks of the probabilistic linear algebra over GF(p)
     for t in 2 4; do
-        NEOGB_ZT_MIN_ROWS=1 $(pwd)/msolve -g 2 -t $t -l 44 --bilinear-block=3 \
-            -f input_files/$file.ms -o test/diff/$file.res
-        if [ $? -gt 0 ]; then
-            print_exit 11
-        fi
-        diff test/diff/$file.res test/diff/$file.ref
-        if [ $? -gt 0 ]; then
-            print_exit 12
-        fi
+        for dv in 1 16; do
+            NEOGB_PB_NBDIV=$dv NEOGB_ZT_MIN_ROWS=1 $(pwd)/msolve -g 2 -t $t \
+                -l 44 --bilinear-block=3 \
+                -f input_files/$file.ms -o test/diff/$file.res
+            if [ $? -gt 0 ]; then
+                print_exit 11
+            fi
+            diff test/diff/$file.res test/diff/$file.ref
+            if [ $? -gt 0 ]; then
+                print_exit 12
+            fi
+        done
     done
     rm test/diff/$file.res test/diff/$file.log test/diff/$file.ref
 done

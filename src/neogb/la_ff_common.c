@@ -1550,7 +1550,23 @@ static void LA_FF(probabilistic_sparse_reduced_echelon_form)(
         }
     }
     /* compute rows per block */
-    const len_t nb  = (len_t)(floor(sqrt(nrl/3)))+1;
+    /* A block costs zs reductions of a dense row if all its rows reduce to
+     * zero, and one more for each new pivot, whatever the size of the
+     * block. Thus the blocks of the zero rounds of bilinear systems are
+     * 16 times larger than sqrt(nrl/3) rows would give, but there are
+     * at least 2 per thread; NEOGB_PB_NBDIV sets the factor (1: the
+     * former number of blocks). */
+    len_t nb  = (len_t)(floor(sqrt(nrl/3)))+1;
+    {
+        double dv = 16.0;
+        const char *e = getenv("NEOGB_PB_NBDIV");
+        if (e && atof(e) >= 1.0) {
+            dv = atof(e);
+        }
+        const len_t n2 = (len_t)((double)nb / dv);
+        const len_t mn = 2 * (len_t)st->nthrds;
+        nb = n2 < mn ? (nb < mn ? nb : mn) : n2;
+    }
     const len_t rem = (nrl % nb == 0) ? 0 : 1;
     const len_t rpb = (nrl / nb) + rem;
 

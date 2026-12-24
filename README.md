@@ -279,7 +279,11 @@ computed again with `2` if the proof fails, so the result is exact (faster
 where many rows reduce to zero, else up to several times slower; as `2` over
 the rationals), `46` as `44`, where with one thread the combinations are
 formed in blocks of rows that grow while they give no new pivots
-(probabilistic).
+(probabilistic). In `44`, `45` and `46` the rows to be reduced are tested in
+blocks; the number of blocks is sqrt(rows/3)/16 (at least two per thread):
+a block costs the same number of dense row reductions whether it has many or few
+rows (plus one per new pivot), so large blocks make the rounds that reduce to
+zero cheap. `NEOGB_PB_NBDIV=f` sets the factor 16 (1: sqrt(rows/3) blocks).
 
 ## Bilinear systems
 

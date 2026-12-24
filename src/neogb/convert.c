@@ -403,21 +403,38 @@ static int sort_columns_by_wide_keys(
         hi_t *hcm,
         const len_t n,
         ht_t *sht,
-        const int split
+        const int split,
+        const int32_t nthrds
         )
 {
     len_t i, j, t;
     const len_t evl = sht->evl;
     exp_t orx[evl];
     exp_t mxd = 0;
+    /* many columns: the scan, the keys and the radix sort run in parallel */
+    const int par = nthrds > 1 && n >= 16384;
     memset(orx, 0, (unsigned long)evl * sizeof(exp_t));
-    for (i = 0; i < n; ++i) {
-        const exp_t * const e = sht->ev[hcm[i]];
+#pragma omp parallel num_threads(nthrds) private(i, j) if (par)
+    {
+        exp_t lor[evl];
+        exp_t lmx = 0;
+        memset(lor, 0, (unsigned long)evl * sizeof(exp_t));
+#pragma omp for nowait schedule(static)
+        for (i = 0; i < n; ++i) {
+            const exp_t * const e = sht->ev[hcm[i]];
 #pragma omp simd
-        for (j = 0; j < evl; ++j) {
-            orx[j] |= e[j];
+            for (j = 0; j < evl; ++j) {
+                lor[j] |= e[j];
+            }
+            lmx = e[0] > lmx ? e[0] : lmx;
         }
-        mxd = e[0] > mxd ? e[0] : mxd;
+#pragma omp critical
+        {
+            for (j = 0; j < evl; ++j) {
+                orx[j] |= lor[j];
+            }
+            mxd = lmx > mxd ? lmx : mxd;
+        }
     }
     /* the bits of the fields: the largest exponent and the or of the
      * exponents need the same number of bits */
@@ -467,6 +484,7 @@ static int sort_columns_by_wide_keys(
     const len_t sz = nw + 1;
     uint64_t *k = (uint64_t *)malloc((unsigned long)n * sz * sizeof(uint64_t));
     uint64_t *u = (uint64_t *)malloc((unsigned long)n * sz * sizeof(uint64_t));
+#pragma omp parallel for num_threads(nthrds) private(j, t) schedule(static) if (par)
     for (i = 0; i < n; ++i) {
         const exp_t * const e = sht->ev[hcm[i]];
         uint64_t * const r    = k + (unsigned long)i * sz;
@@ -483,12 +501,62 @@ static int sort_columns_by_wide_keys(
         r[nw] = hcm[i];
     }
     /* LSD radix sort, the least significant word and digit first */
-    const unsigned db = n >= 4096 ? 16 : 8;
+    const unsigned db = par ? (n >= 262144 ? 16 : 11) : (n >= 4096 ? 16 : 8);
     const uint64_t dm = ((uint64_t)1 << db) - 1;
     len_t *cnt = (len_t *)malloc(((unsigned long)1 << db) * sizeof(len_t) + sizeof(len_t));
+    /* the histograms of the threads of the parallel passes */
+    len_t *hist = par ? (len_t *)malloc((unsigned long)nthrds
+            * ((unsigned long)1 << db) * sizeof(len_t)) : NULL;
+    const unsigned long dsz = (unsigned long)1 << db;
     for (t = nw; t-- > 0; ) {
         unsigned sb;
         for (sb = 64 - used[t]; sb < 64; sb += db) {
+            if (par) {
+                int same = 0;
+                const uint64_t * const kk = k;
+                uint64_t * const uu       = u;
+#pragma omp parallel num_threads(nthrds) shared(same)
+                {
+                    const len_t nt  = (len_t)omp_get_num_threads();
+                    const len_t tid = (len_t)omp_get_thread_num();
+                    const len_t lo  = (len_t)((uint64_t)n * tid / nt);
+                    const len_t hi  = (len_t)((uint64_t)n * (tid + 1) / nt);
+                    len_t *h = hist + (unsigned long)tid * dsz;
+                    memset(h, 0, dsz * sizeof(len_t));
+                    for (len_t a = lo; a < hi; ++a) {
+                        h[(kk[(unsigned long)a * sz + t] >> sb) & dm]++;
+                    }
+#pragma omp barrier
+#pragma omp single
+                    {
+                        len_t run = 0;
+                        for (uint64_t d = 0; d <= dm; ++d) {
+                            len_t tot = 0;
+                            for (len_t q = 0; q < nt; ++q) {
+                                len_t * const hq = hist + (unsigned long)q * dsz;
+                                const len_t c = hq[d];
+                                hq[d] = run + tot;
+                                tot  += c;
+                            }
+                            same |= tot == n;
+                            run += tot;
+                        }
+                    }
+                    if (!same) {
+                        for (len_t a = lo; a < hi; ++a) {
+                            const uint64_t * const r = kk + (unsigned long)a * sz;
+                            memcpy(uu + (unsigned long)h[(r[t] >> sb) & dm]++ * sz,
+                                    r, (unsigned long)sz * sizeof(uint64_t));
+                        }
+                    }
+                }
+                if (!same) {
+                    uint64_t *x = k;
+                    k = u;
+                    u = x;
+                }
+                continue;
+            }
             memset(cnt, 0, (((unsigned long)1 << db) + 1) * sizeof(len_t));
             for (i = 0; i < n; ++i) {
                 cnt[((k[(unsigned long)i * sz + t] >> sb) & dm) + 1]++;
@@ -517,6 +585,7 @@ static int sort_columns_by_wide_keys(
         }
     }
     free(cnt);
+    free(hist);
     for (i = 0; i < n; ++i) {
         hcm[i] = (hi_t)k[(unsigned long)i * sz + nw];
     }
@@ -534,12 +603,11 @@ static void sort_columns(
 {
     len_t i;
 
-    if (sht->ebl == 0 && sht->mo == 0 && !sht->boolean && n >= 128
-            && (nthrds == 1 || n < 8192)) {
-        if (sort_columns_by_wide_keys(hcm, n, sht, 1) == 0) {
+    if (sht->ebl == 0 && sht->mo == 0 && !sht->boolean && n >= 128) {
+        if (sort_columns_by_wide_keys(hcm, n, sht, 1, nthrds) == 0) {
             return;
         }
-        if (n >= 4096) {
+        if (n >= 4096 && (nthrds == 1 || n < 8192)) {
             sort_columns_by_keys(hcm, n, sht, 1, hcm_cmp);
             return;
         }

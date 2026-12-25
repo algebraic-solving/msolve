@@ -58,6 +58,7 @@ checkdiff       = \
 			  test/diff/diff_cyclic7-qq-truncate.sh \
 			  test/diff/diff_katsura4-zz.sh \
 			  test/diff/diff_bilinear.sh \
+			  test/diff/diff_parallel-output.sh \
 			  test/diff/diff_quadrics3-zz.sh \
 			  test/diff/diff_binomial7-zz.sh \
 			  test/diff/diff_cyclic5-zz.sh \

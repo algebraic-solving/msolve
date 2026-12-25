@@ -386,11 +386,23 @@ typedef struct {
     size_t sz;
 } obuf_t;
 
+/* without a file (f == NULL) the buffer grows instead of being written */
+static void ob_grow(
+        obuf_t *o,
+        const size_t len
+        )
+{
+    while (o->n + len > o->sz) {
+        o->sz = 2 * o->sz;
+    }
+    o->b = (char *)realloc(o->b, o->sz);
+}
+
 static inline void ob_flush(
         obuf_t *o
         )
 {
-    if (o->n > 0) {
+    if (o->n > 0 && o->f != NULL) {
         fwrite(o->b, 1, o->n, o->f);
         o->n = 0;
     }
@@ -403,10 +415,14 @@ static inline void ob_put(
         )
 {
     if (o->n + len > o->sz) {
-        ob_flush(o);
-        if (len > o->sz) {
-            fwrite(s, 1, len, o->f);
-            return;
+        if (o->f == NULL) {
+            ob_grow(o, len);
+        } else {
+            ob_flush(o);
+            if (len > o->sz) {
+                fwrite(s, 1, len, o->f);
+                return;
+            }
         }
     }
     memcpy(o->b + o->n, s, len);
@@ -419,7 +435,11 @@ static inline void ob_char(
         )
 {
     if (o->n == o->sz) {
-        ob_flush(o);
+        if (o->f == NULL) {
+            ob_grow(o, 1);
+        } else {
+            ob_flush(o);
+        }
     }
     o->b[o->n++] = c;
 }
@@ -474,6 +494,71 @@ static inline void ob_hex(
     t[--i] = 'x';
     t[--i] = '0';
     ob_put(o, t + i, (size_t)(18 - i));
+}
+
+/* formats the polynomials from,...,to-1 of a basis over a prime field
+ * into o as print_msolve_polynomials_ff() does, last is the end of the
+ * printed range */
+static void print_polys_ff_buf(
+        obuf_t *o,
+        const bi_t from,
+        const bi_t to,
+        const bi_t last,
+        const bs_t * const bs,
+        const ht_t * const ht,
+        const md_t *st,
+        const int *evi,
+        char * const *vp,
+        const size_t *vl,
+        const int hex
+        )
+{
+    const len_t nv = ht->nv;
+    for (bi_t i = from; i < to; ++i) {
+        const len_t idx = bs->lmps[i];
+        if (bs->hm[idx] == NULL) {
+            ob_char(o, '0');
+        } else {
+            const hm_t *hm  = bs->hm[idx]+OFFSET;
+            const len_t len = bs->hm[idx][LENGTH];
+            const len_t ci  = bs->hm[idx][COEFFS];
+            for (len_t j = 0; j < len; ++j) {
+                if (j > 0) {
+                    ob_char(o, '+');
+                }
+                switch (st->ff_bits) {
+                case 8:
+                    if (hex) {
+                        ob_hex(o, bs->cf_8[ci][j]);
+                    } else {
+                        ob_u64(o, bs->cf_8[ci][j]);
+                    }
+                    break;
+                case 16:
+                    ob_u64(o, bs->cf_16[ci][j]);
+                    break;
+                case 32:
+                    ob_u64(o, bs->cf_32[ci][j]);
+                    break;
+                case 64:
+                    ob_u64(o, bs->cf_64[ci][j]);
+                    break;
+                }
+                const exp_t * const e = ht->ev[hm[j]];
+                for (len_t k = 0; k < nv; ++k) {
+                    if (e[evi[k]] > 0) {
+                        ob_put(o, vp[k], vl[k]);
+                        ob_u64(o, e[evi[k]]);
+                    }
+                }
+            }
+        }
+        if (i < last-1) {
+            ob_put(o, ",\n", 2);
+        } else {
+            ob_put(o, "]:\n", 3);
+        }
+    }
 }
 
 static void print_msolve_polynomials_ff(
@@ -640,7 +725,91 @@ static void print_msolve_polynomials_ff(
         fflush(file);
         obuf_t ob = {file, (char *)malloc(1 << 16), 0, 1 << 16};
         ob_char(&ob, '[');
+        /* large bases over prime fields are formatted by several threads
+         * into buffers, in waves of polynomials, the buffers are written
+         * in order */
+        uint64_t nterms = 0;
         for (i = from; i < to; ++i) {
+            idx = bs->lmps[i];
+            nterms += bs->hm[idx] != NULL ? bs->hm[idx][LENGTH] : 0;
+        }
+        const int nth = st->nthrds;
+        /* terms per buffer, from four buffers on the formatting is done
+         * in parallel; MSOLVE_OUT_CHUNK sets it (for tests) */
+        uint64_t tpc = 1u << 18;
+        {
+            const char *e = getenv("MSOLVE_OUT_CHUNK");
+            if (e != NULL && atol(e) > 0) {
+                tpc = (uint64_t)atol(e);
+            }
+        }
+        const int par = nth > 1 && st->ff_bits != 0 && nterms >= 4 * tpc;
+        if (par) {
+            len_t *cs = (len_t *)malloc(((uint64_t)(to - from) + 2) * sizeof(len_t));
+            len_t nc  = 0;
+            uint64_t acc = 0;
+            cs[nc++] = from;
+            for (i = from; i < to; ++i) {
+                idx = bs->lmps[i];
+                acc += bs->hm[idx] != NULL ? bs->hm[idx][LENGTH] : 1;
+                if (acc >= tpc && i + 1 < to) {
+                    cs[nc++] = i + 1;
+                    acc = 0;
+                }
+            }
+            cs[nc] = to;
+            /* two sets of buffers: one wave is written while the next one
+             * is formatted */
+            obuf_t *wb = (obuf_t *)malloc(2 * (uint64_t)nth * sizeof(obuf_t));
+            for (int t = 0; t < 2 * nth; ++t) {
+                wb[t].f  = NULL;
+                wb[t].sz = 1 << 20;
+                wb[t].b  = (char *)malloc(wb[t].sz);
+                wb[t].n  = 0;
+            }
+            ob_flush(&ob);
+            const len_t nw = (nc + (len_t)nth - 1) / (len_t)nth;
+#pragma omp parallel num_threads(nth)
+            {
+                for (len_t w = 0; w <= nw; ++w) {
+                    if (w > 0) {
+                        /* write the previous wave */
+#pragma omp single nowait
+                        {
+                            const len_t p0 = (w - 1) * (len_t)nth;
+                            const len_t pe = p0 + (len_t)nth < nc ? p0 + (len_t)nth : nc;
+                            obuf_t *pb = wb + ((w - 1) % 2) * nth;
+                            for (len_t c = p0; c < pe; ++c) {
+                                fwrite(pb[c-p0].b, 1, pb[c-p0].n, file);
+                            }
+                        }
+                    }
+                    if (w < nw) {
+                        const len_t c0 = w * (len_t)nth;
+                        const len_t ce = c0 + (len_t)nth < nc ? c0 + (len_t)nth : nc;
+                        obuf_t *cb = wb + (w % 2) * nth;
+#pragma omp for schedule(dynamic, 1)
+                        for (len_t c = c0; c < ce; ++c) {
+                            /* a copy on the stack of the thread, the
+                             * buffers share cache lines */
+                            obuf_t o = cb[c - c0];
+                            o.n = 0;
+                            print_polys_ff_buf(&o, cs[c], cs[c+1], to, bs, ht,
+                                    st, evi, vp, vl, hex);
+                            cb[c - c0] = o;
+                        }
+                    } else {
+#pragma omp barrier
+                    }
+                }
+            }
+            for (int t = 0; t < 2 * nth; ++t) {
+                free(wb[t].b);
+            }
+            free(wb);
+            free(cs);
+        }
+        for (i = par ? to : from; i < to; ++i) {
             idx = bs->lmps[i];
             if (bs->hm[idx] == NULL) {
                 ob_char(&ob, '0');

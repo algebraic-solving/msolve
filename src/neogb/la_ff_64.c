@@ -91,10 +91,10 @@ static inline int64_t ff64_redc(
         const ff64_t * const f
         )
 {
-    const unsigned __int128 t = (unsigned __int128)a * b;
-    const uint64_t m = (uint64_t)t * f->pi;
-    return (int64_t)((uint64_t)(t >> 64)
-            - (uint64_t)(((unsigned __int128)m * f->p) >> 64));
+    uint64_t tl;
+    const uint64_t th = u64_mul_wide(&tl, a, b);
+    const uint64_t m  = tl * f->pi;
+    return (int64_t)(th - u64_mul_hi(m, f->p));
 }
 
 /* returns a*2^64 mod p for a < p, the multiplier for ff64_mul() and
@@ -142,10 +142,13 @@ static inline uint64_t ff64_mont52(
         )
 {
     const uint64_t mask = ((uint64_t)1 << 52) - 1;
-    const unsigned __int128 t = (unsigned __int128)a * f->r104;
-    const uint64_t m  = ((uint64_t)t * f->pi) & mask;
-    const int64_t r   = (int64_t)((uint64_t)(t >> 52)
-            - (uint64_t)(((unsigned __int128)m * f->p) >> 52));
+    uint64_t tl, ul;
+    const uint64_t th = u64_mul_wide(&tl, a, f->r104);
+    const uint64_t m  = (tl * f->pi) & mask;
+    const uint64_t uh = u64_mul_wide(&ul, m, f->p);
+    /* the low words of t >> 52 and m * p >> 52 */
+    const int64_t r   = (int64_t)(((th << 12) | (tl >> 52))
+            - ((uh << 12) | (ul >> 52)));
     return (uint64_t)(r + ((r >> 63) & (int64_t)f->p));
 }
 

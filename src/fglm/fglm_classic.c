@@ -786,19 +786,21 @@ static void fglmc_rel_flush(fglmc_lu_t *E, fglmc_rel_t *R, CF_t *coeffs){
   for(slong m1 = r; m1 > 0;){
     const slong m0 = (m1 > FGLMC_NB) ? m1 - FGLMC_NB : 0;
     for(slong i = 0; i < K; i++){
-      /* inside the panel: delayed reduction of a[m0..m) */
-      mp_limb_t *a = R->A + (uint64_t)i * D;
+      /* inside the panel: delayed reduction of t = a[m0..m1) on 64 bits */
+      const mp_limb_t *a = R->A + (uint64_t)i * D;
       mp_limb_t *x = R->X + (uint64_t)i * D;
+      uint64_t *t = E->tmp;
+      for(slong k = m0; k < m1; k++) t[k - m0] = a[k];
       uint32_t nd = 0;
       for(slong m = m1 - 1; m >= m0; m--){
-        const mp_limb_t xm = (mp_limb_t)((a[m] % p) * E->dinv[m] % p);
+        const mp_limb_t xm = (mp_limb_t)((t[m - m0] % p) * E->dinv[m] % p);
         x[m] = xm;
         if(!xm) continue;
         const fglmc_fac_t nx = (fglmc_fac_t)(p - xm);
         const CF_t *Lm = E->L + (uint64_t)m * D;
-        for(slong k = m0; k < m; k++) a[k] += (uint64_t)nx * Lm[k];
+        for(slong k = m0; k < m; k++) t[k - m0] += (uint64_t)nx * Lm[k];
         if(++nd == nf){
-          for(slong k = m0; k < m; k++) a[k] -= Mred & -(a[k] >> 63);
+          for(slong k = m0; k < m; k++) t[k - m0] -= Mred & -(t[k - m0] >> 63);
           nd = 0;
         }
       }

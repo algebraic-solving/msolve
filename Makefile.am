@@ -19,6 +19,7 @@ check_PROGRAMS  = \
 			  fglm_build_matrixn_nonradical-radicalshape-31 \
 			  line_endings_support \
 			  hensel_lifting \
+			  crt_tree \
 			  julia_param \
 			  julia_zz
 
@@ -166,6 +167,7 @@ fglm_build_matrixn_nonradical_shape_31_SOURCES = test/fglm/build_matrixn_nonradi
 fglm_build_matrixn_nonradical_radicalshape_31_SOURCES = test/fglm/build_matrixn_nonradical-radicalshape-31.c
 line_endings_support_SOURCES = test/msolve/line_endings_support.c
 hensel_lifting_SOURCES = test/msolve/hensel_lifting.c
+crt_tree_SOURCES = test/crt/crt_tree.c
 julia_param_SOURCES = test/msolve/julia_param.c
 julia_zz_SOURCES = test/msolve/julia_zz.c
 

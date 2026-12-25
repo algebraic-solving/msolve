@@ -179,6 +179,41 @@ AS_IF([test "x$msolve_cv_flint_fft_small" = xyes], [
       [Define if FLINT fft_small is usable with the compiler target])
 ])
 
+# Transformed operands of fft_small (FLINT 3.7 or later): the Chinese
+# remaindering of src/crt/crt_tree.c computes the transforms of the
+# products of primes once and shares them among all the coefficients.
+AS_IF([test "x$msolve_cv_flint_fft_small" = xyes], [
+  AC_CACHE_CHECK([whether FLINT fft_small has transformed operands],
+      [msolve_cv_flint_fft_small_op], [
+    AC_LINK_IFELSE([AC_LANG_PROGRAM([[
+#include <flint/flint.h>
+#include <flint/fft_small.h>
+]], [[
+    fft_small_plan_t P;
+    fft_small_op_t X, Y;
+    ulong a[1] = {1}, z[3];
+    if (!fft_small_plan_init_mpn(P, get_default_mpn_ctx(), 1, 1, 2, 0))
+        return 1;
+    ulong sz = fft_small_op_sizeof_data(P);
+    fft_small_op_init(X, P);
+    fft_small_op_init_borrowed(Y, P, X->data);
+    fft_small_fft_mpn(X, a, 1, P);
+    fft_small_op_mul(X, X, X, P);
+    fft_small_op_addmul(X, X, X, P);
+    fft_small_ifft(X, P);
+    fft_small_export_mpn(z, 3, X, P);
+    fft_small_op_clear(Y);
+    fft_small_op_clear(X);
+    fft_small_plan_clear(P);
+    return sz == 0;
+    ]])], [msolve_cv_flint_fft_small_op=yes], [msolve_cv_flint_fft_small_op=no])
+  ])
+  AS_IF([test "x$msolve_cv_flint_fft_small_op" = xyes], [
+    AC_DEFINE([HAVE_FLINT_FFT_SMALL_OP], [1],
+        [Define if FLINT fft_small provides transformed operands])
+  ])
+])
+
 # Checks for library functions.
 AC_CHECK_FUNCS([floor getdelim gettimeofday memmove memset malloc realloc pow sqrt strchr strstr strtol])
 

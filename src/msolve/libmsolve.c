@@ -42,6 +42,7 @@ uint32_t next_prime(uint32_t n);
 #include "primes.c"
 #include "../crt/mpz_CRT_ui.c"
 #include "../crt/mpq_reconstruct.c"
+#include "../crt/crt_tree.c"
 #include "../usolve/data_usolve.c"
 #include "../usolve/libusolve.h"
 #include "../neogb/libneogb.h"

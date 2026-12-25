@@ -32,6 +32,8 @@ EXTRA_DIST	=	  msolve-data.h \
 								../crt/ulong_extras.h \
 								../crt/mpq_reconstruct.c \
 								../crt/mpz_CRT_ui.c \
+								../crt/crt_tree.h \
+								../crt/crt_tree.c \
 								../upolmat/nmod_mat_extra.h \
 								../upolmat/nmod_mat_poly_arith.c \
 								../upolmat/nmod_mat_poly_mbasis.c \

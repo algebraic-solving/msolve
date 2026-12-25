@@ -866,6 +866,9 @@ static inline __m256i LA_FF(load_cfs_4)(
 
 /* number of rows reduced together in LA_FF(interreduce_dense_matrix) */
 #define LA_NRB 2
+#ifndef LA_NRP
+#define LA_NRP 4
+#endif
 
 /* Reduces the nr <= LA_NRB dense rows rows[0],...,rows[nr-1], whose pivots
  * are in the columns rc[0],...,rc[nr-1], by the nb pivots
@@ -1010,6 +1013,248 @@ static void LA_FF(reduce_dense_rows_by_dense_block)(
     }
 }
 
+
+/* As LA_FF(reduce_dense_rows_by_dense_block), but on packed rows: the row
+ * of the pivot with index i (among the n pivots, in the order of their
+ * columns) is stored as its lead coefficient, then its entries in the
+ * columns of the pivots i+1,...,n-1, then its entries in the non-pivot
+ * columns right of its lead, the first of which is the st[i]-th non-pivot
+ * column. The pivots of a block are zero in the pivot columns of each
+ * other and of the pivots right of the block, so a pivot only changes the
+ * non-pivot columns of a row, and the entries of a row in the pivot
+ * columns of a block are the multipliers. The entries of the rows in the
+ * pivot columns of the block are not changed, they are not read anymore.
+ * dr is a buffer for LA_NRB*nnp entries. */
+static void LA_FF(reduce_packed_rows_by_dense_block)(
+        LA_CF_T **rows,
+        const len_t * const ri,
+        len_t nr,
+        const len_t b0,
+        const len_t b1,
+        LA_CF_T * const * const prow,
+        const len_t * const st,
+        const len_t n,
+        const len_t nnp,
+        const uint64_t fc,
+        int64_t *dr
+        )
+{
+    len_t i, j, r;
+    LA_CF_T *rp[LA_NRP];
+    LA_CF_T *rn[LA_NRP];
+    int64_t *drs[LA_NRP];
+
+    /* skip the rows which are zero in all pivot columns of the block */
+    len_t m = 0;
+    for (r = 0; r < nr; ++r) {
+        LA_CF_T * const row = rows[r] - ri[r];
+        for (i = b0; i < b1; ++i) {
+            if (row[i] != 0) {
+                break;
+            }
+        }
+        if (i < b1) {
+            rp[m]   = row;
+            rn[m]   = rows[r] + n - ri[r] - st[ri[r]];
+            drs[m]  = dr + (uint64_t)m * nnp;
+            m++;
+        }
+    }
+    if (m == 0) {
+        return;
+    }
+    nr = m;
+    const len_t fb      = st[b0];
+    const int64_t mod2  = (int64_t)fc * fc;
+    const uint64_t bm   = barrett_multiplier(fc);
+
+    for (r = 0; r < nr; ++r) {
+        for (j = fb; j < nnp; ++j) {
+            drs[r][j] = (int64_t)rn[r][j];
+        }
+    }
+    for (r = nr; r < LA_NRP; ++r) {
+        drs[r]  = dr + (uint64_t)r * nnp;
+    }
+#if defined HAVE_AVX512_F
+    const __m512i zerov = _mm512_setzero_si512();
+    const __m512i mod2v = _mm512_set1_epi64(mod2);
+#elif defined HAVE_AVX2
+    const __m256i zerov = _mm256_setzero_si256();
+    const __m256i mod2v = _mm256_set1_epi64x(mod2);
+#elif defined __aarch64__
+    const int64x2_t mod2v = vdupq_n_s64(mod2);
+#endif
+    /* the columns are handled in tiles, so that the parts of the rows of a
+     * tile stay in the first level cache while all pivots of the block are
+     * applied to them */
+    const len_t tw = 512;
+    len_t j0;
+    for (j0 = fb; j0 < nnp; j0 += tw) {
+    const len_t je = j0 + tw < nnp ? j0 + tw : nnp;
+    for (i = b0; i < b1; ++i) {
+        if (st[i] >= je) {
+            break;
+        }
+        int64_t mul[LA_NRP] = {0};
+        int64_t nz = 0;
+        for (r = 0; r < nr; ++r) {
+            mul[r]  = (int64_t)rp[r][i];
+            nz      |= mul[r];
+        }
+        if (nz == 0) {
+            continue;
+        }
+        const LA_CF_T * const piv = prow[i] + n - i - st[i];
+        j = st[i] > j0 ? st[i] : j0;
+        if (sizeof(LA_CF_T) <= 2) {
+            /* the products are below 2^32 and at most n < 2^31 of them
+             * are added to an entry below fc, so the sums of the
+             * negated products need no reduction */
+            int64_t ng[LA_NRP];
+            for (r = 0; r < LA_NRP; ++r) {
+                ng[r] = mul[r] != 0 ? (int64_t)fc - mul[r] : 0;
+            }
+#if defined HAVE_AVX512_F
+            __m512i ngv[LA_NRP];
+            for (r = 0; r < LA_NRP; ++r) {
+                ngv[r] = _mm512_set1_epi64(ng[r]);
+            }
+            for (; j + 8 <= je; j += 8) {
+                const __m512i cfv = LA_FF(load_cfs_8)(piv+j);
+                for (r = 0; r < LA_NRP; ++r) {
+                    _mm512_storeu_si512((void *)(drs[r]+j), _mm512_add_epi64(
+                                _mm512_loadu_si512((void *)(drs[r]+j)),
+                                _mm512_mul_epu32(ngv[r], cfv)));
+                }
+            }
+#elif defined HAVE_AVX2
+            __m256i ngv[LA_NRP];
+            for (r = 0; r < LA_NRP; ++r) {
+                ngv[r] = _mm256_set1_epi64x(ng[r]);
+            }
+            for (; j + 4 <= je; j += 4) {
+                const __m256i cfv = LA_FF(load_cfs_4)(piv+j);
+                for (r = 0; r < LA_NRP; ++r) {
+                    _mm256_storeu_si256((__m256i *)(drs[r]+j), _mm256_add_epi64(
+                                _mm256_loadu_si256((__m256i *)(drs[r]+j)),
+                                _mm256_mul_epu32(ngv[r], cfv)));
+                }
+            }
+#endif
+            for (; j < je; ++j) {
+                for (r = 0; r < LA_NRP; ++r) {
+                    drs[r][j] += ng[r] * piv[j];
+                }
+            }
+            continue;
+        }
+#if defined HAVE_AVX512_F
+        __m512i mulv[LA_NRP];
+        for (r = 0; r < LA_NRP; ++r) {
+            mulv[r] = _mm512_set1_epi64(mul[r]);
+        }
+        for (; j + 8 <= je; j += 8) {
+            const __m512i cfv = LA_FF(load_cfs_8)(piv+j);
+            for (r = 0; r < LA_NRP; ++r) {
+                __m512i resv  = _mm512_sub_epi64(
+                        _mm512_loadu_si512((void *)(drs[r]+j)),
+                        _mm512_mul_epu32(mulv[r], cfv));
+                const __mmask8 cmpv = _mm512_cmpgt_epi64_mask(zerov, resv);
+                resv  = _mm512_mask_add_epi64(resv, cmpv, resv, mod2v);
+                _mm512_storeu_si512((void *)(drs[r]+j), resv);
+            }
+        }
+#elif defined HAVE_AVX2
+        __m256i mulv[LA_NRP];
+        for (r = 0; r < LA_NRP; ++r) {
+            mulv[r] = _mm256_set1_epi64x(mul[r]);
+        }
+        for (; j + 4 <= je; j += 4) {
+            const __m256i cfv = LA_FF(load_cfs_4)(piv+j);
+            for (r = 0; r < LA_NRP; ++r) {
+                __m256i resv  = _mm256_sub_epi64(
+                        _mm256_loadu_si256((__m256i *)(drs[r]+j)),
+                        _mm256_mul_epu32(mulv[r], cfv));
+                resv  = _mm256_add_epi64(resv, _mm256_and_si256(
+                            _mm256_cmpgt_epi64(zerov, resv), mod2v));
+                _mm256_storeu_si256((__m256i *)(drs[r]+j), resv);
+            }
+        }
+#elif defined __aarch64__
+        uint32x2_t mulv[LA_NRP];
+        for (r = 0; r < LA_NRP; ++r) {
+            mulv[r] = vdup_n_u32((uint32_t)mul[r]);
+        }
+        for (; j + 2 <= je; j += 2) {
+            const uint32x2_t cfv  = vcreate_u32(
+                    (uint64_t)piv[j] | ((uint64_t)piv[j+1] << 32));
+            for (r = 0; r < LA_NRP; ++r) {
+                int64x2_t resv  = vsubq_s64(vld1q_s64(drs[r]+j),
+                        vreinterpretq_s64_u64(vmull_u32(mulv[r], cfv)));
+                const int64x2_t mask = vreinterpretq_s64_u64(vcltzq_s64(resv));
+                resv  = vaddq_s64(resv, vandq_s64(mask, mod2v));
+                vst1q_s64(drs[r]+j, resv);
+            }
+        }
+#endif
+        for (; j < je; ++j) {
+            for (r = 0; r < LA_NRP; ++r) {
+                drs[r][j] -=  mul[r] * piv[j];
+                drs[r][j] +=  (drs[r][j] >> 63) & mod2;
+            }
+        }
+    }
+    }
+    for (r = 0; r < nr; ++r) {
+        for (j = fb; j < nnp; ++j) {
+            rn[r][j] = (LA_CF_T)barrett_reduce((uint64_t)drs[r][j], fc, bm);
+        }
+    }
+}
+
+/* packs (pack != 0) resp. unpacks the dense row d of the pivot with index
+ * i, see LA_FF(reduce_packed_rows_by_dense_block); pc are the n pivot
+ * columns, the row has ncr-pc[i] entries, buf is a buffer for them. The
+ * unpacked row is zero in the other pivot columns. */
+static void LA_FF(pack_dense_row)(
+        LA_CF_T *d,
+        const len_t i,
+        const len_t * const pc,
+        const len_t n,
+        const len_t ncr,
+        LA_CF_T *buf,
+        const int pack
+        )
+{
+    const len_t c   = pc[i];
+    const len_t len = ncr - c;
+    len_t j, l, p = i + 1;
+    LA_CF_T *np = buf + n - i;
+    if (pack) {
+        buf[0] = d[0];
+        for (j = 1; j < len; ++j) {
+            if (p < n && pc[p] == c + j) {
+                buf[p - i] = d[j];
+                p++;
+            } else {
+                *np++ = d[j];
+            }
+        }
+        memcpy(d, buf, (uint64_t)len * sizeof(LA_CF_T));
+    } else {
+        memcpy(buf, d, (uint64_t)len * sizeof(LA_CF_T));
+        l = 0;
+        for (j = 1; j < len; ++j) {
+            if (p < n && pc[p] == c + j) {
+                d[j] = 0;
+                p++;
+            } else {
+                d[j] = np[l++];
+            }
+        }
+    }
+}
 #endif /* LA_WIDE */
 
 /* Interreduces the dense rows dm[0],...,dm[ncr-1] (NULL if there is no
@@ -1037,8 +1282,60 @@ static LA_CF_T **LA_FF(interreduce_dense_matrix)(
         }
     }
     int64_t *dr = (int64_t *)malloc(
-            (uint64_t)ncr * LA_NRB * nthrds * sizeof(int64_t));
+            (uint64_t)ncr * (LA_NRB > LA_NRP ? LA_NRB : LA_NRP) * nthrds
+            * sizeof(int64_t));
 
+#ifndef LA_WIDE
+    /* the rows are packed, the reductions only touch the non-pivot
+     * columns, see LA_FF(reduce_packed_rows_by_dense_block) */
+    if (n > 1) {
+        const len_t nnp = ncr - n;
+        len_t *st = (len_t *)malloc((uint64_t)n * sizeof(len_t));
+        LA_CF_T **prow = (LA_CF_T **)malloc((uint64_t)n * sizeof(LA_CF_T *));
+        for (i = 0; i < n; ++i) {
+            st[i]   = pc[i] - i;
+            prow[i] = dm[pc[i]];
+        }
+#pragma omp parallel for num_threads(nthrds) private(t) schedule(dynamic, 16)
+        for (t = 0; t < (int64_t)n; ++t) {
+            LA_CF_T *buf = (LA_CF_T *)(dr + (uint64_t)omp_get_thread_num() * ncr * LA_NRP);
+            LA_FF(pack_dense_row)(prow[t], (len_t)t, pc, n, ncr, buf, 1);
+        }
+        len_t e = n;
+        while (e > 1) {
+            const len_t s = e > bs ? e - bs : 0;
+            for (t = (int64_t)e-2; t >= (int64_t)s; --t) {
+                const len_t ri = (len_t)t;
+                LA_FF(reduce_packed_rows_by_dense_block)(prow+t, &ri, 1,
+                        ri+1, e, prow, st, n, nnp, fc, dr);
+            }
+            const int64_t ng = ((int64_t)s + LA_NRP - 1) / LA_NRP;
+#pragma omp parallel for num_threads(nthrds) private(t) schedule(dynamic, 2)
+            for (t = 0; t < ng; ++t) {
+                int64_t *drl = dr + (uint64_t)omp_get_thread_num() * ncr * LA_NRP;
+                const len_t f = (len_t)t * LA_NRP;
+                const len_t l = f + LA_NRP < s ? LA_NRP : s - f;
+                len_t ri[LA_NRP];
+                for (len_t r = 0; r < l; ++r) {
+                    ri[r] = f + r;
+                }
+                LA_FF(reduce_packed_rows_by_dense_block)(prow+f, ri, l,
+                        s, e, prow, st, n, nnp, fc, drl);
+            }
+            e = s;
+        }
+#pragma omp parallel for num_threads(nthrds) private(t) schedule(dynamic, 16)
+        for (t = 0; t < (int64_t)n; ++t) {
+            LA_CF_T *buf = (LA_CF_T *)(dr + (uint64_t)omp_get_thread_num() * ncr * LA_NRP);
+            LA_FF(pack_dense_row)(prow[t], (len_t)t, pc, n, ncr, buf, 0);
+        }
+        free(prow);
+        free(st);
+        free(dr);
+        free(pc);
+        return dm;
+    }
+#endif
     len_t e = n;
     while (e > 1) {
         const len_t s = e > bs ? e - bs : 0;
@@ -1899,6 +2196,17 @@ static void LA_FF(exact_sparse_reduced_echelon_form)(
     /* very sparse rows are reduced via a heap of their nonzero columns,
      * see LA_FF(reduce_sparse_row_by_pivots) */
     const int final       = st->in_final_reduction_step;
+    /* in the final reduction step the basis elements are only reduced by
+     * the known pivots (kpivs holds them alone) before they become new
+     * pivots: the lead terms of the basis elements differ, the
+     * interreduction of the new pivots below reduces them by each other
+     * anyway. A row whose lead term became a pivot of another row in the
+     * meantime is reduced by all pivots. */
+    hm_t **kpv = NULL;
+    if (final && st->nf == 0 && st->trace_level != APPLY_TRACER) {
+        kpv = (hm_t **)calloc((uint64_t)ncols, sizeof(hm_t *));
+        memcpy(kpv, pivs, (uint64_t)ncols * sizeof(hm_t *));
+    }
     const int sparse_rows = st->nf == 0;
     uint64_t apl = 1; /* average length of the known pivots */
     if (sparse_rows && mat->nru > 0) {
@@ -2070,10 +2378,11 @@ static void LA_FF(exact_sparse_reduced_echelon_form)(
                 }
                 hm_t *prev      = npiv;
                 LA_CF_T *pcfs   = cfs;
+                hm_t * const * const rpv = kpv != NULL && first ? kpv : pivs;
                 if (sparse) {
                     npiv = mat->tr[i] = LA_FF(reduce_sparse_row_by_pivots)(
                             drl, mark + tn, heap + tn, rem + tn, prev + OFFSET,
-                            pcfs, prev[LENGTH], mat, pivs, i, mh, bi,
+                            pcfs, prev[LENGTH], mat, rpv, i, mh, bi,
                             st->trace_level == LEARN_TRACER, st);
                     /* the first time cfs belongs to tbr */
                     if (first) {
@@ -2081,7 +2390,7 @@ static void LA_FF(exact_sparse_reduced_echelon_form)(
                     }
                 } else {
                     npiv  = mat->tr[i] = LA_FF(reduce_dense_row_by_known_pivots_sparse)(
-                            drl, mat, bs, pivs, sc, i, mh, bi, st->trace_level == LEARN_TRACER, st);
+                            drl, mat, bs, rpv, sc, i, mh, bi, st->trace_level == LEARN_TRACER, st);
                 }
                 first = 0;
                 free(prev);
@@ -2134,6 +2443,7 @@ static void LA_FF(exact_sparse_reduced_echelon_form)(
         }
         free(drm);
     }
+    free(kpv);
 
     if (bad_prime == 1) {
         for (i = kpivs != NULL || kch != NULL || mat->rin ? ncl : 0; i < ncl+ncr; ++i) {

@@ -104,7 +104,8 @@ static inline void gf2x_load_row(
  * mat->cf_8[tmp_pos], NULL is returned if the remainder is zero. The
  * remainder is not normalized. Afterwards dr is zero. If semi is set, the
  * reduction stops at the first column without pivot, the lead term of
- * the remainder. */
+ * the remainder. If dnp is not NULL, dnp[i] may hold the pivot of column
+ * i as dense row from column i on, see add_dense_pivot_gf2x(). */
 static hm_t *reduce_dense_row_by_pivots_gf2x(
         uint8_t *dr,
         mat_t *mat,
@@ -114,6 +115,7 @@ static hm_t *reduce_dense_row_by_pivots_gf2x(
         const len_t mh,
         const len_t bi,
         const int semi,
+        uint8_t * const * const dnp,
         const gf2x_t * const t
         )
 {
@@ -138,8 +140,14 @@ static hm_t *reduce_dense_row_by_pivots_gf2x(
             continue;
         }
         /* pivots are monic, this also zeroes dr[i] */
-        gf2x_scatter_axpy(dr, piv + OFFSET, mcf[piv[COEFFS]],
-                piv[LENGTH], dr[i], t);
+        const uint8_t *d = dnp != NULL
+            ? __atomic_load_n(dnp + i, __ATOMIC_ACQUIRE) : NULL;
+        if (d != NULL) {
+            gf2x_mul_region(dr+i, d, ncols-i, dr[i], t, 1);
+        } else {
+            gf2x_scatter_axpy(dr, piv + OFFSET, mcf[piv[COEFFS]],
+                    piv[LENGTH], dr[i], t);
+        }
     }
     if (k == 0) {
         return NULL;
@@ -499,6 +507,30 @@ static inline len_t zero_test_min_rows_gf2x(void)
     return v;
 }
 
+/* A new pivot which fills a fourth of its columns or more is also kept
+ * as dense row from its lead column on in dnp: the rows reduced by it are
+ * updated with vector operations instead of a scatter of its terms. The
+ * dense row costs at most 4 bytes per term of the pivot. */
+static void add_dense_pivot_gf2x(
+        uint8_t **dnp,
+        const hm_t * const piv,
+        const cf8_t * const cf,
+        const len_t ncols
+        )
+{
+    const len_t len = piv[LENGTH];
+    const len_t sc  = piv[OFFSET];
+    if (len < 64 || 4 * (uint64_t)len < (uint64_t)(ncols - sc)) {
+        return;
+    }
+    uint8_t *d = (uint8_t *)calloc((uint64_t)(ncols - sc), sizeof(uint8_t));
+    const hm_t * const ds = piv + OFFSET;
+    for (len_t j = 0; j < len; ++j) {
+        d[ds[j]-sc] = cf[j];
+    }
+    __atomic_store_n(dnp + sc, d, __ATOMIC_RELEASE);
+}
+
 /* The blocks of a matrix tested for zero are handed out in ranges: a
  * thread takes a range of blocks, the range grows twice as large after
  * each range that tests zero and is a single block again after a range
@@ -610,6 +642,11 @@ static void exact_sparse_reduced_echelon_form_gf2x(
      * to their lead terms (which differ) by the new pivots, the
      * interreduction of the new pivots below does the rest */
     const int semi = final;
+    /* dense copies of the dense new pivots, see add_dense_pivot_gf2x(),
+     * not needed in the final step where the rows are rarely reduced by
+     * new pivots */
+    uint8_t **dnp = final ? NULL
+        : (uint8_t **)calloc((uint64_t)ncols, sizeof(uint8_t *));
 
     /* we fill in all known lead terms in pivs */
     hm_t **pivs   = (hm_t **)calloc((uint64_t)ncols, sizeof(hm_t *));
@@ -747,7 +784,7 @@ static void exact_sparse_reduced_echelon_form_gf2x(
             upivs[i] = NULL;
             do {
                 npiv = reduce_dense_row_by_pivots_gf2x(
-                        drl, mat, pivs, sc, i, mh, bi, semi, t);
+                        drl, mat, pivs, sc, i, mh, bi, semi, dnp, t);
                 if (npiv == NULL) {
                     break;
                 }
@@ -756,6 +793,9 @@ static void exact_sparse_reduced_echelon_form_gf2x(
                 cf8_t *cf = mat->cf_8[i];
                 normalize_sparse_row_gf2x(cf, npiv[LENGTH], t);
                 k = __sync_bool_compare_and_swap(&pivs[npiv[OFFSET]], NULL, npiv);
+                if (k != 0 && dnp != NULL) {
+                    add_dense_pivot_gf2x(dnp, npiv, cf, ncols);
+                }
                 if (k == 0) {
                     /* another thread added a pivot with the same lead
                      * term, reduce the row further */
@@ -777,6 +817,14 @@ static void exact_sparse_reduced_echelon_form_gf2x(
         }
         free(drm_raw);
         free(drm);
+    }
+
+    if (dnp != NULL) {
+        for (i = ncl; i < ncols; ++i) {
+            free(dnp[i]);
+        }
+        free(dnp);
+        dnp = NULL;
     }
 
     /* we do not need the old pivots anymore */
@@ -804,7 +852,8 @@ static void exact_sparse_reduced_echelon_form_gf2x(
                 gf2x_load_row(dr, prev + OFFSET, cfs, prev[LENGTH]);
                 pivs[k] = NULL;
                 pivs[k] = mat->tr[npivs++] = reduce_dense_row_by_pivots_gf2x(
-                        dr, mat, pivs, k, pos, prev[MULT], prev[BINDEX], 0, t);
+                        dr, mat, pivs, k, pos, prev[MULT], prev[BINDEX], 0,
+                        NULL, t);
                 free(prev);
                 free(cfs);
             }
@@ -1178,7 +1227,7 @@ static void interreduce_matrix_rows_gf2x(
                     prev[LENGTH]);
             pivs[l] = NULL;
             pivs[l] = mat->tr[k--] = reduce_dense_row_by_pivots_gf2x(
-                    dr, mat, pivs, l, l, prev[MULT], prev[BINDEX], 0, t);
+                    dr, mat, pivs, l, l, prev[MULT], prev[BINDEX], 0, NULL, t);
             free(prev);
         }
     }

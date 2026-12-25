@@ -1721,6 +1721,12 @@ static inline __attribute__((always_inline)) hi_t insert_multiplied_in_hash_tabl
  * handling term l, so that the loads of each stage hit the cache */
 #define MUL_PF_DIST 4
 
+/* number of multiplied terms whose hashes are computed before the terms are
+ * looked up or inserted: the loads of the hash map slots of a chunk are
+ * then independent and the lookups find the slots in the cache, instead of
+ * one dependent load chain per term */
+#define MUL_TERM_CHUNK 16
+
 static inline void prefetch_multiplied_terms(
     const val_t h1,
     const hm_t * const b,
@@ -1784,12 +1790,22 @@ static inline void insert_multiplied_poly_in_hash_table(
     const exp_t * const eb  = ev1[0];
     const len_t evl1        = ht1->evl;
     const deg_t dm          = ea[0] + (ht1->ebl > 0 ? ea[ht1->ebl] : 0);
-    for (; l < len; ++l) {
-        prefetch_multiplied_terms(h1, b, l, len, hd1, ht2);
-        check_product_total(dm, hd1[b[l]].deg, ea,
-                eb + (uint64_t)b[l] * evl1, ht1);
-        row[l] = insert_multiplied_in_hash_table(h1 + hd1[b[l]].val, ea,
-                eb + (uint64_t)b[l] * evl1, ht2);
+    const hi_t mod2         = (hi_t)(ht2->hsz - 1);
+    val_t hbuf[MUL_TERM_CHUNK];
+    len_t base;
+    for (base = l; base < len; base += MUL_TERM_CHUNK) {
+        const len_t end = base + MUL_TERM_CHUNK < len
+            ? base + MUL_TERM_CHUNK : len;
+        for (l = base; l < end; ++l) {
+            hbuf[l - base]  = h1 + hd1[b[l]].val;
+            __builtin_prefetch(ht2->hmap + (hbuf[l - base] & mod2));
+        }
+        for (l = base; l < end; ++l) {
+            check_product_total(dm, hd1[b[l]].deg, ea,
+                    eb + (uint64_t)b[l] * evl1, ht1);
+            row[l] = insert_multiplied_in_hash_table(hbuf[l - base], ea,
+                    eb + (uint64_t)b[l] * evl1, ht2);
+        }
     }
 #endif
 }
@@ -1819,16 +1835,26 @@ static void insert_multiplied_poly_in_hash_table_columns(
         ht2->cl = realloc(ht2->cl, (unsigned long)ht2->clsz * sizeof(hi_t));
     }
     hl_t cld = ht2->cld;
-    for (l = OFFSET; l < len; ++l) {
-        prefetch_multiplied_terms(h1, b, l, len, hd1, ht2);
-        check_product_total(dm, hd1[b[l]].deg, ea,
-                eb + (uint64_t)b[l] * evl1, ht1);
-        const hi_t m = insert_multiplied_in_hash_table(h1 + hd1[b[l]].val,
-                ea, eb + (uint64_t)b[l] * evl1, ht2);
-        row[l] = m;
-        if (ht2->hd[m].idx == 0) {
-            ht2->hd[m].idx  = 1;
-            ht2->cl[cld++]  = m;
+    const hi_t mod2 = (hi_t)(ht2->hsz - 1);
+    val_t hbuf[MUL_TERM_CHUNK];
+    len_t base;
+    for (base = OFFSET; base < len; base += MUL_TERM_CHUNK) {
+        const len_t end = base + MUL_TERM_CHUNK < len
+            ? base + MUL_TERM_CHUNK : len;
+        for (l = base; l < end; ++l) {
+            hbuf[l - base]  = h1 + hd1[b[l]].val;
+            __builtin_prefetch(ht2->hmap + (hbuf[l - base] & mod2));
+        }
+        for (l = base; l < end; ++l) {
+            check_product_total(dm, hd1[b[l]].deg, ea,
+                    eb + (uint64_t)b[l] * evl1, ht1);
+            const hi_t m = insert_multiplied_in_hash_table(hbuf[l - base],
+                    ea, eb + (uint64_t)b[l] * evl1, ht2);
+            row[l] = m;
+            if (ht2->hd[m].idx == 0) {
+                ht2->hd[m].idx  = 1;
+                ht2->cl[cld++]  = m;
+            }
         }
     }
     ht2->cld = cld;
@@ -2911,13 +2937,23 @@ static void multiplied_polys_to_matrix_rows(
             const len_t len           = poly[LENGTH] + OFFSET;
             const deg_t dm            = em[0] + (bht->ebl > 0 ? em[bht->ebl] : 0);
             len_t ctr                 = 0;
-            for (l = OFFSET; l < len; ++l) {
-                prefetch_multiplied_terms(h, poly, l, len, hdb, sht);
-                check_product_total(dm, hdb[poly[l]].deg, em,
-                        evb + (uint64_t)poly[l] * evl, bht);
-                row[l]  = find_multiplied_in_hash_table(h + hdb[poly[l]].val,
-                        em, evb + (uint64_t)poly[l] * evl, sht);
-                ctr += (row[l] == 0);
+            const hi_t mod2           = (hi_t)(sht->hsz - 1);
+            val_t hbuf[MUL_TERM_CHUNK];
+            len_t base;
+            for (base = OFFSET; base < len; base += MUL_TERM_CHUNK) {
+                const len_t end = base + MUL_TERM_CHUNK < len
+                    ? base + MUL_TERM_CHUNK : len;
+                for (l = base; l < end; ++l) {
+                    hbuf[l - base]  = h + hdb[poly[l]].val;
+                    __builtin_prefetch(sht->hmap + (hbuf[l - base] & mod2));
+                }
+                for (l = base; l < end; ++l) {
+                    check_product_total(dm, hdb[poly[l]].deg, em,
+                            evb + (uint64_t)poly[l] * evl, bht);
+                    row[l]  = find_multiplied_in_hash_table(hbuf[l - base],
+                            em, evb + (uint64_t)poly[l] * evl, sht);
+                    ctr += (row[l] == 0);
+                }
             }
             nmiss[i]  = ctr;
         }

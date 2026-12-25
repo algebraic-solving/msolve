@@ -260,3 +260,35 @@ Same rules as above; t8 on cores 17-23, `-l 44`, outputs byte-identical to the r
 | E.15 rows to be reduced kept as headers and made again in the probabilistic echelon (GF(p), `NEOGB_LAZY_TBR`, default when the terms of these rows are >= 2^30) | **kept** (91d0de61) | p3 n26 p65521 (1 run each): 198 s / 23.3 GB -> 162 s / 16.2 GB (-30% memory, -18% time: less paging/allocation). p3 n22 (median of 3, forced at 100000 terms): 28.8 s / 5.95 GB -> 30.8 s / 4.75 GB (+7% time), so below 2^30 it stays off. p5 n14 p65521 (1 run each): 204 s / 11.95 GB -> 200 s / 8.86 GB with `NEOGB_LAZY_TBR=268435456` (opt-in, the 2^30 default does not engage there); p4 n14 forced: 13.0 s / 1.71 GB -> 13.4 s / 1.51 GB. The cost is the second pass over the hash table (about 17 ns per term). Reducer rows are not lazy (about a third of the matrix memory; next lever). Test: `diff_bilinear.sh` with `NEOGB_LAZY_TBR=1` at t1 and t4. |
 | BWIDEN default auto: widen if the pairs' polynomials have <= `NEOGB_BWIDEN_NNZ` (2^28) terms | **kept** (f6b073bc) | p4 n14 p65521 12.8 -> 10.5 s, 1.71 -> 2.08 GB; GF(16) 13.2 -> 10.7 s, 1.57 -> 1.91 GB; lag p4 n14 24.8 -> 21.3 s, 1.55 -> 1.98 GB; p3 n22 and p5 n14 GF(16) are above the limit, unchanged (28.3 -> 28.1 s; 275 -> 282 s, 11.04 -> 11.07 GB, 1 run). The added memory is bounded by the limit (about 1 GB of column indices at most). |
 | E.13/E.14 kernel work with gprof | not done | `-pg -fno-inline-functions --disable-shared` build works, but the TU `gb.c` includes all sources and the static kernels have no symbols, so gprof names the samples after the preceding symbol (`store_matrix_in_trace_cache` for the GF(16) lane reductions). Readable: GF(16) t1 (39 s): reduction of single dense rows by sparse pivots `reduce_dense_row_by_pivots_gf2x` 29% (scalar gather/scatter with table lookups, 10005 calls), the lane/zero-test reductions about 37%, `insert_multiplied_poly_in_hash_table_columns` 19%; GF(p) t1 (29 s after the block change): hash insertion about 28%. No kernel was changed. |
+
+### Results, fourth pass (kernels, zero rounds, output; branch bilinear-opt2)
+
+`-l 44 --bilinear-block=p`, t1 on core 4, t8 on cores 4-11, medians of 3 interleaved runs unless noted, outputs byte-identical (md5) to the reference 3f3e3a70. No profiler is available (no perf); measured with temporary rdtsc timers.
+
+| idea | outcome | numbers (before -> after) |
+|---|---|---|
+| prefetch the hash slots of the multiplied terms of a row in chunks of 16 (port of b67adc89 of modules-mem2) | **kept** (26f3ae2c) | t1 p4 n14 GF(p) 27.7 -> 26.8 s, GF(16) 25.9 -> 24.5 s; t8 neutral |
+| GF(16)/GF(256): zero test on growing ranges of row blocks (doubling on zero, halving on failure, threads take ranges from a shared counter); semi-reduction in the final step | **kept** (1077faa1) | p4 n14 GF(16) t1 38.8 -> 22-24 s (the degree-6 zero round was 14.4 s of zero tests per 512-row block) |
+| format large bases over prime fields with several threads (double-buffered waves of chunks, `MSOLVE_OUT_CHUNK`) | **kept** (2f350a06), test `diff_parallel-output.sh` | output of p4 n14 GF(16) t8 1.19 -> 0.30 s |
+| GF(p): interreduce the dense pivots on packed rows (only pivot-free columns plus the later pivot columns, column tiles of 512); the first final reduction uses only the known pivots | **kept** (eee818b7) | t1 p4 n14 GF(p) 30.6 -> 27.8 s; t8 blin p4 n14 8.69 -> 8.57 s, lag p4 n14 17.4 -> 16.8 s |
+| GF(16)/GF(256): dense copies of the dense new pivots (len >= 64 and >= 1/4 of the remaining columns), reduction by `gf2x_mul_region` | **kept** (13b7616d) | t8 p4 n14 6.69 -> 6.03 s, lag p4 n14 15.7 -> 11.2 s, p3 n22 25.4 -> 18.8 s; t1 23.8 -> 20.1 s. Thresholds 1/8 and 1/32: same |
+| GF(16)/GF(256): zero test also on small matrices after a round without new elements (`zt_prev_zero`) | **kept** (0ced43c8), test in `diff_bilinear.sh` | t8 p5 n14 GF(16) 128.8 -> 115.6 s (1 run), p4 n16 28.3 -> 26.9 s, p3 n22 18.8 -> 18.6 s; **loss** lag p4 n14 GF(16) 11.16 -> 11.64 s (+4%) |
+| GF(p) `-l 44`: apply the new pivots found so far to the combinations in the lanes | **kept** (b691d882) | t8 p4 n16 32.5 -> 28.4 s, lag p4 n14 17.7 -> 17.0 s; t1 p4 n14 26.3 -> 24.2 s |
+| GF(p) `-l 2`: the same in the exact echelon, only with a bilinear block | **kept** (503dd335) | t8 lag p4 n14 63.5 -> 47.9 s, blin p4 n14 38.8 -> 38.3 s; ungated kat14-31 10.5 -> 10.8 s (+2.6%), eco15-31 62.0 -> 60.9 s, so plain systems keep the old path |
+| zero-test minimum of 512 / 2048 rows for all rounds | dropped | p4 n14 GF(16) +7%, lag +14% at 512 |
+| `LA_NRP` 2/8/16, tiles 256/1024, interreduction block 32-256 | dropped | within noise, kept 4 / 512 / 64 |
+| GF(p) semi-reduction of the probabilistic remainders | dropped | no change of the remainder time |
+| GF(p) zero rounds on growing ranges as for GF(16) | not done | estimated 3-4% t1, 2% t8 (setup `reducer_rows_to_block` 0.3-0.5 s serial per round dominates) |
+
+Overall, reference 3f3e3a70 -> 503dd335 (medians of 3; p5 one run each, t8):
+
+| input | t1 | t8 |
+|---|---|---|
+| blin p4 n14 GF(p) | 29.6 -> 23.9 s | 9.47 -> 7.80 s |
+| blin p4 n14 GF(16) | 43.0 -> 22.7 s | 9.89 -> 5.96 s |
+| lag p4 n14 GF(p) | 61.1 -> 47.8 s | 18.8 -> 16.4 s |
+| lag p4 n14 GF(16) | 90.2 -> 41.5 s | 19.5 -> 11.4 s |
+| blin p5 n14 GF(16) | | 246.4 -> 117.5 s, 11.07 -> 11.00 GB |
+| blin p5 n14 GF(p) | | 182.1 -> 143.0 s, 11.99 -> 11.98 GB |
+
+Memory is unchanged (within 0.3%).

@@ -1705,14 +1705,13 @@ static inline int gl_crt_ratrecon_lift_modgbs(gl_gb_modpoly_t modgbs, gl_data_li
     }
   }
 
-  /* Data needed by multi CRT functions */
-  fmpz_comb_t comb;
-  fmpz_comb_temp_t comb_temp;
-  fmpz_t y;
+  /* Data needed by multi CRT functions, shared by all the coefficients
+     lifted by this call (see crt_tree.h) */
+  crt_tree_t T;
+  crt_tree_ws_t W;
   if(maxlen > 0){
-    fmpz_comb_init(comb, modgbs->primes, modgbs->nprimes);
-    fmpz_comb_temp_init(comb_temp, comb);
-    fmpz_init(y);
+    crt_tree_init(T, modgbs->primes, modgbs->nprimes, 1);
+    crt_tree_ws_init(W, T);
   }
 
   gl_set_recdata(rd2, mod_p);
@@ -1744,9 +1743,7 @@ static inline int gl_crt_ratrecon_lift_modgbs(gl_gb_modpoly_t modgbs, gl_data_li
             (mp_limb_t)MODCF64(polys[k], l, i) :
             (mp_limb_t)GL_MODCF(polys[k], l, i);
         }
-        fmpz_multi_CRT_ui(y, modgbs->cf_64,
-                          comb, comb_temp, 1);
-        fmpz_get_mpz(zz, y);
+        crt_tree_mpz(zz, modgbs->cf_64, T, W, 1);
         if(l % LIFT_TIME_STEP == 0){
           tcrt += realtime() - rt;
           ncrt++;
@@ -1799,9 +1796,8 @@ static inline int gl_crt_ratrecon_lift_modgbs(gl_gb_modpoly_t modgbs, gl_data_li
   }
 
   if(maxlen > 0){
-    fmpz_clear(y);
-    fmpz_comb_temp_clear(comb_temp);
-    fmpz_comb_clear(comb);
+    crt_tree_ws_clear(W);
+    crt_tree_clear(T);
     for(uint32_t l = 0; l < maxlen; l++){
       mpz_clear(dens[l]);
     }
@@ -1837,21 +1833,20 @@ typedef struct{
   mpz_t x, P, rden, d;
   rrec_data_t rd;
   uint64_t *dmod, *dmods;
-  /* the residues for fmpz_multi_CRT_ui(), limbs as modgbs->cf_64 */
+  /* the residues for crt_tree_mpz(), limbs as modgbs->cf_64 */
   mp_limb_t *res;
   uint32_t *ep;
   mpz_t *eden;
   uint32_t nealloc;
-  fmpz_t y;
-  fmpz_comb_temp_t comb_temp;
-  int comb;
+  crt_tree_ws_t W;
+  int comb;  /* whether the CRT data (crt_tree_t) is available */
   double tcrt, trrec;
   uint32_t pred;  /* digits the last coefficient needed */
 } mr_scratch_t;
 
 static void mr_scratch_init(mr_scratch_t *sc, const uint32_t np,
                             const uint32_t maxlen, const int comb_init,
-                            fmpz_comb_t comb){
+                            const crt_tree_t T){
   mpz_inits(sc->x, sc->P, sc->rden, sc->d, NULL);
   initialize_rrec_data(sc->rd);
   sc->dmod  = (uint64_t *)malloc(sizeof(uint64_t) * 2 * (np + 1));
@@ -1863,8 +1858,7 @@ static void mr_scratch_init(mr_scratch_t *sc, const uint32_t np,
   sc->res     = NULL;
   if(comb_init){
     sc->res = (mp_limb_t *)malloc(sizeof(mp_limb_t) * np);
-    fmpz_comb_temp_init(sc->comb_temp, comb);
-    fmpz_init(sc->y);
+    crt_tree_ws_init(sc->W, T);
   }
   sc->tcrt  = 0;
   sc->trrec = 0;
@@ -1879,8 +1873,7 @@ static void mr_scratch_clear(mr_scratch_t *sc){
   free(sc->ep);
   free(sc->dmod);
   if(sc->comb){
-    fmpz_clear(sc->y);
-    fmpz_comb_temp_clear(sc->comb_temp);
+    crt_tree_ws_clear(sc->W);
     free(sc->res);
   }
   free_rrec_data(sc->rd);
@@ -1892,7 +1885,7 @@ static void mr_scratch_clear(mr_scratch_t *sc){
 static int lift_poly_mr(gl_gb_modpoly_t modgbs, gl_data_lift_t dl, const int32_t k,
                         mpz_t mod_p, const uint32_t np, const mp_limb_t *pr,
                         const uint64_t *pinv, const uint64_t *pinvs,
-                        const uint32_t npp, mpz_t *pp, fmpz_comb_t comb,
+                        const uint32_t npp, mpz_t *pp, const crt_tree_t T,
                         const mpz_t one, mr_scratch_t *sc){
   gl_modpolys_t *pol = modgbs->modpolys + k;
   mpz_t *x = &(sc->x), *P = &(sc->P);
@@ -1926,8 +1919,7 @@ static int lift_poly_mr(gl_gb_modpoly_t modgbs, gl_data_lift_t dl, const int32_t
           MODCF64(pol[0], l, j + 1) : (uint64_t)GL_MODCF(pol[0], l, j + 1);
         sc->res[j] = shoup_mod_mul(dmod[j], dmods[j], c, pr[j]);
       }
-      fmpz_multi_CRT_ui(sc->y, sc->res, comb, sc->comb_temp, 1);
-      fmpz_get_mpz(*x, sc->y);
+      crt_tree_mpz(*x, sc->res, T, sc->W, 1);
       i = mpz_cmpabs(*x, sc->rd->N) <= 0 ? 0 : np;
       if(i == 0){
         sc->pred = (uint32_t)(mpz_sizeinbase(*x, 2) / 30 + 1);
@@ -1988,8 +1980,7 @@ static int lift_poly_mr(gl_gb_modpoly_t modgbs, gl_data_lift_t dl, const int32_t
             MODCF64(pol[0], l, j + 1) : (uint64_t)GL_MODCF(pol[0], l, j + 1);
           sc->res[j] = shoup_mod_mul(dmod[j], dmods[j], c, pr[j]);
         }
-        fmpz_multi_CRT_ui(sc->y, sc->res, comb, sc->comb_temp, 1);
-        fmpz_get_mpz(*x, sc->y);
+        crt_tree_mpz(*x, sc->res, T, sc->W, 1);
         i = mpz_cmpabs(*x, sc->rd->N) <= 0 ? 0 : np;
         if(i == 0){
           sc->pred = (uint32_t)(mpz_sizeinbase(*x, 2) / 30 + 1);
@@ -2099,9 +2090,9 @@ static inline int crt_ratrecon_lift_modgbs_mr(gl_gb_modpoly_t modgbs, gl_data_li
   /* for many primes the quadratic cost of the digits exceeds the one of
      a product tree */
   const int comb_init = np >= MR_COMB;
-  fmpz_comb_t comb;
+  crt_tree_t T;
   if(comb_init){
-    fmpz_comb_init(comb, (mp_limb_t *)pr, np);
+    crt_tree_init(T, (mp_limb_t *)pr, np, 1);
   }
 
   /* the polynomials are lifted in parallel; the first one not lifted
@@ -2116,14 +2107,14 @@ static inline int crt_ratrecon_lift_modgbs_mr(gl_gb_modpoly_t modgbs, gl_data_li
   int32_t first = start;
   {
     mr_scratch_t sc;
-    mr_scratch_init(&sc, np, maxlen, comb_init, comb);
+    mr_scratch_init(&sc, np, maxlen, comb_init, T);
     for(; first < stop; first++){
       if(polys[first]->len == 0){
         dl->check2[first] += 1;
       }
       else if(dl->check1[first] > 1){
         if(lift_poly_mr(modgbs, dl, first, mod_p, np, pr, pinv, pinvs, npp,
-                        pp, comb, one, &sc)){
+                        pp, T, one, &sc)){
           dl->check2[first] += 1;
         }
         else{
@@ -2145,7 +2136,7 @@ static inline int crt_ratrecon_lift_modgbs_mr(gl_gb_modpoly_t modgbs, gl_data_li
 #pragma omp parallel num_threads(nthr) reduction(+:tcrt, trrec) if(first < stop)
   {
     mr_scratch_t sc;
-    mr_scratch_init(&sc, np, maxlen, comb_init, comb);
+    mr_scratch_init(&sc, np, maxlen, comb_init, T);
 #pragma omp for schedule(dynamic, 1)
     for(int32_t k = first; k < stop; k++){
       int32_t f;
@@ -2159,7 +2150,7 @@ static inline int crt_ratrecon_lift_modgbs_mr(gl_gb_modpoly_t modgbs, gl_data_li
       }
       else if(dl->check1[k] > 1){
         if(lift_poly_mr(modgbs, dl, k, mod_p, np, pr, pinv, pinvs, npp,
-                        pp, comb, one, &sc)){
+                        pp, T, one, &sc)){
           dl->check2[k] += 1;
         }
         else{
@@ -2194,7 +2185,7 @@ static inline int crt_ratrecon_lift_modgbs_mr(gl_gb_modpoly_t modgbs, gl_data_li
   }
 
   if(comb_init){
-    fmpz_comb_clear(comb);
+    crt_tree_clear(T);
   }
   for(uint32_t i = 0; i < npp; i++){
     mpz_clear(pp[i]);

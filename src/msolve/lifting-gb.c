@@ -1491,16 +1491,16 @@ static void witness_crt_window(gb_modpoly_t modgbs, data_lift_t dl,
   }
   const int32_t v1 = MIN(end, i + MAX(1, dl->nthreads));
   const uint32_t np = modgbs->nprimes;
-  fmpz_comb_t comb;
-  fmpz_comb_init(comb, modgbs->primes, np);
+  /* a few coefficients per polynomial: the transforms of the products of
+     primes are not worth precomputing (see crt_tree.h) */
+  crt_tree_t T;
+  crt_tree_init(T, modgbs->primes, np, 0);
   /* the team keeps the size of the other parallel regions of the lifting:
      changing it makes the OpenMP runtime rebuild it */
 #pragma omp parallel num_threads(dl->nthreads)
   {
-    fmpz_comb_temp_t comb_temp;
-    fmpz_comb_temp_init(comb_temp, comb);
-    fmpz_t y;
-    fmpz_init(y);
+    crt_tree_ws_t W;
+    crt_tree_ws_init(W, T);
     mp_limb_t *res = (mp_limb_t *)malloc(sizeof(mp_limb_t) * np);
 #pragma omp for schedule(dynamic, 1)
     for(int32_t k = v0; k < v1; k++){
@@ -1514,15 +1514,13 @@ static void witness_crt_window(gb_modpoly_t modgbs, data_lift_t dl,
         for(uint32_t l = 0; l < np; l++){
           res[l] = MODCF(pol[0], c[j], l);
         }
-        fmpz_multi_CRT_ui(y, res, comb, comb_temp, 1);
-        fmpz_get_mpz(*z[j], y);
+        crt_tree_mpz(*z[j], res, T, W, 1);
       }
     }
     free(res);
-    fmpz_clear(y);
-    fmpz_comb_temp_clear(comb_temp);
+    crt_tree_ws_clear(W);
   }
-  fmpz_comb_clear(comb);
+  crt_tree_clear(T);
   dl->V = v1;
 }
 
@@ -1661,18 +1659,18 @@ static int lll_full_block(gb_modpoly_t modgbs, data_lift_t dl, int32_t k,
  * call to crt_ratrecon_lift_modgbs (allocating the CRT temporaries for each
  * chunk would serialize the threads in the memory allocator) */
 typedef struct{
-  fmpz_comb_temp_t comb_temp;
-  fmpz_t y;
+  crt_tree_ws_t W;
+  mpz_t y;
   mp_limb_t *res; /* residues of CRT_BLOCK coefficients */
   mp_limb_t *raw;
 } crt_ws_struct;
 
-static crt_ws_struct *crt_ws_init(const fmpz_comb_t comb, const uint32_t np,
+static crt_ws_struct *crt_ws_init(const crt_tree_t T, const uint32_t np,
                                   const int nthreads){
   crt_ws_struct *ws = (crt_ws_struct *)malloc(sizeof(crt_ws_struct) * nthreads);
   for(int t = 0; t < nthreads; t++){
-    fmpz_comb_temp_init(ws[t].comb_temp, comb);
-    fmpz_init(ws[t].y);
+    crt_tree_ws_init(ws[t].W, T);
+    mpz_init(ws[t].y);
     ws[t].res = (mp_limb_t *)malloc(sizeof(mp_limb_t) * np * CRT_BLOCK);
     ws[t].raw = (mp_limb_t *)malloc(sizeof(mp_limb_t) * np);
   }
@@ -1681,8 +1679,8 @@ static crt_ws_struct *crt_ws_init(const fmpz_comb_t comb, const uint32_t np,
 
 static void crt_ws_clear(crt_ws_struct *ws, const int nthreads){
   for(int t = 0; t < nthreads; t++){
-    fmpz_comb_temp_clear(ws[t].comb_temp);
-    fmpz_clear(ws[t].y);
+    crt_tree_ws_clear(ws[t].W);
+    mpz_clear(ws[t].y);
     free(ws[t].res);
     free(ws[t].raw);
   }
@@ -1692,7 +1690,7 @@ static void crt_ws_clear(crt_ws_struct *ws, const int nthreads){
 static void crt_coefs_chunk(gb_modpoly_t modgbs, modpolys_t *pol,
                             const int32_t l0, const int32_t l1,
                             const mp_limb_t *gp, const uint32_t np,
-                            const fmpz_comb_t comb, const size_t mbits,
+                            const crt_tree_t T, const size_t mbits,
                             int *isint, mpz_t *zraw, crt_ws_struct *ws,
                             const int nthreads){
   /* the images are stored prime by prime: the residues of up to CRT_BLOCK
@@ -1729,17 +1727,19 @@ static void crt_coefs_chunk(gb_modpoly_t modgbs, modpolys_t *pol,
     }
     for(int32_t j = 0; j < nb; j++){
       const int32_t l = b0 + j;
-      fmpz_multi_CRT_ui(w->y, res + (size_t)j * np, comb, w->comb_temp, 1);
-      isint[l - l0] = (fmpz_bits(w->y) + 1 + RR_MARGIN <= mbits);
+      crt_tree_mpz(w->y, res + (size_t)j * np, T, w->W, 1);
+      const size_t ybits = mpz_sgn(w->y) ? mpz_sizeinbase(w->y, 2) : 0;
+      isint[l - l0] = (ybits + 1 + RR_MARGIN <= mbits);
       if(isint[l - l0]){
-        fmpz_get_mpz(pol[0]->cf_qq[l], w->y);
+        /* copied rather than swapped: w->y has room for the modulus,
+           which the long-lived coefficient should not keep */
+        mpz_set(pol[0]->cf_qq[l], w->y);
       }
       else{
         for(uint32_t i = 0; i < np; i++){
           w->raw[i] = MODCF(pol[0], l, i);
         }
-        fmpz_multi_CRT_ui(w->y, w->raw, comb, w->comb_temp, 1);
-        fmpz_get_mpz(zraw[l - l0], w->y);
+        crt_tree_mpz(zraw[l - l0], w->raw, T, w->W, 1);
       }
     }
   }
@@ -1760,7 +1760,7 @@ static void crt_update_chunk(gb_modpoly_t modgbs, modpolys_t *pol,
                              mpz_t *fixv, int *fixok, const mpz_t ratio,
                              const mpz_t guess, const mpz_t mod_p,
                              const mpz_t half, const size_t mbits,
-                             const uint32_t np, const fmpz_comb_t comb,
+                             const uint32_t np, const crt_tree_t T,
                              crt_ws_struct *ws, const int nthreads){
 #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 1)
   for(int32_t l = l0; l < l1; l++){
@@ -1782,8 +1782,7 @@ static void crt_update_chunk(gb_modpoly_t modgbs, modpolys_t *pol,
       for(uint32_t i = 0; i < np; i++){
         w->raw[i] = MODCF(pol[0], l, i);
       }
-      fmpz_multi_CRT_ui(w->y, w->raw, comb, w->comb_temp, 1);
-      fmpz_get_mpz(zraw[j], w->y);
+      crt_tree_mpz(zraw[j], w->raw, T, w->W, 1);
     }
   }
 }
@@ -1828,11 +1827,11 @@ static inline int crt_ratrecon_lift_modgbs(gb_modpoly_t modgbs, data_lift_t dl,
   }
 
   /* Data needed by multi CRT functions, mod_p is the product of the
-     np first primes (the last one is used for checking) */
+     np first primes (the last one is used for checking); the structure is
+     built once for all the coefficients lifted by this call, which share
+     its precomputations (see crt_tree.h) */
   const uint32_t np = modgbs->nprimes - 1;
-  fmpz_comb_t comb;
-  fmpz_comb_temp_t comb_temp;
-  fmpz_t y;
+  crt_tree_t T;
   /* the guess dl->tmp modulo the np first primes, see below */
   mp_limb_t *gp = NULL;
   int gvalid = 0;
@@ -1855,11 +1854,9 @@ static inline int crt_ratrecon_lift_modgbs(gb_modpoly_t modgbs, data_lift_t dl,
   mpz_init(half);
   mpz_fdiv_q_2exp(half, mod_p, 1);
   if(maxlen > 0){
-    fmpz_comb_init(comb, modgbs->primes, np);
-    fmpz_comb_temp_init(comb_temp, comb);
-    fmpz_init(y);
+    crt_tree_init(T, modgbs->primes, np, 1);
     gp = (mp_limb_t *)malloc(sizeof(mp_limb_t) * np);
-    ws = crt_ws_init(comb, np, dl->nthreads);
+    ws = crt_ws_init(T, np, dl->nthreads);
     isint = (int *)malloc(sizeof(int) * chunk);
     fixok = (int *)malloc(sizeof(int) * chunk);
     zraw = (mpz_t *)malloc(sizeof(mpz_t) * chunk);
@@ -1918,7 +1915,7 @@ static inline int crt_ratrecon_lift_modgbs(gb_modpoly_t modgbs, data_lift_t dl,
           cl0 = l;
           cl1 = MIN((int32_t)polys[k]->len, l + csize);
           csize = MIN(2 * csize, chunk);
-          crt_coefs_chunk(modgbs, polys + k, cl0, cl1, gp, np, comb, mbits,
+          crt_coefs_chunk(modgbs, polys + k, cl0, cl1, gp, np, T, mbits,
                           isint, zraw, ws, dl->nthreads);
         }
         int b = isint[l - cl0];
@@ -1934,7 +1931,7 @@ static inline int crt_ratrecon_lift_modgbs(gb_modpoly_t modgbs, data_lift_t dl,
             mpz_divexact(ratio, dl->tmp, gchunk);
             crt_update_chunk(modgbs, polys + k, l, cl1, cl0, isint, zraw,
                              fixv, fixok, ratio, dl->tmp, mod_p, half, mbits,
-                             np, comb, ws, dl->nthreads);
+                             np, T, ws, dl->nthreads);
             fixver = gver;
           }
           b = fixok[l - cl0];
@@ -2075,9 +2072,7 @@ static inline int crt_ratrecon_lift_modgbs(gb_modpoly_t modgbs, data_lift_t dl,
     free(fixok);
     crt_ws_clear(ws, dl->nthreads);
     free(gp);
-    fmpz_clear(y);
-    fmpz_comb_temp_clear(comb_temp);
-    fmpz_comb_clear(comb);
+    crt_tree_clear(T);
     for(uint32_t l = 0; l < maxlen; l++){
       mpz_clear(dens[l]);
     }
@@ -2333,10 +2328,11 @@ static int lll_common_den(gb_modpoly_t modgbs, data_lift_t dl, int32_t i,
   double rt = realtime();
   modpolys_t *pol = modgbs->modpolys + i;
 
-  fmpz_comb_t comb;
-  fmpz_comb_temp_t comb_temp;
-  fmpz_comb_init(comb, modgbs->primes, np);
-  fmpz_comb_temp_init(comb_temp, comb);
+  /* k coefficients: no precomputed transforms (see crt_tree.h) */
+  crt_tree_t T;
+  crt_tree_ws_t W;
+  crt_tree_init(T, modgbs->primes, np, 0);
+  crt_tree_ws_init(W, T);
   fmpz_t y, m, g;
   fmpz_init(y);
   fmpz_init(m);
@@ -2356,7 +2352,7 @@ static int lll_common_den(gb_modpoly_t modgbs, data_lift_t dl, int32_t i,
     for(uint32_t l = 0; l < np; l++){
       modgbs->cf_64[l] = MODCF(pol[0], w[j], l);
     }
-    fmpz_multi_CRT_ui(y, modgbs->cf_64, comb, comb_temp, 0);
+    crt_tree_fmpz(y, modgbs->cf_64, T, W, 0);
     fmpz_mul(y, y, g);
     fmpz_mod(x + j, y, m);
     fmpz_fdiv_q_2exp(fmpz_mat_entry(B, 0, j + 1), x + j, t);
@@ -2399,8 +2395,8 @@ static int lll_common_den(gb_modpoly_t modgbs, data_lift_t dl, int32_t i,
   fmpz_clear(y);
   fmpz_clear(m);
   fmpz_clear(g);
-  fmpz_comb_temp_clear(comb_temp);
-  fmpz_comb_clear(comb);
+  crt_tree_ws_clear(W);
+  crt_tree_clear(T);
   dl->lll_ntries++;
   dl->lll_time += realtime() - rt;
   return ok;

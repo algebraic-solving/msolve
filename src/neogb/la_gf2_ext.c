@@ -682,7 +682,7 @@ static void exact_sparse_reduced_echelon_form_gf2x(
     /* -l 44: blocks of rows are tested for being all zero first, as long
      * as most of the blocks are */
     const int ztest = st->laopt == 44 && !final && gsz > 0 && !st->nf
-        && nrl >= GF2X_ZT_MIN_ROWS;
+        && (nrl >= GF2X_ZT_MIN_ROWS || st->zt_prev_zero);
     const len_t gpb = ztest ? GF2X_ZT_GROUPS : 1;
     const len_t nbl = (ngr + gpb - 1) / gpb;
     const len_t kz  = GF_NR;
@@ -914,7 +914,7 @@ static uint8_t **sparse_AB_CD_linear_algebra_gf2x(
     /* -l 44: blocks of rows are tested for being all zero first, as long
      * as most of the blocks are, see zero_test_rows_gf2x() */
     const int ztest = st->laopt == 44 && gsz > 0 && !st->nf
-        && nrl >= GF2X_ZT_MIN_ROWS;
+        && (nrl >= GF2X_ZT_MIN_ROWS || st->zt_prev_zero);
     const len_t gpb = ztest ? GF2X_ZT_GROUPS : 1;
     const len_t nbl = (ngr + gpb - 1) / gpb;
     const len_t kz  = GF_NR;
@@ -1184,6 +1184,11 @@ static void exact_sparse_linear_algebra_gf2x(
     st->la_rtime  +=  rt1 - rt0;
 
     st->num_zerored += (mat->nrl - mat->np);
+    /* rounds whose rows all reduce to zero come in runs: after such a
+     * round the rows of smaller matrices are tested for zero as well */
+    if (st->in_final_reduction_step == 0) {
+        st->zt_prev_zero = mat->nrl > 0 && mat->np == 0;
+    }
     if (st->info_level > 1) {
         fprintf(VERBSTREAM, "%9d new %7d zero", mat->np, mat->nrl - mat->np);
         fflush(VERBSTREAM);

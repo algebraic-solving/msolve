@@ -676,6 +676,9 @@ struct md_t
                                3=DPOT */
     int32_t reduce_gb;
     int32_t in_final_reduction_step;
+    /* did the last matrix over GF(16) or GF(256) give no new pivots? see
+     * exact_sparse_linear_algebra_gf2x() */
+    int32_t zt_prev_zero;
     deg_t min_deg_in_first_deg_fall;
 
     uint32_t prime_start;

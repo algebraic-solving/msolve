@@ -1202,11 +1202,15 @@ static void reduce_dense_rows_by_known_pivots_ff_64(
         const mat_t * const mat,
         hm_t * const * const pivs,
         const len_t sc,
+        const len_t ec,
         const uint64_t fc
         )
 {
     len_t i, j, r;
 
+    /* only the known pivots are applied, see the version in
+     * la_ff_common.c */
+    (void)ec;
     const len_t ncl     = mat->ncl;
     const len_t ncols   = mat->nc;
     const ff64_t f      = ff64_init(fc);

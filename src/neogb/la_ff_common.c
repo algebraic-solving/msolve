@@ -738,6 +738,9 @@ static inline void LA_FF(submul_interleaved_rows)(
  * remainders. If drs is NULL, the remainders are left in dr. If rbas is
  * not NULL, the pivots used for row r are marked in the reducer bit
  * array rbas[r] for the tracer, rbas[r] may be NULL if row r is zero.
+ * If ec > ncl, the new pivots pivs[ncl],...,pivs[ec-1] which are there
+ * (other threads may add them meanwhile) are applied as well, the
+ * remainders keep their entries in the columns of the missing ones.
  * The entries of dr are kept in [0,p^2], for LA_ACC_BITS < 64 a borrow
  * in t - m*c, i.e. t <= m*c, is corrected by adding p^2. With
  * LA_ACC_REDUCED they are kept in [0,p): with s = LA_MP_SHIFT,
@@ -756,6 +759,7 @@ static void LA_FF(reduce_dense_rows_by_known_pivots)(
         const mat_t * const mat,
         hm_t * const * const pivs,
         const len_t sc,
+        const len_t ec,
         const uint64_t fc
         )
 {
@@ -769,7 +773,7 @@ static void LA_FF(reduce_dense_rows_by_known_pivots)(
     const uint64_t pinv = LA_FF(shoup_pinv)(fc);
     const int lazy      = LA_FF(acc_lazy)(fc);
 
-    for (i = sc; i < ncl; ++i) {
+    for (i = sc; i < ec; ++i) {
         LA_ACC_T *d = dr + (uint64_t)LA_NR * i;
         int64_t nz = 0;
         for (r = 0; r < LA_NR; ++r) {
@@ -781,13 +785,19 @@ static void LA_FF(reduce_dense_rows_by_known_pivots)(
         if (nz == 0) {
             continue;
         }
-        if (pivs[i] == NULL) {
+        if (i >= ncl) {
+            /* a new pivot which is already there, the rows keep their
+             * entries in the other columns of the new pivots */
+            if (__atomic_load_n(pivs + i, __ATOMIC_ACQUIRE) == NULL) {
+                continue;
+            }
+        } else if (pivs[i] == NULL) {
             for (r = 0; r < LA_NR; ++r) {
                 d[r] = 0;
             }
             continue;
         }
-        if (rbas != NULL) {
+        if (rbas != NULL && i < ncl) {
             for (r = 0; r < LA_NR; ++r) {
                 if (d[r] != 0) {
                     rbas[r][i/32] |= 1U << (i % 32);
@@ -1721,8 +1731,11 @@ static len_t LA_FF(probabilistic_reduce_block)(
                  * pass, they only have entries in the columns of new
                  * pivots */
                 LA_CF_T *rems[LA_NR];
+                /* the new pivots found so far are applied to the
+                 * combinations as well */
                 LA_FF(reduce_dense_rows_by_known_pivots)(
-                        dm, rems, NULL, mat, pivs, bsc, fc);
+                        dm, rems, NULL, mat, pivs, bsc,
+                        st->nf == 0 ? ncols : ncl, fc);
                 len_t lane;
                 for (lane = 0; lane < nl; ++lane) {
                     if (rems[lane] == NULL) {
@@ -2298,7 +2311,7 @@ static void LA_FF(exact_sparse_reduced_echelon_form)(
                     }
                 }
                 LA_FF(reduce_dense_rows_by_known_pivots)(
-                        dm, NULL, learn ? rbas : NULL, mat, pivs, sc, st->fc);
+                        dm, NULL, learn ? rbas : NULL, mat, pivs, sc, ncl, st->fc);
             }
         }
         len_t lane = 0;
@@ -2929,7 +2942,7 @@ static LA_CF_T **LA_FF(sparse_AB_CD_linear_algebra)(
              * remainders live in the columns of the D part; drl is zero
              * again afterwards */
             LA_FF(reduce_dense_rows_by_known_pivots)(
-                    drl, rows, rid != NULL ? rbas : NULL, mat, pivs, sc,
+                    drl, rows, rid != NULL ? rbas : NULL, mat, pivs, sc, ncl,
                     st->fc);
             for (len_t r = 0; r < l; ++r) {
                 drs[f+r] = rows[r];

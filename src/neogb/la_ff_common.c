@@ -2310,8 +2310,16 @@ static void LA_FF(exact_sparse_reduced_echelon_form)(
                         rbas[j] = j < ng ? mat->rba[grp[j]] : NULL;
                     }
                 }
+                /* the new pivots found so far are applied as well,
+                 * except when learning the trace (it records the known
+                 * pivots of each row) and in the final step (the
+                 * interreduction does the rest there); only for bilinear
+                 * systems: lag p4 n14 -l 2 63.5 s to 47.9 s, kat14-31
+                 * 10.5 s to 10.8 s */
                 LA_FF(reduce_dense_rows_by_known_pivots)(
-                        dm, NULL, learn ? rbas : NULL, mat, pivs, sc, ncl, st->fc);
+                        dm, NULL, learn ? rbas : NULL, mat, pivs, sc,
+                        learn || final || st->trace_level != NO_TRACER
+                        || neogb_bilin_block <= 0 ? ncl : ncols, st->fc);
             }
         }
         len_t lane = 0;

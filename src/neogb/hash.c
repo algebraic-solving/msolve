@@ -2643,7 +2643,8 @@ static void reset_matrix_columns(
 static void add_matrix_columns(
     ht_t *ht,
     hm_t * const * const rows,
-    const len_t nr
+    const len_t nr,
+    const int32_t nthrds
     )
 {
     len_t i, l;
@@ -2653,6 +2654,57 @@ static void add_matrix_columns(
     }
     hd_t *hd  = ht->hd;
     hl_t cld  = ht->cld;
+    uint64_t nt = 0;
+    for (i = 0; i < nr; ++i) {
+        nt += rows[i][LENGTH];
+    }
+    /* many terms: the threads mark the new columns, each one collects
+     * its own, the columns are sorted later */
+    if (nthrds > 1 && nt >= ((uint64_t)1 << 24)) {
+        hi_t **tc   = (hi_t **)calloc((uint64_t)nthrds, sizeof(hi_t *));
+        hl_t *tn    = (hl_t *)calloc((uint64_t)nthrds, sizeof(hl_t));
+#pragma omp parallel num_threads(nthrds) private(i, l)
+        {
+        const int tid = omp_get_thread_num();
+        hl_t sz = 1024, n = 0;
+        hi_t *c = (hi_t *)malloc((uint64_t)sz * sizeof(hi_t));
+#pragma omp for schedule(dynamic, 16)
+        for (i = 0; i < nr; ++i) {
+            const hm_t * const row  = rows[i];
+            const len_t len         = row[LENGTH] + OFFSET;
+            for (l = OFFSET; l < len; ++l) {
+                const hi_t m = row[l];
+                if (__atomic_load_n(&hd[m].idx, __ATOMIC_RELAXED) == 0
+                        && __sync_bool_compare_and_swap(&hd[m].idx, 0, 1)) {
+                    if (n == sz) {
+                        sz *= 2;
+                        c = realloc(c, (uint64_t)sz * sizeof(hi_t));
+                    }
+                    c[n++] = m;
+                }
+            }
+        }
+        tc[tid] = c;
+        tn[tid] = n;
+        }
+        hl_t add = 0;
+        for (i = 0; i < (len_t)nthrds; ++i) {
+            add += tn[i];
+        }
+        while (ht->clsz - cld < add) {
+            ht->clsz *= 2;
+        }
+        ht->cl  = realloc(ht->cl, (unsigned long)ht->clsz * sizeof(hi_t));
+        for (i = 0; i < (len_t)nthrds; ++i) {
+            memcpy(ht->cl + cld, tc[i], (uint64_t)tn[i] * sizeof(hi_t));
+            cld += tn[i];
+            free(tc[i]);
+        }
+        free(tc);
+        free(tn);
+        ht->cld = cld;
+        return;
+    }
     for (i = 0; i < nr; ++i) {
         const hm_t * const row  = rows[i];
         const len_t len         = row[LENGTH] + OFFSET;
@@ -2996,7 +3048,7 @@ static void multiplied_polys_to_matrix_rows(
         csz = 2 * csz;
     }
     free(nmiss);
-    add_matrix_columns(sht, rows, nr);
+    add_matrix_columns(sht, rows, nr, nthrds);
 }
 
 /* The terms of the row to be reduced with the header row[], as in

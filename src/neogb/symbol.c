@@ -1884,7 +1884,7 @@ static void cached_multiplied_polys_to_matrix_rows(
         rows[i]      = row;
         hrows[nh++]  = row;
     }
-    add_matrix_columns(sht, hrows, nh);
+    add_matrix_columns(sht, hrows, nh, md->nthrds);
     free(hrows);
     if (nm > 0) {
         hm_t **mrows  = (hm_t **)malloc((unsigned long)nm * sizeof(hm_t *));

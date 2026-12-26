@@ -3466,14 +3466,22 @@ restart:
        thread, a batch with a trial pass nb + GB_PASS_PRIMES. Only traces
        learned by F4 are applied this way; for an elimination order
        computed via the DRL Groebner basis, both traces, see
-       core_f4_multi(). */
+       core_f4_multi(). With several threads, no trial is made for an
+       elimination order: on the systems tried, the passes did not pay
+       off there (their cost was 0.99 to 1.8 times that of the single
+       primes of 52 bits, while with one thread they were taken on
+       chandra-12, noon8 and square1.sZ), and their trials made
+       crit_grad_d5_n4 with -e 2 --elim-drl 0 1.12 times as slow. The
+       tests set NEOGB_MULTI_FORCE to make them anyway. */
     const int bmax = nb * (GB_PASS_PRIMES + 1);
     int passes = 0;
     /* the trial pass to be made next, 1 for the first one and 2 for the
        second one, 0 if none, the time of the first one and that of a
        single prime before it */
     int pass_trial = msolve_multi_primes && fc == 0 && lthrds == 1
-      && st->zz_unit == 0 && core_f4_multi_learned(st);
+      && st->zz_unit == 0
+      && (nb == 1 || st->nev == 0 || getenv("NEOGB_MULTI_FORCE") != NULL)
+      && core_f4_multi_learned(st);
     double tptrial = 0, tstrial = 0;
     /* with several threads, the time of a single prime and the margin of
        the trial which took the passes, whose first batch is checked against

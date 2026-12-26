@@ -176,6 +176,12 @@ struct ht_t
                    * met, their idx is nonzero, see add_matrix_columns() */
     hl_t cld;     /* load of cl */
     hl_t clsz;    /* size of cl */
+    hi_t **mvt;   /* if not NULL: the index of x_v * t for the variable v
+                   * (1 <= v < evl) and the entry t is
+                   * mvt[t >> MVT_SH][(t & MVT_MASK) * (evl-1) + v-1], 0 if
+                   * it is not known, blocks are allocated on demand, see
+                   * mvt_lookup() */
+    hl_t mvtn;    /* number of blocks of mvt */
 };
 
 /* S-pair types */

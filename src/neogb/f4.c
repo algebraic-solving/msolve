@@ -926,6 +926,9 @@ static int32_t initialize_f4(
      * hash table per round, which holds only its columns, is faster. */
     if ((md->trace_level == APPLY_TRACER && bs->ght && !bs->ht->boolean) || (md->trace_level == NO_TRACER && !bs->ht->boolean && md->zz == 0 && md->fc != 2)) {
         start_matrix_columns(bs->ht);
+        if (md->trace_level == NO_TRACER) {
+            start_multiplied_variable_table(bs->ht);
+        }
     }
 
     *lbsp  = bs;

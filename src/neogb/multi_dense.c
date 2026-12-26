@@ -69,6 +69,10 @@
  * kept in Montgomery form. Without AVX2 the same steps are made lane by
  * lane with exact reductions. */
 
+#ifdef _WIN32
+#include <malloc.h> /* _aligned_malloc(), _aligned_free() */
+#endif
+
 /* pivots per panel */
 #define MLD_PANEL 32
 /* columns per group of the products */
@@ -114,12 +118,32 @@ static void *mld_alloc(
         )
 {
     void *x = NULL;
+#ifdef _WIN32
+    x = _aligned_malloc(sz > 0 ? sz : 32, 32);
+#else
     if (posix_memalign(&x, 32, sz > 0 ? sz : 32) != 0) {
+        x = NULL;
+    }
+#endif
+    if (x == NULL) {
         fprintf(stderr, "Could not allocate %lu bytes for the dense "
                 "elimination of a pass.\n", (unsigned long)sz);
         exit(1);
     }
     return x;
+}
+
+/* frees what mld_alloc() returned: on Windows it must be freed by
+ * _aligned_free() */
+static void mld_dealloc(
+        void *x
+        )
+{
+#ifdef _WIN32
+    _aligned_free(x);
+#else
+    free(x);
+#endif
 }
 
 static inline int64_t mld_sym(
@@ -250,11 +274,11 @@ static void mld_free(
     free(d->sub);
     free(d->pos);
     for (i = 0; i < d->nb && d->row != NULL; ++i) {
-        free(d->row[i]);
+        mld_dealloc(d->row[i]);
     }
     for (i = 0; i < d->nb && d->sn != NULL; ++i) {
         free(d->sc[i]);
-        free(d->sv[i]);
+        mld_dealloc(d->sv[i]);
     }
     free(d->row);
     free(d->rho);
@@ -265,7 +289,7 @@ static void mld_free(
     free(d->sn);
     free(d->sc);
     free(d->sv);
-    free(d->tv);
+    mld_dealloc(d->tv);
     free(d->tc);
 }
 
@@ -767,11 +791,11 @@ done:
     free(ink);
     free(act);
     free(kr);
-    free(Q);
-    free(Y);
-    free(Qh);
-    free(A);
-    free(Bp);
+    mld_dealloc(Q);
+    mld_dealloc(Y);
+    mld_dealloc(Qh);
+    mld_dealloc(A);
+    mld_dealloc(Bp);
     return bad;
 }
 
@@ -791,7 +815,7 @@ static int mld_split(
     const len_t nb = d->nb;
     const len_t w  = d->w;
     const len_t no = (len_t)-1;
-    free(d->tv);
+    mld_dealloc(d->tv);
     free(d->tc);
     d->tv = NULL;
     d->tc = NULL;
@@ -963,7 +987,7 @@ static void mld_fill(
         }
         s->row[r] = y;
         free(d->sc[i]);
-        free(d->sv[i]);
+        mld_dealloc(d->sv[i]);
         d->sc[i] = NULL;
         d->sv[i] = NULL;
     }
@@ -1022,7 +1046,7 @@ static len_t mld_row(
         rc[n] = d->cm[j];
         n++;
     }
-    free(y);
+    mld_dealloc(y);
     d->row[d->rho[k]] = NULL;
     return n;
 }

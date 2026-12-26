@@ -94,6 +94,22 @@ for file in bilin-lag-n10-p65521 bilin-blin-n10-gf16 bilin-lag-n10-gf256 bilin-b
             print_exit 18
         fi
     done
+    # GF(16), GF(256): -l 44 reduces random combinations of the rows dense
+    # on the D part instead of the rows (NEOGB_GF2X_PB=0 turns it off),
+    # with 1 and 8 threads
+    for t in 1 8; do
+        for pb in 0 1; do
+            NEOGB_GF2X_PB=$pb $(pwd)/msolve -g 2 -t $t -l 44 \
+                --bilinear-block=3 -f input_files/$file.ms -o test/diff/$file.res
+            if [ $? -gt 0 ]; then
+                print_exit 19
+            fi
+            diff test/diff/$file.res test/diff/$file.ref
+            if [ $? -gt 0 ]; then
+                print_exit 20
+            fi
+        done
+    done
     # NEOGB_LAZY_TBR=1: the rows to be reduced are made again in the
     # linear algebra (GF(p), -l 44) in every round
     for t in 1 4; do

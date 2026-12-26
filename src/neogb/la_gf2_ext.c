@@ -409,7 +409,8 @@ static inline len_t rows_per_group_gf2x(
  * zero, and reduced. If the normal form of one row is not zero, a
  * combination reduces to zero with probability at most 1/q, so all rows
  * reduce to zero with probability at least 1 - q^-kz if the combinations
- * do. dm is zero afterwards. */
+ * do. dm is zero afterwards unless keep is set and the test fails, then
+ * it holds the combinations reduced by the known pivots. */
 static int zero_test_rows_gf2x(
         uint8_t *dm,
         const mat_t * const mat,
@@ -420,6 +421,7 @@ static int zero_test_rows_gf2x(
         const len_t to,
         const len_t kz,
         uint64_t rng,
+        const int keep,
         const gf2x_t * const t
         )
 {
@@ -471,11 +473,31 @@ static int zero_test_rows_gf2x(
             break;
         }
     }
-    if (!zero) {
+    if (!zero && !keep) {
         memset(dm + (uint64_t)GF_NR * ncl, 0,
                 (uint64_t)GF_NR * (ncols - ncl));
     }
     return zero;
+}
+
+/* NEOGB_GF2X_PB=0 turns probabilistic_AB_CD_linear_algebra_gf2x() off */
+static inline int gf2x_pb_wanted(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("NEOGB_GF2X_PB");
+        v = e != NULL ? atoi(e) : 1;
+    }
+    return v;
+}
+
+/* the number of combinations of a range of rows which have to reduce to
+ * zero in probabilistic_AB_CD_linear_algebra_gf2x(): (q-1)^z >= 2^64 */
+static inline len_t zt_zero_lanes_gf2x(
+        const gf2x_t * const t
+        )
+{
+    return t == gf2x_tables ? 17 : 9;
 }
 
 /* the blocks of a matrix are tested as long as most of the tested blocks
@@ -705,7 +727,7 @@ static void exact_sparse_reduced_echelon_form_gf2x(
                     (uint64_t)ncols * GF_NR);
         }
         const int zero = zero_test_rows_gf2x(drm[tid], mat, tbr, upivs, pivs,
-                rs, re, kz, zt_seed_gf2x(b0, nb), t);
+                rs, re, kz, zt_seed_gf2x(b0, nb), 0, t);
         if (zero) {
             for (i = rs; i < re; ++i) {
                 free(upivs[i]);
@@ -933,7 +955,7 @@ static uint8_t **sparse_AB_CD_linear_algebra_gf2x(
         const len_t rs = b0 * gpb * gl;
         const len_t re = (b0 + nb) * gpb * gl < nrl ? (b0 + nb) * gpb * gl : nrl;
         const int zero = zero_test_rows_gf2x(dz, mat, tbr, upivs, pivs, rs,
-                re, kz, zt_seed_gf2x(b0, nb), t);
+                re, kz, zt_seed_gf2x(b0, nb), 0, t);
         if (zero) {
             for (gi = rs; gi < re; ++gi) {
                 free(upivs[gi]);
@@ -1087,6 +1109,171 @@ static uint8_t **exact_dense_linear_algebra_gf2x(
     return nps;
 }
 
+/* -l 44 for matrices whose rows to be reduced are dense on the columns of
+ * the D part: as sparse_AB_CD_linear_algebra_gf2x() followed by
+ * exact_dense_linear_algebra_gf2x(), but the rows are not reduced one by
+ * one. The rows are handed out in ranges of blocks as in the zero test of
+ * exact_sparse_reduced_echelon_form_gf2x(). For a range, GF_NR random
+ * combinations of its rows with nonzero multipliers are reduced by the
+ * known pivots at once, see zero_test_rows_gf2x(), and then each of them
+ * by the dense new pivots, the ones of all threads; a remainder that is
+ * not zero becomes a new pivot. This is repeated with new combinations
+ * until zneed combinations reduced to zero. If a row of the range does
+ * not reduce to zero by the known and the new pivots in the end, each of
+ * these combinations reduces to zero with probability at most 1/(q-1):
+ * its multipliers are nonzero and independent of the pivots it is reduced
+ * by, the pivots only grow, and if the multipliers of all rows but one
+ * row r are fixed, at most one multiplier of r makes the combination
+ * reduce to zero. So the result is the one of the exact linear algebra
+ * with probability at least 1 - (q-1)^-zneed >= 1 - 2^-64 per range.
+ * A range costs one reduction by the known pivots per GF_NR combinations
+ * instead of one per GF_NR rows, i.e. the cost follows the rank of the
+ * rows, not their number. Returns the new pivots as
+ * exact_dense_linear_algebra_gf2x() does. */
+static uint8_t **probabilistic_AB_CD_linear_algebra_gf2x(
+        mat_t *mat,
+        const bs_t * const tbr,
+        const bs_t * const bs,
+        md_t *st
+        )
+{
+    len_t i, j;
+
+    const len_t ncols = mat->nc;
+    const len_t nrl   = mat->nrl;
+    const len_t ncl   = mat->ncl;
+    const len_t ncr   = mat->ncr;
+    const int32_t nthrds  = st->nthrds;
+    const gf2x_t * const t = gf2x_table(st->fc);
+    const len_t zneed = zt_zero_lanes_gf2x(t);
+
+    hm_t **pivs   = (hm_t **)calloc((uint64_t)ncols, sizeof(hm_t *));
+    mat->cf_8     = realloc(mat->cf_8,
+            (uint64_t)(nrl + mat->nru) * sizeof(cf8_t *));
+    j = nrl;
+    for (i = 0; i < mat->nru; ++i) {
+        mat->cf_8[j]       = bs->cf_8[mat->rr[i][COEFFS]];
+        mat->rr[i][COEFFS] = j;
+        ++j;
+    }
+    hm_t *kpivs   = reducer_rows_to_block(mat);
+    memcpy(pivs, mat->rr, (uint64_t)mat->nru * sizeof(hm_t *));
+
+    hm_t **upivs  = mat->tr;
+    uint8_t **nps = (uint8_t **)calloc((uint64_t)ncr, sizeof(uint8_t *));
+
+    const len_t gl  = GF_NR;
+    const len_t ngr = (nrl + gl - 1) / gl;
+    /* blocks of up to GF2X_ZT_GROUPS groups, but at least two blocks per
+     * thread where possible: the first ranges of a matrix are a block */
+    len_t gpb = ngr / (2 * (len_t)nthrds);
+    gpb = gpb < 1 ? 1 : (gpb > GF2X_ZT_GROUPS ? GF2X_ZT_GROUPS : gpb);
+    const len_t nbl = (ngr + gpb - 1) / gpb;
+    len_t nextb = 0;
+    /* after a round whose rows all reduced to zero the rows are split
+     * evenly between the threads: a range that reduces to zero costs one
+     * reduction by the known pivots, whatever its size */
+    const int even = st->zt_prev_zero;
+#pragma omp parallel num_threads(nthrds) private(i, j)
+    {
+    void *raw   = NULL;
+    uint8_t *dm = gf2x_alloc_aligned(&raw, (uint64_t)ncols * GF_NR);
+    uint8_t *dr = (uint8_t *)malloc((uint64_t)ncr * sizeof(uint8_t));
+    zt_ranges_t zr;
+    zr.sp = 0;
+    zr.s  = even ? (nbl + (len_t)nthrds - 1) / (len_t)nthrds : 4;
+    len_t b0, nb;
+    for (;;) {
+        if (even) {
+            b0 = __atomic_fetch_add(&nextb, zr.s, __ATOMIC_RELAXED);
+            if (b0 >= nbl) {
+                break;
+            }
+            nb = b0 + zr.s <= nbl ? zr.s : nbl - b0;
+        } else if (!zt_next_range_gf2x(&zr, &nextb, nbl, nthrds, 1, &b0, &nb)) {
+            break;
+        }
+        const len_t rs = b0 * gpb * gl;
+        const len_t re = (b0 + nb) * gpb * gl < nrl ? (b0 + nb) * gpb * gl : nrl;
+        len_t nz = 0, nn = 0, rd = 0;
+        while (nz < zneed) {
+            const uint64_t seed = zt_seed_gf2x(b0, nb)
+                ^ ((uint64_t)(rd + 1) * 0xd6e8feb86659fd93ULL);
+            rd++;
+            if (zero_test_rows_gf2x(dm, mat, tbr, upivs, pivs, rs, re, GF_NR,
+                        seed, 1, t)) {
+                nz += GF_NR;
+                break;
+            }
+            uint64_t nzm = 0;
+            len_t lane;
+            for (j = ncl; j < ncols; ++j) {
+                const uint8_t * const d = dm + (uint64_t)GF_NR * j;
+                if (gf2x_lanes_zero(d)) {
+                    continue;
+                }
+                for (lane = 0; lane < GF_NR; ++lane) {
+                    nzm |= (uint64_t)(d[lane] != 0) << lane;
+                }
+            }
+            nz += GF_NR - (len_t)__builtin_popcountll(nzm);
+            for (lane = 0; lane < GF_NR && nz < zneed; ++lane) {
+                if (((nzm >> lane) & 1) == 0) {
+                    continue;
+                }
+                for (j = 0; j < ncr; ++j) {
+                    dr[j] = dm[(uint64_t)GF_NR * (ncl + j) + lane];
+                }
+                len_t c = 0;
+                int k   = 0;
+                do {
+                    c = reduce_dense_row_by_dense_pivots_gf2x(dr, c, nps, ncr, t);
+                    if (c == ncr) {
+                        nz++;
+                        break;
+                    }
+                    uint8_t *piv = (uint8_t *)malloc((uint64_t)(ncr-c) * sizeof(uint8_t));
+                    gf2x_mul_region(piv, dr+c, ncr-c, t->inv[dr[c]], t, 0);
+                    k = __sync_bool_compare_and_swap(&nps[c], NULL, piv);
+                    if (k == 0) {
+                        free(piv);
+                    } else {
+                        nn++;
+                    }
+                } while (!k);
+            }
+            memset(dm + (uint64_t)GF_NR * ncl, 0, (uint64_t)GF_NR * ncr);
+        }
+        for (i = rs; i < re; ++i) {
+            free(upivs[i]);
+            upivs[i] = NULL;
+        }
+        if (even) {
+            continue;
+        }
+        /* the range grows unless it gave many new pivots */
+        const len_t s0 = zr.s;
+        zt_after_test_gf2x(&zr, 1, b0, nb);
+        if (4 * nn > GF_NR - zneed) {
+            zr.s = 2 * nn > GF_NR - zneed ? (s0 > 1 ? s0 / 2 : 1) : s0;
+        }
+    }
+    free(raw);
+    free(dr);
+    }
+
+    free(kpivs);
+    free(pivs);
+
+    len_t npivs = 0;
+    for (i = 0; i < ncr; ++i) {
+        npivs += nps[i] != NULL;
+    }
+    st->np = mat->np = npivs;
+
+    return nps;
+}
+
 /* converts the dense pivots dm, see exact_dense_linear_algebra_gf2x(),
  * to sparse rows in mat->tr from the right to the left */
 static void convert_to_sparse_matrix_rows_gf2x(
@@ -1158,9 +1345,18 @@ static void exact_sparse_linear_algebra_gf2x(
     }
     if (st->in_final_reduction_step == 0 && mat->nrl > 0
             && 2 * nnz >= (uint64_t)mat->nrl * mat->ncr) {
-        uint8_t **dm = sparse_AB_CD_linear_algebra_gf2x(mat, tbr, bs, st);
+        uint8_t **dm = NULL;
+        const int prob = st->laopt == 44 && !st->nf
+            && mat->nrl >= 2 * GF_NR && gf2x_pb_wanted();
+        if (prob) {
+            dm = probabilistic_AB_CD_linear_algebra_gf2x(mat, tbr, bs, st);
+        } else {
+            dm = sparse_AB_CD_linear_algebra_gf2x(mat, tbr, bs, st);
+        }
         if (mat->np > 0) {
-            dm  = exact_dense_linear_algebra_gf2x(dm, mat, st);
+            if (!prob) {
+                dm  = exact_dense_linear_algebra_gf2x(dm, mat, st);
+            }
             interreduce_dense_matrix_gf2x(dm, mat->ncr, st->nthrds,
                     gf2x_table(st->fc));
         }

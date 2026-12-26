@@ -319,6 +319,22 @@ rounds that reduce to zero are then fewer and larger (p4 n14 over p65521: 12.8 s
 to 10.5 s, 1.71 GB to 2.08 GB; over GF(16) 13.2 s to 10.7 s, 1.57 GB to
 1.91 GB; the larger inputs p3 n22 and p5 n14 are above the limit and unchanged).
 
+Over GF(16) and GF(256) with `-l 44`, the rows to be reduced of a matrix with
+at least 128 of them are not reduced one by one: 64 random combinations of a
+block of rows are reduced by the known pivots, and each combination that does
+not reduce to zero is reduced dense on the columns without a known pivot and
+becomes a new pivot. A block is done once at least 17 (GF(16)) or 9 (GF(256))
+combinations reduce to zero, so the failure probability of a block is at most
+`2^-64` (blin p3 n22 with 8 threads: 19.2 s to 13.0 s over GF(16), 20.5 s to
+13.8 s over GF(256)). `NEOGB_GF2X_PB=0` reduces the rows one by one instead.
+
+F4 keeps the products of the terms of the basis elements by a variable in a
+table (`NEOGB_MVT=0` turns it off): in the bilinear computations about 90% of
+the terms of the matrices are those of multiples by a single variable, and
+the same few products recur in every round (p4 n14: 263 million products,
+137916 different ones). With several threads the rows of the multiples are
+then made again in every round instead of being kept between the rounds.
+
 # Solving over the real numbers
 
 When the input polynomial system has rational coefficients and when 

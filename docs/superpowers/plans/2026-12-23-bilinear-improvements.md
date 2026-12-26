@@ -292,3 +292,48 @@ Overall, reference 3f3e3a70 -> 503dd335 (medians of 3; p5 one run each, t8):
 | blin p5 n14 GF(p) | | 182.1 -> 143.0 s, 11.99 -> 11.98 GB |
 
 Memory is unchanged (within 0.3%).
+
+### Results, fifth pass (structure, GF(256); branch bilinear-opt3)
+
+`-l 44 --bilinear-block=p`, t1 on core 4, t8 on cores 4-11, medians of 3 interleaved runs unless noted, outputs byte-identical (md5) to pr-bilinear 1524dc49 on every input and field (GF(p) p65521 and 2^31-1, GF(16), GF(256); the GF(256) p4/p5 and the 31 bit inputs were made with `mkgf.py` into `bil/pk/`).
+
+Structure found (round profiles with temporary timers; p3 n22 GF(256) t8, 20.6 s):
+
+- The time is in two kinds of rounds: the round with 34406 pairs and 1259 new elements spent 4.99 s in the sparse reduction of the 34406 rows (phase 1 of the ABCD path) plus 0.89 s in the dense echelon of D. The final zero round (148896 rows) cost 3.1 s of linear algebra and 3.5 s of making the rows (hashing the multiplied terms).
+- The rows are multiples of few terms: in the zero round of p4 n14 GF(256), 263 million products of a basis term by a degree-1 multiplier hit only 137916 distinct (term, variable) pairs over 7786 distinct terms (clustered in 186 blocks of 64 term indices). Degree-1 multipliers carry about 90% of all terms. This is the multiplier (Kronecker-like) structure: the same products recur in every row and every round.
+- Symbolic preprocessing: making the rows is almost all of it (0.35 of 0.36 s in a typical round); the reducer search is negligible.
+- Gebauer-Möller already gives a minimal set of pairs here: 0 of 65926 pairs of the p4 n14 zero round can be removed by the longer-chain criterion.
+- In the rounds with new elements most of the 64 random combinations of a block reduce to zero, the few that do not span the new pivots. Reducing the combinations instead of the rows works also outside the zero rounds.
+
+| idea | outcome | numbers (before -> after) |
+|---|---|---|
+| GF(16)/GF(256) `-l 44`: reduce 64 random combinations of a block of rows by the known pivots, reduce the nonzero ones dense on D against the new pivots (CAS insert), done after 17 / 9 zero lanes (`2^-64`), `NEOGB_GF2X_PB=0` off | **kept** (4cb8d916), test in `diff_bilinear.sh` | t8 blin p3 n22 GF(16) 19.17 -> 13.04 s, GF(256) 20.50 -> 13.77 s; lag p3 n22 3.92 -> 3.32 / 3.95 -> 3.62 s; blin p4 n14 6.28 -> 5.35 / 6.71 -> 5.61 s; lag p4 n14 11.39 -> 9.93 / 12.38 -> 10.70 s; blin p4 n16 27.14 -> 24.91 / 29.49 -> 26.89 s; lag p4 n16 56.85 -> 48.21 / 60.70 -> 52.02 s; memory unchanged |
+| blocks of gpb = clamp(rows/(2 threads 64), 1, 8) groups of 64 rows vs fixed 8/2/1 | adaptive kept | lag p4 n14 GF(256) 11.48 -> 10.8 s |
+| first range of 4 blocks vs 1 or all | 4 kept | lag -3% |
+| `NEOGB_ZT_MIN_ROWS` 1024 / 256 with the new path | dropped | p3 n22 GF(16) 13.28 -> 14.31 / 14.93 s |
+| rescue of failed zero tests by the sparse path | dropped | 0 of 8 rescues succeeded (lag p4 n16 GF(16), blin p4 n16 GF(256), lag p3 n22 GF(16)) |
+| collect the new columns of the symbolic preprocessing with several threads (CAS mark, per thread lists) from 2^24 terms | **kept** (6a3a1064) | t8 p3 n22 GF(p) 19.79 -> 18.00 s, blin p4 n14 GF(256) 5.49 -> 5.23 s; threshold 2^20 made kat14-31 t8 +2.5%, 2^24 neutral (10.18 / 10.19 s); kat13 t1, noon8 t8 neutral |
+| table of the products of the basis terms by a variable (`bht->mvt`, blocks of 64 terms, atomic fill, `NEOGB_MVT=0` off) | **kept** (1e78cf37) | t8 blin p4 n14 GF(256) 5.30 -> 4.82 s, GF(p) 7.52 -> 6.99 s; t1 GF(16) 17.21 -> 15.41 s; noon8-31 2.17 -> 2.04 s; kat13 t1, kat14 t8 neutral; memory unchanged |
+| drop the row cache `md->rc` while the mvt table is on, with several threads | **kept** (cb98c799), test `NEOGB_MVT=0/1` in `diff_bilinear.sh` | t8 blin p4 n14 GF(p) 7.11 s / 2.07 GB -> 6.60 s / 1.80 GB; lag p4 n14 GF(256) 9.21 s / 2.20 GB -> 8.28 s / 1.69 GB; t4 blin GF(p) 8.56 -> 8.30 s, lag GF(256) 11.9 -> 11.1 s; eco13-31 1.75 -> 1.59 s; kat14-31 t8 10.24 -> 10.33 s; grobx corpus (griffin, anemoi, biomdcl-147, biomd-200, mqod-18x36, minrank t1) within 1%; katsura-15 t8 67.9 -> 64.9 s, chandra-16 262 -> 265 s, mq-13 8.85 -> 8.70 s (1 run each) |
+| the same with one thread | dropped | the kept rows win at t1: lag p4 n14 GF(p) 42 -> 48 s (+14%), blin p4 n14 GF(p) 21.4 -> 23.5 s, lag GF(256) 30.4 -> 33.3 s, blin GF(16) 14.0 -> 15.1 s, for 15-30% less memory |
+| 3-stage prefetch pipeline in the find stage of the row making | dropped | 5.22 vs 5.27 s, 7.64 vs 7.56 s |
+| removal of pairs by the longer-chain criterion | not done | 0 of 65926 pairs removable |
+| GF(p) `-l 44`: dynamic ranges of 64 lanes as for GF(2^k) | not done | GF(p) uses 32 lanes (p65521) / 16 (31 bit) and static blocks; the gap to GF(2^k) remains the main lever |
+
+Overall, pr-bilinear 1524dc49 -> cb98c799 (medians of 3 interleaved runs; p5 n14 and p3 n26 one run each; all md5 identical):
+
+| input | GF(p) 65521 | GF(p) 2^31-1 | GF(16) | GF(256) |
+|---|---|---|---|---|
+| blin p4 n14 t1 | 25.67 -> 23.17 s, 2.01 GB = | | 21.09 -> 14.90 s, 1.88 GB = | 22.34 -> 15.71 s, 1.99 GB = |
+| lag p4 n14 t1 | 47.87 -> 44.32 s, 1.81 GB = | | 39.86 -> 29.21 s, 2.00 GB = | 42.47 -> 30.75 s, 2.12 GB = |
+| blin p4 n14 t8 | 8.09 -> 6.67 s, 2.07 -> 1.80 GB | 9.99 -> 8.50 s, 2.08 -> 1.84 GB | 6.07 -> 4.02 s, 1.91 -> 1.65 GB | 6.61 -> 4.30 s, 2.03 -> 1.76 GB |
+| lag p4 n14 t8 | 16.48 -> 14.35 s, 1.98 -> 1.64 GB | 20.44 -> 19.14 s, 2.05 -> 1.72 GB | 11.49 -> 8.16 s, 2.08 -> 1.58 GB | 12.33 -> 8.56 s, 2.20 -> 1.70 GB |
+| blin p4 n16 t8 | 27.67 -> 23.51 s, 5.15 -> 4.62 GB | | 27.39 -> 20.51 s, 4.68 -> 4.15 GB | 29.32 -> 22.75 s, 4.97 -> 4.40 GB |
+| lag p4 n16 t8 | 59.36 -> 52.30 s, 4.17 -> 4.03 GB | | 56.27 -> 38.94 s, 4.15 -> 3.58 GB | 60.77 -> 41.80 s, 4.36 -> 3.79 GB |
+| blin p3 n22 t8 | 19.40 -> 16.17 s, 5.96 -> 5.69 GB | | 19.06 -> 9.67 s, 5.62 -> 5.08 GB | 20.29 -> 10.34 s, 5.97 -> 5.39 GB |
+| lag p3 n22 t8 | 9.93 -> 9.16 s, 0.77 -> 0.72 GB | | 3.67 -> 3.00 s, 0.43 -> 0.36 GB | 3.91 -> 3.16 s, 0.47 -> 0.39 GB |
+| blin p5 n14 t8 | 142.1 -> 119.7 s, 11.98 -> 11.44 GB | | 112.2 -> 76.2 s, 11.03 -> 10.41 GB | 123.7 -> 81.5 s, 11.66 -> 10.97 GB |
+| blin p3 n26 t8 | 98.5 -> 82.7 s, 16.01 -> 15.75 GB | | | |
+| lag p3 n26 t8 | 38.8 -> 37.9 s, 1.79 -> 1.50 GB | | | |
+
+Non-bilinear (`-l 2`): kat13-31 t1 5.39 -> 5.34 s, kat14-31 t8 10.33 -> 10.25 s, eco13-31 t8 1.72 -> 1.69 s, noon8-31 t8 2.12 -> 2.06 s, cyclic-9 p65521 t8 8.86 -> 8.01 s, 1.34 -> 0.80 GB. `make check`: 139 of 139 pass.

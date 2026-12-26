@@ -29,6 +29,16 @@
 #include <string.h> /* for memset et al. */
 #include <limits.h>
 #include <math.h>
+#include <flint/flint.h>
+
+/* From FLINT 3.7 on, FLINT's dense linear algebra modulo word-size primes
+ * (nmod_mat_inv, nmod_mat_mul) is faster than msolve's own on the dense
+ * blocks of the matrices of an applied trace, whose pivot columns are
+ * known, see LA_FF(known_pivots_dense_rref) in la_ff_common.c. With an
+ * older FLINT, msolve keeps its own dense linear algebra there. */
+#if __FLINT_RELEASE >= 30700
+#define NEOGB_FLINT_DENSE_LA
+#endif
 
 /* check if OpenMP is available */
 #ifdef _OPENMP
@@ -351,6 +361,9 @@ struct td_t
     hm_t *nlms;   /* hashes of new leading monomials represented
                    * in basis hash table */
     rba_t **rba;  /* reducer binary array for each to be reduced row */
+    uint64_t *trw; /* multiply-adds of the reduction of each row to be
+                    * reduced by its known pivots, see construct_trace() */
+    len_t ld0;    /* basis index of the first new element of the round */
     deg_t deg;    /* degree of elements in trace */
     len_t rld;    /* load of reducer rows information*/
     len_t tld;    /* load of to be reduced rows information*/
@@ -383,10 +396,30 @@ struct tc_t
     hi_t *hc;     /* if not NULL, the positions of the columns ncl,...,nc-1
                    * in the hash table of the input basis, which the
                    * applications of the trace share */
+    hm_t *npc;    /* if not NULL, the columns of the new pivots of the
+                   * round by increasing column, set by the first
+                   * application of the trace with this matrix whose new
+                   * elements have the lead terms of the trace, see
+                   * record_new_pivot_columns(); always NULL without
+                   * NEOGB_FLINT_DENSE_LA */
     len_t nru;    /* number of reducer rows */
     len_t nrl;    /* number of to be reduced rows */
     len_t ncl;    /* number of known pivot columns */
     len_t ncr;    /* number of other columns */
+    uint32_t mlt[2]; /* the least times of the applications of the round
+                      * in the passes of multi.c, in multiples of 1e-7 s,
+                      * with the rows reduced one after the other (mlt[0])
+                      * and by the dense elimination with the known pivots
+                      * (mlt[1]), 0 if not measured yet, see
+                      * ml_dense_choice(); updated atomically */
+    uint8_t mlno;    /* 1 if the passes eliminate the round row by row
+                      * only: its dense elimination would take too much
+                      * room, see mld_too_large(); set atomically */
+    uint32_t slt[2]; /* the least times of the eliminations of the dense
+                      * block of the round in the applications at single
+                      * primes, as mlt: by msolve's dense linear algebra
+                      * (slt[0]) and by FLINT with the known pivots npc
+                      * (slt[1]), see LA_FF(flint_dense_choice) */
 };
 
 /* possible trace levels */
@@ -426,6 +459,9 @@ struct trace_t
     len_t bsz;    /* number of basis elements, i.e. size of bsp */
     hl_t tceld;   /* load of the basis hash table at the start of the
                    * application of the trace when tc was stored */
+    len_t *mlf;   /* if not NULL, the basis elements whose coefficients
+                   * the passes of multi.c free after each round of tc,
+                   * see ml_last_uses(); set once all of tc is stored */
     /* work of one application of the trace, the same for all primes,
      * summed over its rounds when it is learned: the multiply-adds of the
      * reductions of the rows by the known pivots, the terms of the rows
@@ -479,6 +515,59 @@ typedef struct
 #define RC_WINDOW       100000
 #define RC_MIN_PERCENT  45
 #define RC_BAD_WINDOWS  2
+
+/* The data of the relearning of a trace without the rows to be reduced
+ * of the elements it does not need, see relearn_trace() in lifting-gb.c.
+ * When the trace is applied at the prime of its learning, rec[r] != 0 for
+ * the rounds r whose rows are recorded in the coordinates of their new
+ * elements, see record_round(): ta[r] holds them by increasing lead
+ * column, tcel[r][q] being the new element (offset in the round) of the
+ * q-th lead column. When the trace is learned again, only the rows to be
+ * reduced whose keys (see relearn_row_key()) are in keep are kept, and
+ * the lead terms of the new elements are looked up in lms, see
+ * relearn_check_lead_terms(). */
+/* the most new elements of a round whose rows are recorded, see rl_t:
+ * its matrix is inverted, see greedy_drop_rows() in f4.c */
+#define RL_MAX_ROUND 6000
+typedef struct rl_t rl_t;
+struct rl_t
+{
+    const uint8_t *rec;
+    uint32_t **ta;
+    len_t **tcel;
+    uint32_t *dm;         /* the rows of the current round reduced by the
+                           * known pivots, ncr entries each, see
+                           * record_round() */
+    const uint64_t *keep; /* sorted keys of the rows to be reduced kept */
+    len_t nkeep;
+    len_t nin;            /* number of input elements */
+    const uint64_t *lms;  /* lead terms of the elements of the first trace
+                           * with their round and whether they are expected,
+                           * sorted, see trace_dead_rows() */
+    len_t nlms;
+    uint8_t *seen;        /* seen[i] if the lead term lms[i] was given */
+    uint8_t *badr;        /* rounds of the first trace whose unexpected lead
+                           * terms were given */
+    int64_t fnew;         /* the first round giving a lead term of no
+                           * element of the first trace, times 2, plus 1 if
+                           * no row was dropped before; -1 if none */
+    uint64_t ndrop;       /* rows to be reduced dropped */
+};
+
+/* the key of the row m * g of a trace, g the basis element of index bi and
+ * lead term lm: the index if g is one of the nin input elements, else the
+ * lead term, which does not depend on the elements of the run before it,
+ * see rl_t */
+static inline uint64_t relearn_row_key(
+        const len_t bi,
+        const hm_t lm,
+        const len_t nin,
+        const hm_t m
+        )
+{
+    const uint64_t g = bi < nin ? bi : (0x80000000u | (uint32_t)lm);
+    return (g << 32) | (uint32_t)m;
+}
 
 typedef struct md_t md_t;
 struct md_t
@@ -594,6 +683,7 @@ struct md_t
                            * run hands over which F4 still has to reduce:
                            * bit b of row a, b < a, see sg_keep_pairs() */
     len_t sg_nkeep;       /* number of rows of sg_keep */
+    rl_t *rl;             /* NULL unless a trace is relearned, see rl_t */
     /* the CPU time after which the run stops with the error 5, 0 for none,
      * see core_f4() */
     double run_deadline;

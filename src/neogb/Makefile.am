@@ -28,6 +28,7 @@ EXTRA_DIST	=		basis.h \
 								engine.c \
 								f4.c \
 								multi.c \
+								multi_dense.c \
 								sigf4.c \
 								f4sat.c \
 								gf2_ext.c \

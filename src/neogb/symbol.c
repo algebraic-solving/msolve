@@ -2348,7 +2348,10 @@ static void symbolic_preprocessing(
             break;
         }
         if (sht->cl != NULL && md->zz == 0 && !md->in_final_reduction_step
-                && md->trace_level == NO_TRACER && !bht->boolean) {
+                && md->trace_level == NO_TRACER && !bht->boolean
+                && (bht->mvt == NULL || md->nthrds == 1)) {
+            /* with the products by a variable in bht->mvt and several
+             * threads making the rows again is cheaper than keeping them */
             cached_multiplied_polys_to_matrix_rows(md, mat->rr + nrr, nr, red,
                     hs, ems, polys, sht, bht);
         } else {

@@ -303,8 +303,8 @@ highest degree in the first `K` variables. The final rounds of these
 computations consist of pairs that all reduce to zero. Either they are
 tested in groups with `-l 44` (probabilistic, also over GF(16) and GF(256),
 where a block of rows is only tested if the matrix has at least 8192 rows to
-be reduced: `NEOGB_ZT_MIN_ROWS` changes this; the failure probability of a
-block is at most `q^-32`), or the computation stops as soon as the leading
+be reduced: `NEOGB_ZT_MIN_ROWS` changes this; see "Error probability of
+`-l 44` over GF(16) and GF(256)" below), or the computation stops as soon as the leading
 ideal of the basis has `D` standard monomials, with `--hilbert-dim=D`, if
 `D` is the (exact) dimension of the quotient. `--hilbert-dim=auto` computes
 `D` by a first run, which costs about as much as the whole computation, so it
@@ -327,6 +327,26 @@ becomes a new pivot. A block is done once at least 17 (GF(16)) or 9 (GF(256))
 combinations reduce to zero, so the failure probability of a block is at most
 `2^-64` (blin p3 n22 with 8 threads: 19.2 s to 13.0 s over GF(16), 20.5 s to
 13.8 s over GF(256)). `NEOGB_GF2X_PB=0` reduces the rows one by one instead.
+
+### Error probability of `-l 44` over GF(16) and GF(256)
+
+`-l 44` is probabilistic: a block of rows whose combinations reduce to zero is
+discarded, and if one of its rows does not reduce to zero, an element of the
+Groebner basis is missing and the result is wrong. The combinations have
+uniform nonzero multipliers, so each of them reduces to zero by chance with
+probability at most `1/(q-1)`, and the probability that a block is discarded
+wrongly is
+
+- at most `2^-64` per block with the default (`NEOGB_GF2X_PB=1`): a block is
+  done after 17 (GF(16)) resp. 9 (GF(256)) combinations that reduce to zero,
+  `15^-17 < 2^-66`, `255^-9 < 2^-71`;
+- at most `15^-32 < 2^-125` (GF(16)) resp. `255^-32 < 2^-255` (GF(256)) per
+  block with `NEOGB_GF2X_PB=0`, which tests a block by 32 combinations at once
+  (64 on AVX512 builds), but is slower (above).
+
+A computation tests many blocks, the bound of a whole computation is the bound
+per block times the number of blocks tested.
+Use `-l 2` (the default) when an exact result is needed.
 
 F4 keeps the products of the terms of the basis elements by a variable in a
 table (`NEOGB_MVT=0` turns it off): in the bilinear computations about 90% of

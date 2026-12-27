@@ -252,7 +252,11 @@ static inline void display_help(char *str){
   display_option_help_noopt("     (probabilistic).\n");
   display_option_help_noopt("44 - sparse linearization (probabilistic), also over\n");
   display_option_help_noopt("     GF(16) and GF(256) where only blocks of rows of\n");
-  display_option_help_noopt("     large matrices are tested.\n");
+  display_option_help_noopt("     large matrices are tested. Over GF(16) and\n");
+  display_option_help_noopt("     GF(256) a block of rows that does not reduce to\n");
+  display_option_help_noopt("     zero can be taken for zero with probability up\n");
+  display_option_help_noopt("     to 2^-64 per block (NEOGB_GF2X_PB=0: at most\n");
+  display_option_help_noopt("     2^-125 resp. 2^-255, slower).\n");
   display_option_help_noopt("45 - as 44 over prime fields, then the basis is\n");
   display_option_help_noopt("     proven exactly, computed again with 2 if the\n");
   display_option_help_noopt("     proof fails; the result is exact. Faster where\n");

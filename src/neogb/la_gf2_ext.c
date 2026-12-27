@@ -407,9 +407,10 @@ static inline len_t rows_per_group_gf2x(
  * ..., upivs[to-1] reduce to zero by the known pivots: GF_NR combinations
  * with random nonzero multipliers are formed in the lanes of dm, which is
  * zero, and reduced. If the normal form of one row is not zero, a
- * combination reduces to zero with probability at most 1/q, so all rows
- * reduce to zero with probability at least 1 - q^-kz if the combinations
- * do. dm is zero afterwards unless keep is set and the test fails, then
+ * combination with uniform nonzero multipliers reduces to zero with
+ * probability at most 1/(q-1), so a block with a nonzero row passes the
+ * test with probability at most (q-1)^-GF_NR (GF_NR is 64 with AVX512,
+ * else 32). dm is zero afterwards unless keep is set and the test fails, then
  * it holds the combinations reduced by the known pivots. */
 static int zero_test_rows_gf2x(
         uint8_t *dm,

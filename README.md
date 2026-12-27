@@ -294,6 +294,53 @@ saves the memory of the rows (blin p3 n26 over p65521: 23.3 GB to 16.2 GB, and
 to 8.86 GB at the same time) and costs time where the matrices are smaller than
 the memory is (p3 n22: 5.95 GB to 4.75 GB, but 28.8 s to 30.8 s).
 
+Over GF(p) with 2^8 < p < 2^31, `-l 44` (and `45`, and `46` with several
+threads) hands the rows to be reduced out in ranges that grow twice as large
+after each range (after a round without new elements each thread takes one
+range with its share of the terms of the rows). For a range, 32 (16 for primes above 2^16;
+half as many without AVX-512) random combinations of its rows with nonzero
+multipliers are reduced at once by the known pivots and the new pivots found
+so far; each combination that does not reduce to zero is reduced by the new
+pivots and becomes a new pivot. A range is done once `z` combinations reduced
+to zero (see below). If all combinations of a reduction give new pivots, a
+large range goes on with its first half and its second half is a range of
+its own. Rows to be reduced that are kept as headers (`NEOGB_LAZY_TBR`) are
+made while the combinations are formed and freed at once. On the bilinear
+inputs p4 n14 this takes 13-19% off with 8 threads and 9-15% with one thread
+(primes of 16, 30 and 31 bits), lag p3 n26 over p65521 39.3 s to 15.9 s and
+blin p3 n26 86.9 s / 14.8 GB to 81.3 s / 11.1 GB with 8 threads (see
+`docs/superpowers/plans/2026-12-23-bilinear-improvements.md`).
+`NEOGB_FF_PB=0` turns it off: then the rows are reduced in the blocks
+described above.
+
+### Error probability of `-l 44` over GF(p)
+
+A range (resp. block) of rows whose combinations reduce to zero is
+discarded; if one of its rows does not reduce to zero, an element of the
+Groebner basis is missing and the result is wrong. A combination with
+uniform nonzero multipliers in `[1,m]` reduces to zero by chance with
+probability at most `1/m`, so the probability that a range (block) is
+discarded wrongly is
+
+- at most `2^-64` per range with the default (`NEOGB_FF_PB=1`): the
+  multipliers are uniform in `[1,p-1]` (up to a relative error below
+  `2^-22`) and a range is done after the least number `z` of zero
+  combinations with `(p-1)^z >= 2^64`: `z = 5` for 65521
+  (`65520^-5 < 2^-79`), `z = 4` for `2^16 < p <= 2^(64/3)+1` (about
+  2.64 million), `z = 3` above, up to `2^31` (`(2^31-2)^-3 < 2^-92`), and
+  at most 8 for the smallest primes (`256^-8 = 2^-64` for 257);
+- at most about `2^-30` per block with `NEOGB_FF_PB=0` (and with `-l 46` and
+  one thread): a block is done after the least number `zs` of zero
+  combinations with `(p-1)^zs >= 2^31`, i.e. 2 for `p >= 2^16`, and above
+  `2^16` the multipliers are below `2^15`, so the bound is
+  `(p-1)^-zs <= 2^-31` for `p < 2^16` and `(2^15-1)^-2`, about `2^-30`,
+  above.
+
+A computation tests many ranges (blocks), the bound of a whole computation
+is the bound per range (block) times the number of ranges (blocks) tested.
+`-l 45` proves the result and is exact; use `-l 2` (the default) when an
+exact result is needed.
+
 ## Bilinear systems
 
 For systems of two groups of variables in which every equation is bilinear

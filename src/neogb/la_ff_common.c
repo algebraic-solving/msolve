@@ -1562,7 +1562,8 @@ static len_t LA_FF(probabilistic_reduce_block)(
         len_t bctr  = 0;
         /* the block is done once zs combinations reduced to zero:
          * then all rows of the block reduce to zero with probability
-         * at least 1 - 2^-31 */
+         * at least 1 - 2^-30, see zs in
+         * LA_FF(probabilistic_sparse_reduced_echelon_form) */
         len_t nz    = 0;
         /* the combinations start at the smallest lead term of the
          * rows of the block. As in the exact linear algebra, they are
@@ -1808,6 +1809,326 @@ static len_t LA_FF(probabilistic_reduce_block)(
     return npb;
 }
 
+#if defined LA_PB_RANGES && !defined LA_WIDE
+/* NEOGB_FF_PB=0 turns LA_FF(probabilistic_reduce_ranges) off */
+static inline int LA_FF(pb_ranges_wanted)(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("NEOGB_FF_PB");
+        v = e != NULL ? atoi(e) : 1;
+    }
+    return v;
+}
+
+/* the least z with (fc-1)^z >= 2^64: the number of combinations of a range
+ * of rows which have to reduce to zero in
+ * LA_FF(probabilistic_reduce_ranges), 8 for 257, 5 for 2^15 < fc < 2^16
+ * (65521: 65520^4 < 2^64), 4 for 2^16 < fc <= 2^(64/3)+1, 3 above. A range
+ * is discarded wrongly with probability at most (fc-1)^-z <= 2^-64, a
+ * computation with at most 2^-64 times the number of ranges tested. With
+ * NEOGB_FF_PB=0 (and with -l 46 and one thread) the blocks of
+ * LA_FF(probabilistic_reduce_block) are tested instead, see zs in
+ * LA_FF(probabilistic_sparse_reduced_echelon_form): at most about 2^-30
+ * per block. */
+static inline len_t LA_FF(pb_zero_lanes)(
+        const uint64_t fc
+        )
+{
+    len_t z = 0;
+    long double q = 1.0L;
+    while (q < 18446744073709551616.0L) {
+        q *= (long double)(fc - 1);
+        z++;
+    }
+    return z;
+}
+
+/* rows of a block, blocks of the first range of a thread, and the factor
+ * of the split of a range in LA_FF(probabilistic_reduce_ranges) */
+#ifndef LA_PB_RBLOCK
+#define LA_PB_RBLOCK 64
+#define LA_PB_FIRST 4
+#define LA_PB_SPLIT 32
+#endif
+
+/* -l 44 over GF(p): the rows to be reduced are handed out in ranges of
+ * blocks, as in probabilistic_AB_CD_linear_algebra_gf2x(). For a range,
+ * LA_NR random combinations of its rows with nonzero multipliers, uniform
+ * in [1,fc-1], are reduced at once by the known pivots and the new pivots
+ * which are there, see LA_FF(reduce_dense_rows_by_known_pivots), and each
+ * remainder that is not zero is then reduced by the new pivots and
+ * becomes a new pivot unless it reduces to zero. This is repeated with
+ * new combinations until zneed combinations reduced to zero or the range
+ * gave as many new pivots as it has rows. If a row r of the range does not
+ * reduce to zero by the known and the new pivots in the end, each of
+ * these combinations reduces to zero with probability at most 1/(fc-1):
+ * its multipliers are independent of the pivots it is reduced by, the
+ * pivots only grow, and if all multipliers but the one of r are fixed, at
+ * most one multiplier of r makes the combination zero. So the result is
+ * the one of the exact linear algebra with probability at least
+ * 1 - (fc-1)^-zneed >= 1 - 2^-64 per range (the multipliers are uniform
+ * up to a relative error below 2^-22), see LA_FF(pb_zero_lanes).
+ * A range costs one reduction by the known pivots per LA_NR
+ * combinations, whatever its number of rows, so the ranges of a thread
+ * grow twice as large after each range, and after a round whose rows all
+ * reduced to zero each thread takes one range with a share of the terms of
+ * the rows. Rows kept as headers (NEOGB_LAZY_TBR) are made while the
+ * combinations are formed and freed at once.
+ * Making the combinations costs about as much as reducing them if the
+ * rows have as many terms as the known pivots: if all combinations of a
+ * reduction gave new pivots, a range whose rows have more than
+ * 1/LA_PB_SPLIT of the terms of the known pivots goes on with its first
+ * half only, its second half is a range of its own afterwards (combinations
+ * of the whole range that reduced to zero count for the first half as
+ * well: they are zero tests of each of its rows). The new pivots of the
+ * range of rows rs, ..., re-1 keep their coefficients at rs, ..., re-1 in
+ * mat->LA_CF. */
+static void LA_FF(probabilistic_reduce_ranges)(
+        mat_t *mat,
+        const bs_t * const bs,
+        md_t *st,
+        hm_t **pivs,
+        hm_t **upivs,
+        const len_t zneed
+        )
+{
+    const len_t ncols     = mat->nc;
+    const len_t ncl       = mat->ncl;
+    const len_t nrl       = mat->nrl;
+    const uint64_t fc     = st->fc;
+    const int32_t nthrds  = st->nthrds;
+    const uint64_t pinv   = LA_FF(shoup_pinv)(fc);
+    const int lazy        = LA_FF(acc_lazy)(fc);
+
+    /* blocks of up to LA_PB_RBLOCK rows, at least one per thread: a
+     * range costs one reduction of combinations if its rows reduce to
+     * zero, whatever their number */
+    len_t br = (nrl + (len_t)nthrds - 1) / (len_t)nthrds;
+    br = br < 1 ? 1 : (br > LA_PB_RBLOCK ? LA_PB_RBLOCK : br);
+    const len_t nbl = (nrl + br - 1) / br;
+    len_t nextb = 0;
+    /* after a round whose rows all reduced to zero the rows are split
+     * between the threads in ranges of about the same number of terms
+     * (the rows are sorted by their lead terms, their lengths differ a
+     * lot): range k has the blocks eb[k], ..., eb[k+1]-1 */
+    const int even = st->zt_prev_zero;
+    len_t *eb = NULL;
+    len_t nextr = 0;
+    if (even) {
+        uint64_t tt = 0;
+        for (len_t i = 0; i < nrl; ++i) {
+            tt += upivs[i][LENGTH];
+        }
+        eb = (len_t *)malloc(((uint64_t)nthrds + 1) * sizeof(len_t));
+        eb[0] = 0;
+        len_t k = 1;
+        uint64_t acc = 0;
+        for (len_t b = 0; b < nbl && k < (len_t)nthrds; ++b) {
+            const len_t re = (b + 1) * br < nrl ? (b + 1) * br : nrl;
+            for (len_t i = b * br; i < re; ++i) {
+                acc += upivs[i][LENGTH];
+            }
+            while (k < (len_t)nthrds && acc * nthrds >= tt * k) {
+                eb[k++] = b + 1;
+            }
+        }
+        for (; k <= (len_t)nthrds; ++k) {
+            eb[k] = nbl;
+        }
+    }
+    /* the multipliers depend on the seed of the run */
+    const uint64_t seed = ((uint64_t)rand() << 31) ^ (uint64_t)rand();
+    /* the terms of the known pivots */
+    uint64_t tpiv = 0;
+    for (len_t i = 0; i < ncl; ++i) {
+        if (pivs[i] != NULL) {
+            tpiv += pivs[i][LENGTH];
+        }
+    }
+
+#pragma omp parallel num_threads(nthrds)
+    {
+    LA_ACC_T *dm  = LA_FF(alloc_rows)((uint64_t)ncols * LA_NR);
+    int64_t *drl  = (int64_t *)malloc((uint64_t)ncols * sizeof(int64_t));
+    len_t s       = LA_PB_FIRST;
+    /* the second halves of split ranges */
+    len_t stb[64], stn[64];
+    int sp = 0;
+    for (;;) {
+        len_t b0, nb;
+        int half = 0;
+        if (sp > 0) {
+            sp--;
+            b0    = stb[sp];
+            nb    = stn[sp];
+            half  = 1;
+        } else if (even) {
+            const len_t k = __atomic_fetch_add(&nextr, 1, __ATOMIC_RELAXED);
+            if (k >= (len_t)nthrds) {
+                break;
+            }
+            b0  = eb[k];
+            nb  = eb[k+1] - eb[k];
+            if (nb == 0) {
+                continue;
+            }
+        } else {
+            /* leave blocks for the other threads */
+            const len_t nx  = __atomic_load_n(&nextb, __ATOMIC_RELAXED);
+            const len_t rb  = nx < nbl ? (nbl - nx) / (len_t)nthrds : 0;
+            len_t want      = s < rb ? s : rb;
+            want            = want > 0 ? want : 1;
+            b0  = __atomic_fetch_add(&nextb, want, __ATOMIC_RELAXED);
+            if (b0 >= nbl) {
+                break;
+            }
+            nb  = b0 + want <= nbl ? want : nbl - b0;
+        }
+        const len_t rs  = b0 * br;
+        len_t re        = (b0 + nb) * br < nrl ? (b0 + nb) * br : nrl;
+        len_t m, j, lane;
+
+        /* the rows to be reduced may be kept as headers, see
+         * lazy_tbr_row(): then each row is made when the combinations are
+         * formed and freed right after, the header has its length */
+        const int lzr = mat->lz_n > 0;
+        hm_t bsc = ncols;
+        uint64_t tr = 0;
+        for (m = rs; m < re; ++m) {
+            if (!lzr && upivs[m][OFFSET] < bsc) {
+                bsc = upivs[m][OFFSET];
+            }
+            tr += upivs[m][LENGTH];
+        }
+        uint64_t rng = (0x9e3779b97f4a7c15ULL ^ seed)
+            ^ ((uint64_t)(b0 + 1) * 0xbf58476d1ce4e5b9ULL)
+            ^ ((uint64_t)nb * 0x94d049bb133111ebULL);
+        rng = rng != 0 ? rng : 1;
+        len_t nz = 0, nn = 0;
+        while (nz < zneed && nn < re - rs) {
+            /* the combinations in the lanes */
+            for (m = rs; m < re; ++m) {
+                hm_t * const r            = lzr
+                    ? lazy_tbr_row(mat, upivs[m]) : upivs[m];
+                const LA_CF_T * const cfs = bs->LA_CF[r[COEFFS]];
+                const hm_t * const ds     = r + OFFSET;
+                const len_t len           = r[LENGTH];
+                LA_ACC_T mc[LA_NR];
+                for (j = 0; j < LA_NR; ++j) {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    mc[j] = (LA_ACC_T)(1 + (rng >> 11) % (fc - 1));
+                }
+                if (lazy == 2) {
+                    LA_FF(submul_interleaved_rows)(
+                            dm, mc, cfs, ds, len, fc, pinv, 2);
+                } else if (lazy) {
+                    LA_FF(submul_interleaved_rows)(
+                            dm, mc, cfs, ds, len, fc, pinv, 1);
+                } else {
+                    LA_FF(submul_interleaved_rows)(
+                            dm, mc, cfs, ds, len, fc, pinv, 0);
+                }
+                if (lzr) {
+                    bsc = ds[0] < bsc ? ds[0] : bsc;
+                    free(r);
+                }
+            }
+            LA_CF_T *rems[LA_NR];
+            const len_t nz0 = nz;
+            LA_FF(reduce_dense_rows_by_known_pivots)(
+                    dm, rems, NULL, mat, pivs, bsc, ncols, fc);
+            for (lane = 0; lane < LA_NR && nz < zneed
+                    && nn < re - rs; ++lane) {
+                if (rems[lane] == NULL) {
+                    nz++;
+                    continue;
+                }
+                memset(drl, 0, (uint64_t)ncl * sizeof(int64_t));
+                for (j = ncl; j < ncols; ++j) {
+                    drl[j] = (int64_t)rems[lane][j-ncl];
+                }
+                free(rems[lane]);
+                rems[lane] = NULL;
+                const hm_t cfp  = rs + nn;
+                hm_t sc         = ncl;
+                hm_t *npiv      = NULL;
+                LA_CF_T *cfs    = NULL;
+                int k           = 0;
+                do {
+                    free(cfs);
+                    free(npiv);
+                    npiv  = LA_FF(reduce_dense_row_by_known_pivots_sparse)(
+                            drl, mat, bs, pivs, sc, cfp, 0, 0, 0, st);
+                    cfs   = NULL;
+                    if (!npiv) {
+                        break;
+                    }
+                    /* normalize before other threads may use it */
+                    if (mat->LA_CF[npiv[COEFFS]][0] != 1) {
+                        LA_FF(normalize_sparse_matrix_row)(
+                                mat->LA_CF[npiv[COEFFS]], npiv[PRELOOP],
+                                npiv[LENGTH], fc);
+                    }
+                    cfs = mat->LA_CF[npiv[COEFFS]];
+                    sc  = npiv[OFFSET];
+                    k   = __sync_bool_compare_and_swap(
+                            &pivs[npiv[OFFSET]], NULL, npiv);
+#if defined LA_DENSE_PIVOTS
+                    if (k) {
+                        LA_FF(add_dense_pivot)(mat, npiv);
+                    }
+#endif
+                } while (!k);
+                if (npiv == NULL) {
+                    nz++;
+                } else {
+                    nn++;
+                }
+            }
+            const int full = lane == LA_NR && nz == nz0;
+            for (; lane < LA_NR; ++lane) {
+                free(rems[lane]);
+            }
+            /* all combinations gave new pivots: the second half of a
+             * large range is handled on its own later */
+            if (full && nb > 1 && sp < 64 && (uint64_t)LA_PB_SPLIT * tr > tpiv) {
+                const len_t h   = nb / 2;
+                const len_t mid = (b0 + h) * br;
+                if (mid - rs > nn) {
+                    stb[sp] = b0 + h;
+                    stn[sp] = nb - h;
+                    sp++;
+                    nb  = h;
+                    re  = mid;
+                    tr  = 0;
+                    for (m = rs; m < re; ++m) {
+                        tr += upivs[m][LENGTH];
+                    }
+                }
+            }
+        }
+        for (m = rs; m < re; ++m) {
+            free(upivs[m]);
+            upivs[m] = NULL;
+        }
+        if (half) {
+            continue;
+        }
+        /* the next range is twice as large */
+        if (!even) {
+            s = s < ((len_t)1 << 20) ? 2 * s : s;
+        }
+    }
+    LA_FF(free_rows)(dm);
+    free(drl);
+    }
+    free(eb);
+}
+#endif
+
 /* rows by decreasing column of their lead terms */
 static int LA_FF(row_lead_cmp_decreasing)(
         const void *a,
@@ -1858,7 +2179,12 @@ static void LA_FF(probabilistic_sparse_reduced_echelon_form)(
 
     const uint64_t fc   = st->fc;
     /* the least number zs of combinations reducing to zero with
-     * (fc-1)^zs >= 2^31 */
+     * (fc-1)^zs >= 2^31, i.e. 2 for fc > 2^16. A block with a row that
+     * does not reduce to zero is discarded with probability at most
+     * (fc-1)^-zs <= 2^-31 for fc < 2^16, and (2^15-1)^-2, about 2^-30,
+     * above, where LA_RANDOM_MULTIPLIER is below 2^15 (la_ff_32.c); a
+     * computation with at most this times the number of blocks tested.
+     * See LA_FF(pb_zero_lanes) for the ranges used by default. */
     len_t zs = 1;
     {
         long double q = (long double)(fc - 1);
@@ -1907,6 +2233,14 @@ static void LA_FF(probabilistic_sparse_reduced_echelon_form)(
         drm = (LA_ACC_T **)calloc((uint64_t)st->nthrds, sizeof(LA_ACC_T *));
     }
 
+#if defined LA_PB_RANGES && !defined LA_WIDE
+    if (st->nf == 0 && st->laopt >= 44 && st->laopt <= 46
+            && !(st->laopt == 46 && st->nthrds == 1)
+            && LA_FF(pb_ranges_wanted)()) {
+        LA_FF(probabilistic_reduce_ranges)(mat, bs, st, pivs, upivs,
+                LA_FF(pb_zero_lanes)(fc));
+    } else
+#endif
     if (st->laopt == 46 && st->nthrds == 1) {
         /* the rows leading farthest right come first, in blocks of
          * LA_PB_BLOCK rows; a block after one that made no pivot has twice
@@ -3618,6 +3952,10 @@ static void LA_FF(probabilistic_sparse_linear_algebra)(
     st->la_rtime  +=  rt1 - rt0;
 
     st->num_zerored += (mat->nrl - mat->np);
+    /* see LA_FF(probabilistic_reduce_ranges) */
+    if (st->in_final_reduction_step == 0) {
+        st->zt_prev_zero = mat->nrl > 0 && mat->np == 0;
+    }
     if (st->info_level > 1) {
         fprintf(VERBSTREAM, "%9d new %7d zero", mat->np, mat->nrl - mat->np);
         fflush(VERBSTREAM);

@@ -154,4 +154,42 @@ for file in bilin-lag-n10-p65521 bilin-blin-n10-gf16 bilin-lag-n10-gf256 bilin-b
     rm test/diff/$file.res test/diff/$file.log test/diff/$file.ref
 done
 
+# GF(p), -l 44: random combinations of growing ranges of rows are reduced
+# (NEOGB_FF_PB=0 turns it off), for primes of 16, 30 and 31 bits, with 1
+# and 8 threads, also with the rows made again in the linear algebra
+for file in bilin-lag-n10-p65521 bilin-blin-n10-p65521; do
+    for p in 65521 1073741789 2147483647; do
+        sed "2s/.*/$p/" input_files/$file.ms > test/diff/$file-$p.ms
+        $(pwd)/msolve -g 2 -t 1 -f test/diff/$file-$p.ms -o test/diff/$file.ref
+        if [ $? -gt 0 ]; then
+            print_exit 23
+        fi
+        for t in 1 8; do
+            for pb in 0 1; do
+                NEOGB_FF_PB=$pb $(pwd)/msolve -g 2 -t $t -l 44 \
+                    --bilinear-block=3 -f test/diff/$file-$p.ms \
+                    -o test/diff/$file.res
+                if [ $? -gt 0 ]; then
+                    print_exit 24
+                fi
+                diff test/diff/$file.res test/diff/$file.ref
+                if [ $? -gt 0 ]; then
+                    print_exit 25
+                fi
+            done
+            NEOGB_LAZY_TBR=1 $(pwd)/msolve -g 2 -t $t -l 44 \
+                --bilinear-block=3 -f test/diff/$file-$p.ms \
+                -o test/diff/$file.res
+            if [ $? -gt 0 ]; then
+                print_exit 26
+            fi
+            diff test/diff/$file.res test/diff/$file.ref
+            if [ $? -gt 0 ]; then
+                print_exit 27
+            fi
+        done
+        rm test/diff/$file.res test/diff/$file.ref test/diff/$file-$p.ms
+    done
+done
+
 normal_exit

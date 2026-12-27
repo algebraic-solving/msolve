@@ -267,6 +267,12 @@ static inline void display_help(char *str){
   display_option_help_noopt("46 - as 44, with one thread the combinations are\n");
   display_option_help_noopt("     formed in blocks of rows that grow while they\n");
   display_option_help_noopt("     give no new pivots (probabilistic).\n");
+  display_option_help_noopt("     Over GF(p), 2^8 < p < 2^31, 44, 45 and 46 (with\n");
+  display_option_help_noopt("     several threads) take a range of rows that does\n");
+  display_option_help_noopt("     not reduce to zero for zero with probability up\n");
+  display_option_help_noopt("     to 2^-64 per range (NEOGB_FF_PB=0, and 46 with\n");
+  display_option_help_noopt("     one thread: about 2^-30 per block, slower). The\n");
+  display_option_help_noopt("     bound of a run is this times the ranges tested.\n");
   display_option_help('L', "lifting-mulmat", "LIF", "Controls lifting of multiplication matrices over\n");
   display_option_help_noopt("the rationals.\n");
   display_option_help_noopt("0 - no lifting (default).\n");

@@ -2380,4 +2380,8 @@ static void compute_kernel_sat_ff_32(
 
 #define LA_ACC_BITS 32
 #define LA_ACC_REDUCED
+/* -l 44 reduces combinations of ranges of rows, see
+ * LA_FF(probabilistic_reduce_ranges) in la_ff_common.c */
+#define LA_PB_RANGES 1
 #include "la_ff_common.c"
+#undef LA_PB_RANGES

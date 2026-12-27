@@ -337,3 +337,54 @@ Overall, pr-bilinear 1524dc49 -> cb98c799 (medians of 3 interleaved runs; p5 n14
 | lag p3 n26 t8 | 38.8 -> 37.9 s, 1.79 -> 1.50 GB | | | |
 
 Non-bilinear (`-l 2`): kat13-31 t1 5.39 -> 5.34 s, kat14-31 t8 10.33 -> 10.25 s, eco13-31 t8 1.72 -> 1.69 s, noon8-31 t8 2.12 -> 2.06 s, cyclic-9 p65521 t8 8.86 -> 8.01 s, 1.34 -> 0.80 GB. `make check`: 139 of 139 pass.
+
+### Results, sixth pass (GF(p) zero test on growing ranges; branch bilinear-opt4)
+
+`-l 44 --bilinear-block=p`, t1 on core 4, t8 on cores 4-11 (16 / 16-23 for the first measurements), outputs byte-identical (md5) to pr-bilinear a87223ab on all GF(p) inputs of `bil/` (n14-n26) and `bil/pk/` that finish in 400 s (p3/p4 n14/n16, p5 n14; lag p5 n14 and all p5 n16 time out in both), for p65521 (16 bit, `la_ff_16.c`), 2^31-1 (`la_ff_32.c`, borrow by comparison) and 1073741789 (30 bit, `la_ff_32.c` with entries in [0,2p); made with `sed` from the p65521 inputs into `~/nc-work/bilopt4/p30/`).
+
+Profile before (t1, blin p4 n14 p65521, temporary timers): the round with 1754 new elements spent 4.6 s in the blocks: 55 reductions of 32 combinations by the 16709 known pivots (3.2 s) and making the combinations of 2339 rows per reduction (1.1 s); 1760 lanes for 1754 pivots, so the lanes were already used well there. The zero round (65413 rows) used 18 single combinations (1.5 s), since the rows are too sparse for the lanes. At t8 the rounds with fewer than 256 rows used one single combination per row (135, 84, 154 rows: 1.1 s wall together). A 16-lane reduction costs about two single ones, a 32-lane one about 1.6.
+
+| idea | outcome | numbers (before -> after) |
+|---|---|---|
+| GF(p) `-l 44`: ranges of blocks (up to 64 rows, one block per thread for small matrices), first range 4 blocks, doubling; 32 (p < 2^16) / 16 combinations per reduction, nonzero multipliers uniform in [1,p-1] from a xorshift seeded by the run; done after z zero combinations, (p-1)^z >= 2^64 (z = 5 for 65521, 3 for 31 bit); no single combinations; `NEOGB_FF_PB=0` off | **kept** (118b92d8), test in `diff_bilinear.sh` | see the tables below |
+| after a round without new elements one range per thread (`st->zt_prev_zero`, now also set by the GF(p) echelon) | kept | t8 blin p4 n14 p31 zero round 1.68 -> 0.40 s; without it the ranges lose at t8 (8.85 / 7.24 s vs 8.41 s before) |
+| the even split by rows | replaced | rows are sorted by lead and their lengths differ a lot: blin p3 n26 zero round (352674 rows) 4.4 s to 25 s per thread, 25.2 -> 34.6 s; split by terms: 80.3 s overall vs 84.8 s |
+| halving a range after many new pivots (as GF(2^k)) | dropped | t1 p31 38.3 vs 37.4 s; t8 within noise |
+| split a range in halves when all combinations of a reduction gave new pivots and its rows have more than 1/32 of the terms of the known pivots (the halves keep the zero count) | kept | t1 blin p4 n14 p31 40.2 (even split, no splitting) -> 28.3-30.3 s (factor 4..2^17 all within 30.3 s; 2: 34.6, 4: 32.4); t8 neutral |
+| first range 16 blocks, blocks of 256 rows, two ranges per thread after a zero round | dropped | within noise (t8 5.72-5.85 s p65521, 7.23-7.69 s p31) |
+| rows kept as headers (`NEOGB_LAZY_TBR`): made while the combinations are formed and freed at once | kept | blin p3 n26 t8 89.8 s / 11.6 GB (rows of a range made at once: 92.2 s / 19.1 GB; before 85.5 s / 15.6 GB) |
+
+Medians of 3 interleaved runs (before = pr-bilinear a87223ab binary, after = 118b92d8):
+
+| input | t1 | t8 |
+|---|---|---|
+| blin p4 n14 p65521 | 21.89 -> 19.80 s (-10%) | 6.63 -> 5.77 s (-13%) |
+| blin p4 n14 p 1073741789 | 32.62 -> 27.86 s (-15%) | 8.50 -> 7.32 s (-14%) |
+| blin p4 n14 p 2^31-1 | 32.26 -> 29.21 s (-9%) | 8.49 -> 7.31 s (-14%) |
+| lag p4 n14 p65521 | 41.35 -> 37.65 s (-9%) | 14.75 -> 11.99 s (-19%) |
+| lag p4 n14 p 1073741789 | 66.88 -> 57.59 s (-14%) | 18.90 -> 15.91 s (-16%) |
+| lag p4 n14 p 2^31-1 | 69.80 -> 58.96 s (-16%) | 18.97 -> 16.02 s (-16%) |
+
+Memory of these unchanged (within 1%). One run each, t8:
+
+| input | before | after |
+|---|---|---|
+| blin p4 n16 p65521 | 24.07 s, 4.39 GB | 22.37 s, 4.40 GB |
+| blin p4 n16 2^31-1 | 32.60 s, 4.43 GB | 30.00 s, 4.43 GB |
+| lag p4 n16 p65521 | 53.27 s, 3.58 GB | 41.89 s, 3.58 GB |
+| blin p3 n22 p65521 | 16.28 s, 5.43 GB | 15.02 s, 5.43 GB |
+| lag p3 n22 p65521 | 9.38 s, 0.68 GB | 5.39 s, 0.81 GB |
+| blin p3 n26 p65521 | 86.94 s, 14.83 GB | 81.26 s, 11.07 GB |
+| lag p3 n26 p65521 | 39.28 s, 1.39 GB | 15.94 s, 1.61 GB |
+| blin p5 n14 p65521 | 120.55 s, 10.91 GB | 110.21 s, 10.91 GB |
+| blin p5 n14 2^31-1 | 166.17 s, 10.67 GB | 151.83 s, 10.64 GB |
+
+The lag p3 n22/n26 peaks grow by 0.13 / 0.22 GB (not analysed).
+
+GF(16) / GF(256) (code path untouched), t8 medians: blin p4 n14 GF(16) 4.20 -> 4.15 s (5 runs), GF(256) 4.33 -> 4.40 s; lag p4 n14 GF(16) 8.07 -> 8.20 s, GF(256) 8.42 -> 8.79 s (5 runs; with `-v 2` the phases are equal, 7.97 / 8.01 and 7.97 / 8.14 s computation, `-v 1` overall 8.45-8.61 vs 8.31-8.89 s: layout noise).
+
+Non-bilinear, t8, medians of 3: kat14-31 `-l 2` 10.51 -> 10.15 s, `-l 44` 17.06 -> 17.46 s (spread 16.6-18.1); cyc9-16 (p65521) `-l 2` 8.06 -> 8.06 s, `-l 44` 5.48 -> 5.41 s; katsura-15 (kat15-31) `-l 2` 62.1 -> 62.3 s (1 run), `-l 44` 108.3 -> 109.6 s (3 runs); kat14-31 t1 `-l 44` 40.30 -> 40.48 s.
+
+Error bound (README "Error probability of `-l 44` over GF(p)", `msolve -h`, `LA_FF(pb_zero_lanes)`): per range at most (p-1)^-z <= 2^-64 (65521: < 2^-79, 31 bit: < 2^-92); `NEOGB_FF_PB=0` (and `-l 46` with one thread) keeps the blocks with at most about 2^-30 per block (zs = 2 zero combinations above 2^16 with multipliers below 2^15: (2^15-1)^-2; the old comment said 2^-31). A computation: the bound per range (block) times the ranges (blocks) tested.
+
+`make check`: 139 of 139 pass (`diff_bilinear.sh` runs the GF(p) n10 inputs at 16, 30 and 31 bit primes with `NEOGB_FF_PB=0/1`, t1/t8, and `NEOGB_LAZY_TBR=1`; temporary counters showed ranges, the even split, the splitting and the lazy rows all taken there). The build with `--disable-openmp` works and gives the same output at t1 and t4.

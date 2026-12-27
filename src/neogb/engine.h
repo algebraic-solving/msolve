@@ -101,10 +101,40 @@ int core_f4_multi_read_only(
         const md_t * const gmd
         );
 
+/* inserts the columns of all matrices of the traces of F4 of gmd into
+ * the hash tables they are applied on, so that core_f4_multi() only reads
+ * them: returns core_f4_multi_read_only() */
+int core_f4_multi_store_columns(
+        bs_t *gbs,
+        md_t *gmd
+        );
+
 /* 1 if the traces learned for gmd are traces of F4, which core_f4_multi()
  * applies once all their matrices are stored, see multi.c */
 int core_f4_multi_learned(
         const md_t * const gmd
+        );
+
+/* the times of the rounds of the traces of gmd in the passes so far, by
+ * each way of eliminating them, see multi.c: returns the number of rounds
+ * which the next pass eliminates the dense way for the first time */
+len_t core_f4_multi_round_times(
+        const md_t * const gmd,
+        double *t
+        );
+
+/* the rows of the trace tr giving elements it does not need, see f4.c */
+int64_t trace_dead_rows(
+        const trace_t * const tr,
+        const rl_t * const rl,
+        const uint64_t fc,
+        const uint8_t * const whole,
+        uint64_t **wp,
+        len_t *nwp,
+        uint64_t **lp,
+        len_t *nlp,
+        double *gainp,
+        uint64_t *ndrp
         );
 
 int64_t export_results_from_gba(

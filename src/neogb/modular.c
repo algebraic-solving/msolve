@@ -76,6 +76,7 @@ void free_trace_cache(
                 free(tr->tc[i]->ro);
                 free(tr->tc[i]->ev);
                 free(tr->tc[i]->hc);
+                free(tr->tc[i]->npc);
                 free(tr->tc[i]->rcf);
                 free(tr->tc[i]);
             }
@@ -83,6 +84,8 @@ void free_trace_cache(
         free(tr->tc);
         tr->tc  = NULL;
     }
+    free(tr->mlf);
+    tr->mlf = NULL;
     if (tr->bsp != NULL) {
         for (i = 0; i < tr->bsz; ++i) {
             free(tr->bsp[i]);
@@ -114,6 +117,7 @@ void free_trace(
             }
             free(tr->td[i].rba);
             free(tr->td[i].nlms);
+            free(tr->td[i].trw);
         }
         free_trace_cache(tr);
         free(tr->lm);

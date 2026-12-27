@@ -332,15 +332,20 @@ static void construct_trace(
     /* get all needed reducers, the reduction of a row by a known pivot
      * costs one multiply-add per term of the pivot, the known pivot of
      * column i being mat->rr[i] */
+    trace->td[ld].trw = realloc(trace->td[ld].trw,
+            (unsigned long)(ntr + 1) * sizeof(uint64_t));
     for (i = 0; i < ntr; ++i) {
+        uint64_t rw = 0;
         for (j = 0; j < lrba; ++j) {
             reds[j] |= rba[i][j];
             rba_t w = rba[i][j];
             while (w != 0) {
-                trace->nmadd += mat->rr[32*j + __builtin_ctz(w)][LENGTH];
+                rw += mat->rr[32*j + __builtin_ctz(w)][LENGTH];
                 w &= w - 1;
             }
         }
+        trace->td[ld].trw[i] = rw;
+        trace->nmadd += rw;
     }
 
     /* construct rows to reduce with */

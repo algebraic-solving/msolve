@@ -330,6 +330,12 @@ combinations reduce to zero, so the failure probability of a block is at most
 
 ### Error probability of `-l 44` over GF(16) and GF(256)
 
+In earlier versions `-l 44` had no effect over GF(16) and GF(256): the option
+was not applicable to these fields and the exact default linear algebra of
+`-l 2` was always used. Now `-l 44` is probabilistic there as well, for every
+input, not only with `--bilinear-block`. `--bilinear-block`
+alone does not change the linear algebra.
+
 `-l 44` is probabilistic: a block of rows whose combinations reduce to zero is
 discarded, and if one of its rows does not reduce to zero, an element of the
 Groebner basis is missing and the result is wrong. The combinations have

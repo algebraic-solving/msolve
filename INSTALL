@@ -120,6 +120,32 @@ otool -L path/to/libmsolve.dylib
 If both `libomp` (LLVM's OpenMP runtime) and `libgomp` (GCC's OpenMP runtime)
 are listed, rebuild with a consistent toolchain and matching linker flags.
 
+Note to AMD AOCC users
+======================
+
+AOCC (AMD Optimizing Compiler, clang-based) is a good choice for local
+builds on AMD Zen CPUs. After installing AOCC from the AMD download
+(untar it, run `install.sh`, and source the `setenv_AOCC.sh` script it
+generates), build msolve with the AOCC compiler:
+
+```shell
+export CC=clang        # or aoc, the AMD-branded C compiler name
+./configure CFLAGS="-O2 -march=native"
+make
+```
+
+AOCC 6.0 compiles at `-O0` by default, so always pass optimization flags.
+configure detects AOCC and adds the compiler's runtime directory, which
+contains its OpenMP runtime `libomp.so`, to the rpath of the built programs
+and libraries; they then run without extra `LD_LIBRARY_PATH` settings. As
+for `-march=native` local builds, the resulting binaries may not run on
+machines where AOCC is not installed.
+
+AOCC's clang uses its integrated assembler, which rejects the branch
+alignment option used for the Intel JCC erratum. configure retries the
+check with the external GNU assembler and enables the option when it is
+available.
+
 If you want to generate a distribution
 ======================================
 

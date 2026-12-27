@@ -20,6 +20,29 @@ LT_INIT
 # Checks for programs.
 AC_PROG_CC
 
+# AOCC (AMD Optimizing Compiler, clang-based) keeps its OpenMP runtime
+# (libomp.so) and other support libraries inside the compiler directory
+# instead of a system library path.  When building with AOCC, add that
+# directory to the rpath of the programs and libraries we build so they
+# run without sourcing the AOCC environment script or changing the system
+# library configuration.  As for -march=native local builds, the resulting
+# binaries may not run on machines where AOCC is not installed.
+msolve_aocc_libdir=
+AS_IF([$CC --version 2>/dev/null | grep -q 'AOCC'], [
+  msolve_aocc_libpath=`$CC -print-file-name=libomp.so 2>/dev/null`
+  AS_IF([echo "$msolve_aocc_libpath" | grep -q /], [], [
+    msolve_aocc_libpath=`$CC -print-file-name=libgomp.so 2>/dev/null`
+  ])
+  AS_IF([echo "$msolve_aocc_libpath" | grep -q /], [
+    msolve_aocc_libdir=`dirname "$msolve_aocc_libpath"`
+    msolve_aocc_libdir=`cd "$msolve_aocc_libdir" 2>/dev/null && pwd`
+  ])
+])
+AS_IF([test -n "$msolve_aocc_libdir"], [
+  LDFLAGS="$LDFLAGS -Wl,-rpath,$msolve_aocc_libdir"
+  AC_MSG_NOTICE([AOCC runtime directory added to the rpath: $msolve_aocc_libdir])
+])
+
 # Checks for libraries.
 # CAUTION: Order matters for static binary building.
 AC_SEARCH_LIBS([atan2],[m],
@@ -72,9 +95,16 @@ AX_COUNT_CPUS
 # jumps crossing or ending on a 32 byte boundary are slow; the assembler
 # can align them, which also makes the timings less dependent on the
 # placement of the code. Needs GNU binutils 2.34 or newer.
+# Clang's integrated assembler rejects this -Wa option; retry with the
+# external assembler (GNU as) when the direct check fails.
 AX_CHECK_COMPILE_FLAG([-Wa,-mbranches-within-32B-boundaries],
     [BRANCH_ALIGN_FLAGS="-Wa,-mbranches-within-32B-boundaries"],
-    [BRANCH_ALIGN_FLAGS=""],
+    [
+      AX_CHECK_COMPILE_FLAG([-fno-integrated-as -Wa,-mbranches-within-32B-boundaries],
+        [BRANCH_ALIGN_FLAGS="-fno-integrated-as -Wa,-mbranches-within-32B-boundaries"],
+        [BRANCH_ALIGN_FLAGS=""],
+        [-Werror])
+    ],
     [-Werror])
 AC_SUBST([BRANCH_ALIGN_FLAGS])
 

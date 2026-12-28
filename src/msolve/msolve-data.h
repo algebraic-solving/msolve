@@ -433,7 +433,6 @@ typedef struct{
   szmat_t *triv_idx;
   szmat_t *triv_pos;
   szmat_t *dense_idx;
-  szmat_t *dst;
 
   uint32_t nlifted; /* number of rows whose witness coefficients could be lifted */
   uint32_t w_checked; /* number of rows whose witness coefficients is checked */

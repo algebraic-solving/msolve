@@ -2036,22 +2036,30 @@ static void LA_FF(probabilistic_reduce_ranges)(
                     free(r);
                 }
             }
-            LA_CF_T *rems[LA_NR];
             const len_t nz0 = nz;
+            /* the remainders stay in the lanes, reduced to [0,fc), see
+             * LA_FF(reduce_dense_rows_by_known_pivots): no row is allocated
+             * for them (with many threads the many short lived rows of
+             * ncr entries kept freed memory in the arenas of malloc) */
             LA_FF(reduce_dense_rows_by_known_pivots)(
-                    dm, rems, NULL, mat, pivs, bsc, ncols, fc);
+                    dm, NULL, NULL, mat, pivs, bsc, ncols, fc);
+            uint64_t nzl = 0;
+            for (j = ncl; j < ncols; ++j) {
+                const LA_ACC_T * const d = dm + (uint64_t)LA_NR * j;
+                for (lane = 0; lane < LA_NR; ++lane) {
+                    nzl |= (uint64_t)(d[lane] != 0) << lane;
+                }
+            }
             for (lane = 0; lane < LA_NR && nz < zneed
                     && nn < re - rs; ++lane) {
-                if (rems[lane] == NULL) {
+                if (((nzl >> lane) & 1) == 0) {
                     nz++;
                     continue;
                 }
                 memset(drl, 0, (uint64_t)ncl * sizeof(int64_t));
                 for (j = ncl; j < ncols; ++j) {
-                    drl[j] = (int64_t)rems[lane][j-ncl];
+                    drl[j] = (int64_t)dm[(uint64_t)LA_NR * j + lane];
                 }
-                free(rems[lane]);
-                rems[lane] = NULL;
                 const hm_t cfp  = rs + nn;
                 hm_t sc         = ncl;
                 hm_t *npiv      = NULL;
@@ -2089,9 +2097,8 @@ static void LA_FF(probabilistic_reduce_ranges)(
                 }
             }
             const int full = lane == LA_NR && nz == nz0;
-            for (; lane < LA_NR; ++lane) {
-                free(rems[lane]);
-            }
+            memset(dm + (uint64_t)LA_NR * ncl, 0,
+                    (uint64_t)LA_NR * (ncols - ncl) * sizeof(LA_ACC_T));
             /* all combinations gave new pivots: the second half of a
              * large range is handled on its own later */
             if (full && nb > 1 && sp < 64 && (uint64_t)LA_PB_SPLIT * tr > tpiv) {

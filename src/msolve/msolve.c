@@ -1179,11 +1179,12 @@ static inline void normalize_nmod_param(param_t *nmod_param) {
    applied when a rational reconstruction is attempted; blocks are grouped
    by chunks of PARAM_IMAGES_CHUNK primes, which are never moved
 
-   TODO: the same scheme (residues stored for each prime, multi-CRT of one
+   The same scheme (residues stored for each prime, multi-CRT of one
    coefficient at a time right before its rational reconstruction) is used
    by gb_modpoly_t in lifting-gb.c and by trace_det->modular_matrices in
    mulmat_reconstruct (lifting.c), with different storage policies; the
-   three should share one helper, e.g. in src/crt/ */
+   three share the multi-CRT of src/crt/crt_tree.h.
+   TODO: they could also share the storage of the images. */
 #define PARAM_IMAGES_CHUNK 64
 typedef struct{
   uint32_t **chunks;  /* images, prime-major */
@@ -1262,31 +1263,32 @@ static inline void param_images_add(param_images_t im,
   im->nprimes++;
 }
 
-/* data used to apply CRT to the stored images, built once per attempt */
+/* data used to apply CRT to the stored images, built once per attempt;
+   precomp tells whether many coefficients will be lifted with it, so that
+   the transforms of the products of primes are worth precomputing (see
+   crt_tree.h) */
 typedef struct{
-  fmpz_comb_t comb;
-  fmpz_comb_temp_t comb_temp;
+  crt_tree_t T;
+  crt_tree_ws_t W;
   mp_limb_t *residues;
-  fmpz_t y;
   mpz_t u;            /* CRT of the current coefficient */
 } param_crt_struct;
 
 typedef param_crt_struct param_crt_t[1];
 
-static inline void param_crt_init(param_crt_t pc, const param_images_t im){
-  fmpz_comb_init(pc->comb, im->primes, im->nprimes);
-  fmpz_comb_temp_init(pc->comb_temp, pc->comb);
+static inline void param_crt_init(param_crt_t pc, const param_images_t im,
+                                  const int precomp){
+  crt_tree_init(pc->T, im->primes, im->nprimes, precomp);
+  crt_tree_ws_init(pc->W, pc->T);
   pc->residues = flint_malloc(im->nprimes * sizeof(mp_limb_t));
-  fmpz_init(pc->y);
   mpz_init(pc->u);
 }
 
 static inline void param_crt_clear(param_crt_t pc){
   mpz_clear(pc->u);
-  fmpz_clear(pc->y);
   flint_free(pc->residues);
-  fmpz_comb_temp_clear(pc->comb_temp);
-  fmpz_comb_clear(pc->comb);
+  crt_tree_ws_clear(pc->W);
+  crt_tree_clear(pc->T);
 }
 
 /* sets pc->u to the CRT of the stored images of the coefficient at
@@ -1300,8 +1302,7 @@ static inline void param_images_crt_coeff(const param_images_t im,
     pc->residues[k] = im->chunks[k / PARAM_IMAGES_CHUNK]
       [(k % PARAM_IMAGES_CHUNK) * im->sz + pos];
   }
-  fmpz_multi_CRT_ui(pc->y, pc->residues, pc->comb, pc->comb_temp, 0);
-  fmpz_get_mpz(pc->u, pc->y);
+  crt_tree_mpz(pc->u, pc->residues, pc->T, pc->W, 0);
 }
 
 /* Witnesses of the eliminating polynomial reconstructed simultaneously:
@@ -1405,7 +1406,7 @@ static inline void vec_wit_try(vec_wit_t vw, const param_images_t im,
   double rt = realtime();
   const int k = vw->k;
   param_crt_t pc;
-  param_crt_init(pc, im);
+  param_crt_init(pc, im, 0);
   fmpz_mat_t B;
   fmpz_mat_init(B, k + 1, k + 1);
   fmpz_one(fmpz_mat_entry(B, 0, 0));
@@ -1672,7 +1673,7 @@ static inline int lift_parametrization(mpz_param_t mpz_param,
     /* CRT is applied to the stored images of each coefficient right before
        its rational reconstruction */
     param_crt_t pc;
-    param_crt_init(pc, images);
+    param_crt_init(pc, images, 1);
 
     /* fixed bounds tried first, with M = modulus / 2^RR_MARGIN so that
        RR_MARGIN bits of slack are kept: D = M^(1/64), then D = M^(1/16) for

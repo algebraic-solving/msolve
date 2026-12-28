@@ -450,6 +450,9 @@ typedef struct{
   mp_limb_t *primes;
   int32_t num_primes;
   mp_limb_t *residues;
+  /* unused: the CRT of the matrices uses a crt_tree_t (src/crt/crt_tree.h)
+     local to mulmat_reconstruct; kept so that the layout of this installed
+     structure does not change */
   fmpz_comb_t comb;
   fmpz_comb_temp_t comb_temp;
   int32_t mat_lifted; /* -1: lifting given up (see check_lifted_data) */

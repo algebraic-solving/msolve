@@ -693,8 +693,12 @@ static inline void check_matrix(trace_det_fglm_mat_t trace_det,
 static inline void mulmat_reconstruct(trace_det_fglm_mat_t trace_det,
         mpz_t modulus){
     int32_t num_primes = trace_det->num_primes;
-    fmpz_comb_init(trace_det->comb, trace_det->primes, num_primes);
-    fmpz_comb_temp_init(trace_det->comb_temp, trace_det->comb);
+    /* built once for all the entries of the matrix, which share its
+       precomputations (see crt_tree.h) */
+    crt_tree_t T;
+    crt_tree_ws_t W;
+    crt_tree_init(T, trace_det->primes, num_primes, 1);
+    crt_tree_ws_init(W, T);
 
     trace_det->residues = flint_malloc(num_primes * sizeof(mp_limb_t));
     int32_t nrows = trace_det->nrows;
@@ -726,8 +730,7 @@ static inline void mulmat_reconstruct(trace_det_fglm_mat_t trace_det,
         for(int32_t i = 0; i < num_primes; i++){
             trace_det->residues[i] = (mp_limb_t)trace_det->modular_matrices[i*sz + elt];
         }
-        fmpz_multi_CRT_ui(y, trace_det->residues,
-                trace_det->comb, trace_det->comb_temp, 0);
+        crt_tree_fmpz(y, trace_det->residues, T, W, 0);
         boo = fmpq_reconstruct_fmpz(res, y, fmodulus);
         if(boo == 0) {
             break;
@@ -756,8 +759,8 @@ static inline void mulmat_reconstruct(trace_det_fglm_mat_t trace_det,
         mpz_clear(rowdenoms[i]);
     }
     free(rowdenoms);
-    fmpz_comb_temp_clear(trace_det->comb_temp);
-    fmpz_comb_clear(trace_det->comb);
+    crt_tree_ws_clear(W);
+    crt_tree_clear(T);
     flint_free(trace_det->residues);
     fmpz_clear(y);
     fmpq_clear(res);

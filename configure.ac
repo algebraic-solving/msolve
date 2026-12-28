@@ -204,6 +204,12 @@ AC_CONFIG_FILES([
  src/msolve/msolve-version.h
 ])
 AC_CONFIG_LINKS([
+ input_files/bilin-blin-n10-gf16.ms:input_files/bilin-blin-n10-gf16.ms
+ input_files/bilin-blin-n10-p65521.ms:input_files/bilin-blin-n10-p65521.ms
+ input_files/bilin-lag-n10-gf256.ms:input_files/bilin-lag-n10-gf256.ms
+ input_files/bilin-lag-n10-p65521.ms:input_files/bilin-lag-n10-p65521.ms
+ test/diff/diff_bilinear.sh:test/diff/diff_bilinear.sh
+ test/diff/diff_parallel-output.sh:test/diff/diff_parallel-output.sh
  input_files/line_endings/in1_dos.ms:input_files/line_endings/in1_dos.ms
  input_files/line_endings/in2_dos_noeol.ms:input_files/line_endings/in2_dos_noeol.ms
  input_files/line_endings/in3_dos.ms:input_files/line_endings/in3_dos.ms

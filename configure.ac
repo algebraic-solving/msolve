@@ -26,6 +26,14 @@ AC_SEARCH_LIBS([atan2],[m],
     [],
     [AC_MSG_ERROR(["The C math library was not found!"])])
 
+AC_SEARCH_LIBS([pthread_create],[pthread],
+    [],
+    [AC_MSG_ERROR([pthread library was not found.])])
+PTHREAD_LIBS=""
+AS_IF([test "x$ac_cv_search_pthread_create" != "xnone required"],
+    [PTHREAD_LIBS="$ac_cv_search_pthread_create"])
+AC_SUBST([PTHREAD_LIBS])
+
 AC_SEARCH_LIBS([__gmpz_init],[gmp],
     [],
     [AC_MSG_ERROR(["GMP library was not found."])])
@@ -37,14 +45,6 @@ AC_SEARCH_LIBS([mpfr_init],[mpfr],
 AC_SEARCH_LIBS([fmpz_add_ui],[flint],
     [],
     [AC_MSG_ERROR([FLINT library was not found.])])
-
-AC_SEARCH_LIBS([pthread_create],[pthread],
-    [],
-    [AC_MSG_ERROR([pthread library was not found.])])
-PTHREAD_LIBS=""
-AS_IF([test "x$ac_cv_search_pthread_create" != "xnone required"],
-    [PTHREAD_LIBS="$ac_cv_search_pthread_create"])
-AC_SUBST([PTHREAD_LIBS])
 
 AC_CHECK_HEADERS([flint/nmod.h])
 

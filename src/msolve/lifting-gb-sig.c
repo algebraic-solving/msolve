@@ -43,8 +43,6 @@
    sig_record_banded(). */
 #define F4_WIDE_BITS  51
 #define SIG_WIDE_BITS 61
-/* the CRT of the images by FLINT needs primes of at most FLINT_BITS bits */
-#define WIDE_PRIMES (FLINT_BITS == 64)
 /* wide primes are taken if the trace is applied at one in less than
    WIDE_FACTOR(b) times the time at a ~31-bit prime: they give about b/30
    times the bits */
@@ -2870,7 +2868,7 @@ restart:
         }
       }
       if(probe < 3){
-        wide_walk = WIDE_PRIMES && probe == 2;
+        wide_walk = MSOLVE_WIDE_PRIMES && probe == 2;
       }
       /* is the basis of the next prime computed already? */
       const int queued = mnx < mld;
@@ -3009,7 +3007,7 @@ restart:
         /* the probes in parallel: the trace is applied at par-1 ~31-bit
            primes and at one wide prime, one thread each, the mean
            times of the good ones decide the size of the next primes */
-        const int h = WIDE_PRIMES ? par - 1 : par;
+        const int h = MSOLVE_WIDE_PRIMES ? par - 1 : par;
         for(int l = 0; l < par; l++){
           if(l >= h){
             prime64 = next_prime_64(prime64);
@@ -3291,7 +3289,7 @@ restart:
           wide_walk = 0;
         }
         else if(++probe == 3){
-          wide_walk = WIDE_PRIMES
+          wide_walk = MSOLVE_WIDE_PRIMES
             && tprobe[1] < WIDE_FACTOR(wbits) * tprobe[0];
           if(info_level > 1){
             fprintf(VERBSTREAM, "(%d-bit primes: %.3f s at 31 bits, %.3f s at %d bits)",

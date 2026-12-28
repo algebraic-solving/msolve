@@ -3094,7 +3094,7 @@ restart:
     if(fc == 0){
       pbits = (prime_bits == 31 || prime_bits == 52) ? prime_bits
         : GB_PRIME_BITS_DEFAULT;
-      if(!WIDE_PRIMES){ /* defined in lifting-gb-sig.c */
+      if(!MSOLVE_WIDE_PRIMES){
         pbits = 31;
       }
       if(pbits == 52 && wide_restarts > 0){

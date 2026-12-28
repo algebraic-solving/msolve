@@ -35,6 +35,12 @@
 #define MODP(a,b)                               \
 	(a) % (b)
 
+/* the images modulo primes are combined by CRT with the arithmetic of
+   FLINT, which takes primes of at most FLINT_BITS bits: primes of more
+   than 31 bits (the wide primes of lifting-gb-sig.c, the primes of 52
+   bits of lifting-gb.c) are only used with 64-bit limbs */
+#define MSOLVE_WIDE_PRIMES (FLINT_BITS == 64)
+
 
 #ifdef __cplusplus
 extern "C" {

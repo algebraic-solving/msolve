@@ -27,7 +27,8 @@ this.
 
 # Install Instructions
 
-See the INSTALL file. At the moment, `msolve` does not support 32 bit architectures.
+See the INSTALL file. `msolve` also builds on 32 bit architectures such as
+i686 and ARMv7 Linux, which are tier 2 targets (see `doc/tier-policy.md`).
 
 For a local build optimized for the build machine, run
 `./configure CFLAGS="-O2 -march=native"`. Omit `-march=native` when building

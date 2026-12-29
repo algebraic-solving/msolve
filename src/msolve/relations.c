@@ -542,7 +542,7 @@ static void real_rel_init(real_rel_t *rel, const mpz_param_t param) {
   rel->ident = calloc(rel->nwords, sizeof(uint64_t));
 
   /* the first prime, and the relations at all the roots of w */
-  mp_limb_t p = n_nextprime(UWORD(1) << 62, 1);
+  mp_limb_t p = n_nextprime(UWORD(1) << (FLINT_BITS - 2), 1);
   rel_group_t *G1 = NULL;
   long n1 = -1;
   for (long tries = 0; tries < REL_MAX_MISMATCH && n1 < 0; tries++) {

@@ -1,7 +1,11 @@
 Prerequisites
 =============
 
-The current version of `msolve` does not support 32 bit architectures.
+`msolve` builds on 32 bit architectures such as i686 and ARMv7 Linux, which
+are tier 2 targets (see `doc/tier-policy.md`): the CI builds it on both and
+runs the tests on i686. There, the computations over the rationals only use
+primes of at most 31 bits, so that they may take longer than on 64 bit
+architectures.
 
 OpenMP support
 ==============

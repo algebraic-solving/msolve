@@ -250,7 +250,15 @@ static inline void display_help(char *str){
   display_option_help_noopt(" 2 - exact sparse (default).\n");
   display_option_help_noopt("42 - sparse / dense linearization\n");
   display_option_help_noopt("     (probabilistic).\n");
-  display_option_help_noopt("44 - sparse linearization (probabilistic).\n");
+  display_option_help_noopt("44 - sparse linearization (probabilistic), also over\n");
+  display_option_help_noopt("     GF(16) and GF(256) where only blocks of rows of\n");
+  display_option_help_noopt("     large matrices are tested. Over GF(16) and\n");
+  display_option_help_noopt("     GF(256) a block of rows that does not reduce to\n");
+  display_option_help_noopt("     zero can be taken for zero with probability up\n");
+  display_option_help_noopt("     to 2^-64 per block (NEOGB_GF2X_PB=0: at most\n");
+  display_option_help_noopt("     2^-125 resp. 2^-255, slower). In earlier\n");
+  display_option_help_noopt("     versions -l 44 had no effect over GF(16) and\n");
+  display_option_help_noopt("     GF(256): the exact default -l 2 was used.\n");
   display_option_help_noopt("45 - as 44 over prime fields, then the basis is\n");
   display_option_help_noopt("     proven exactly, computed again with 2 if the\n");
   display_option_help_noopt("     proof fails; the result is exact. Faster where\n");
@@ -259,6 +267,12 @@ static inline void display_help(char *str){
   display_option_help_noopt("46 - as 44, with one thread the combinations are\n");
   display_option_help_noopt("     formed in blocks of rows that grow while they\n");
   display_option_help_noopt("     give no new pivots (probabilistic).\n");
+  display_option_help_noopt("     Over GF(p), 2^8 < p < 2^31, 44, 45 and 46 (with\n");
+  display_option_help_noopt("     several threads) take a range of rows that does\n");
+  display_option_help_noopt("     not reduce to zero for zero with probability up\n");
+  display_option_help_noopt("     to 2^-64 per range (NEOGB_FF_PB=0, and 46 with\n");
+  display_option_help_noopt("     one thread: about 2^-30 per block, slower). The\n");
+  display_option_help_noopt("     bound of a run is this times the ranges tested.\n");
   display_option_help('L', "lifting-mulmat", "LIF", "Controls lifting of multiplication matrices over\n");
   display_option_help_noopt("the rationals.\n");
   display_option_help_noopt("0 - no lifting (default).\n");
@@ -290,6 +304,8 @@ static inline void display_help(char *str){
   display_option_help('q', "", "Q", "Uses signature-based algorithms.\n");
   display_option_help_noopt("0 - no (default).\n");
   display_option_help_noopt("1 - yes.\n");
+  display_option_help(0, "bilinear-block", "K", "The first K variables are the first block of a bilinear system:\n  F4 selects of the pairs of minimal degree those of highest degree in them\n");
+  display_option_help(0, "hilbert-dim", "D", "The quotient has dimension D (must be exact, else the basis can be wrong),\n  F4 stops when the leading ideal has D standard monomials; D=auto runs F4\n  once first to find D\n");
   display_option_help(0, "signature-f4", "SIG", "Computes Groebner bases in DRL over prime fields\n");
   display_option_help_noopt("below 2^62 by a signature-based F4 first (from\n");
   display_option_help_noopt("2^31 on only where no trace is learned), which\n");
@@ -416,6 +432,8 @@ static void getoptions(
     LEX_OPTION,
     ELIM_DRL_OPTION,
     SIGNATURE_F4_OPTION,
+    BILINEAR_BLOCK_OPTION,
+    HILBERT_DIM_OPTION,
     GB_LIFTING_OPTION,
     ELIM_FULL_BASIS_OPTION,
     /* Below is the template for the next long option with
@@ -447,6 +465,8 @@ static void getoptions(
     {"parametrization", required_argument, NULL, 'P'},
     {"random-seed", required_argument, NULL, RANDOM_SEED_OPTION},
     {"signature-f4", required_argument, NULL, SIGNATURE_F4_OPTION},
+    {"bilinear-block", required_argument, NULL, BILINEAR_BLOCK_OPTION},
+    {"hilbert-dim", required_argument, NULL, HILBERT_DIM_OPTION},
     {"gb-lifting", required_argument, NULL, GB_LIFTING_OPTION},
     {"separating-element", required_argument, NULL, SEPARATING_ELEMENT_OPTION},
     {"dense-route", required_argument, NULL, DENSE_ROUTE_OPTION},
@@ -677,6 +697,23 @@ static void getoptions(
     case RANDOM_SEED_OPTION:
       *seed = strtoll(optarg, NULL, 10);
       break;
+      break;
+    case HILBERT_DIM_OPTION:
+      if (strcmp(optarg, "auto") == 0) {
+          neogb_hilbert_dim = -1;
+          break;
+      }
+      neogb_hilbert_dim = strtoll(optarg, NULL, 10);
+      if (neogb_hilbert_dim < 0) {
+          neogb_hilbert_dim = 0;
+      }
+      break;
+    case BILINEAR_BLOCK_OPTION:
+      neogb_bilin_block = strtol(optarg, NULL, 10);
+      if (neogb_bilin_block < 0) {
+          neogb_bilin_block = 0;
+      }
+      break;
     case SIGNATURE_F4_OPTION:
       neogb_sig_f4 = strtol(optarg, NULL, 10);
       if (neogb_sig_f4 == 3) {
@@ -854,6 +891,12 @@ int main(int argc, char **argv){
                &hensel_memory, &gb_prime_bits, &gb_local_threads, &precision, &generate_pbm,
 	       &seed, &boolean, &boolean_zeros, &lex, &elim_drl, &info_level,
                files);
+
+    /* bilinear systems: F4 without signatures, unless they are asked for */
+    if ((neogb_bilin_block > 0 || neogb_hilbert_dim != 0)
+            && neogb_sig_f4 == SIG_F4_DEFAULT) {
+        neogb_sig_f4 = 0;
+    }
 
     /* srand initialization */
     uint32_t true_seed;

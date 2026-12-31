@@ -141,6 +141,15 @@ static void clear_matrix(
     mat->cf_qq  = NULL;
     free(mat->cf_ab_qq);
     mat->cf_ab_qq  = NULL;
+    if (mat->lz_n > 0) {
+        free(mat->lz_poly);
+        free(mat->lz_h);
+        free(mat->lz_em);
+        mat->lz_n = 0;
+    }
+    mat->lz_poly  = NULL;
+    mat->lz_h     = NULL;
+    mat->lz_em    = NULL;
 }
 
 #if 0
@@ -917,6 +926,9 @@ static int32_t initialize_f4(
      * hash table per round, which holds only its columns, is faster. */
     if ((md->trace_level == APPLY_TRACER && bs->ght && !bs->ht->boolean) || (md->trace_level == NO_TRACER && !bs->ht->boolean && md->zz == 0 && md->fc != 2)) {
         start_matrix_columns(bs->ht);
+        if (md->trace_level == NO_TRACER) {
+            start_multiplied_variable_table(bs->ht);
+        }
     }
 
     *lbsp  = bs;
@@ -2728,6 +2740,129 @@ static bs_t *copy_input_generators(
     return gens;
 }
 
+/* Hilbert-driven termination: the leading ideal of the basis is contained
+ * in the one of the ideal, so it has at least as many standard monomials
+ * as the quotient has dimension. If it has exactly dim = neogb_hilbert_dim
+ * of them, the basis is a Groebner basis. The standard monomials are
+ * enumerated once each, by multiplying with variables of at least the
+ * index of the last one, and the count stops when it exceeds dim. */
+static int64_t hilbert_count(
+        const bs_t * const bs,
+        const int64_t dim
+        )
+{
+    const ht_t * const bht = bs->ht;
+    const len_t nv = (len_t)bht->nv;
+    const len_t evl = bht->evl;
+    len_t i, nl = 0, v;
+    int64_t cnt = 0;
+
+    if (nv > 64) {
+        return dim + 1;
+    }
+    uint64_t *lmask = (uint64_t *)malloc((unsigned long)bs->lml * sizeof(uint64_t));
+    exp_t *lex = (exp_t *)malloc((unsigned long)bs->lml * nv * sizeof(exp_t));
+    for (i = 0; i < bs->lml; ++i) {
+        const exp_t *e = bht->ev[bs->hm[bs->lmps[i]][OFFSET]];
+        uint64_t m = 0;
+        for (v = 0; v < nv; ++v) {
+            lex[(unsigned long)nl * nv + v] = e[v+1];
+            if (e[v+1] != 0) {
+                m |= (uint64_t)1 << v;
+            }
+        }
+        lmask[nl++] = m;
+    }
+    (void)evl;
+    /* the stack of monomials: exponents and the smallest variable index
+     * allowed for the next factor */
+    exp_t *cur = (exp_t *)calloc(nv, sizeof(exp_t));
+    len_t *nxt = (len_t *)calloc(nv + 2, sizeof(len_t));
+    /* iterative DFS over the multiplication by variables v >= last */
+    len_t *var = (len_t *)calloc(nv + 2, sizeof(len_t)); /* next variable to try at each level */
+    int64_t depth = 0;
+    uint64_t supp = 0;
+    uint64_t *suppst = (uint64_t *)calloc(nv + 2, sizeof(uint64_t));
+    int64_t maxd = 0;
+    int ok = 1;
+    (void)nxt;
+    cnt = 1;
+    var[0] = 0;
+    /* depth is the total degree of cur; the stack is bounded by the
+     * degree of the monomial, which is at most dim, so the arrays are
+     * grown as needed */
+    len_t cap = nv + 2;
+    while (depth >= 0) {
+        if (var[depth] >= nv) {
+            /* backtrack: remove the variable that led here */
+            depth--;
+            if (depth >= 0) {
+                const len_t last = var[depth];
+                cur[last]--;
+                supp = suppst[depth];
+                var[depth]++;
+            }
+            continue;
+        }
+        const len_t w = var[depth];
+        cur[w]++;
+        const uint64_t ns = supp | ((uint64_t)1 << w);
+        int standard = 1;
+        for (i = 0; i < nl; ++i) {
+            if ((lmask[i] & ~ns) != 0) {
+                continue;
+            }
+            const exp_t *le = lex + (unsigned long)i * nv;
+            for (v = 0; v < nv; ++v) {
+                if (le[v] > cur[v]) {
+                    break;
+                }
+            }
+            if (v == nv) {
+                standard = 0;
+                break;
+            }
+        }
+        if (!standard) {
+            cur[w]--;
+            var[depth]++;
+            continue;
+        }
+        if (++cnt > dim) {
+            ok = 0;
+            break;
+        }
+        suppst[depth] = supp;
+        supp = ns;
+        depth++;
+        if (depth > maxd) {
+            maxd = depth;
+        }
+        if ((len_t)depth + 2 >= cap) {
+            cap *= 2;
+            var = (len_t *)realloc(var, cap * sizeof(len_t));
+            suppst = (uint64_t *)realloc(suppst, cap * sizeof(uint64_t));
+        }
+        var[depth] = w;
+    }
+    free(lmask);
+    free(lex);
+    free(cur);
+    free(nxt);
+    free(var);
+    free(suppst);
+    return ok ? cnt : dim + 1;
+}
+
+static int hilbert_complete(
+        const bs_t * const bs,
+        const md_t * const md
+        )
+{
+    (void)md;
+    return hilbert_count(bs, neogb_hilbert_dim) == neogb_hilbert_dim;
+}
+
 static bs_t *run_f4(
         bs_t *gbs,
         md_t *gmd,
@@ -2842,6 +2977,15 @@ static bs_t *run_f4(
         if (!done && md->trace_level != APPLY_TRACER) {
             done = update(bs, md);
             rd++;
+            if (!done && neogb_hilbert_dim > 0
+                    && md->trace_level == NO_TRACER && md->nev == 0
+                    && md->ps->ld > 100 && hilbert_complete(bs, md)) {
+                if (md->info_level > 1) {
+                    fprintf(stdout, "Hilbert function reached, basis complete\n");
+                }
+                md->ps->ld = 0;
+                done = 1;
+            }
             /* the rows kept over the rounds do not pay if few are found
              * again, then the rounds go back to a table of their own */
             if (md->rc != NULL && bs->ht->cl != NULL
@@ -3511,6 +3655,34 @@ bs_t *core_f4(
         gmd->round_base = 0;
         return bs;
     }
+    if (neogb_hilbert_dim < 0 && gmd->trace_level == NO_TRACER
+            && gmd->nev == 0 && gmd->mo == 0 && !gbs->ht->boolean) {
+        /* the helper run: the quotient dimension of the input is the number
+         * of standard monomials of the leading ideal of its basis, it ends
+         * the run that follows as soon as its leads have that many */
+        bs_t *in = copy_input_generators(gbs, gmd);
+        const int64_t keep = neogb_hilbert_dim;
+        double ht = realtime();
+        neogb_hilbert_dim  = 0;
+        bs_t *hb = run_f4(in, gmd, errp, fc);
+        int64_t d = 0;
+        if (hb != NULL && *errp == 0 && !hb->constant && hb->lml > 0) {
+            d = hilbert_count(hb, INT64_MAX - 1);
+        }
+        if (hb != NULL) {
+            free_basis_without_hash_table(&hb);
+        }
+        if (gmd->info_level > 1) {
+            fprintf(VERBSTREAM, "\nhelper run: dimension %ld, %.2f sec\n",
+                    (long)d, realtime() - ht);
+        }
+        (void)keep;
+        neogb_hilbert_dim = d;
+        *errp = 0;
+        bs_t *r = run_f4(gbs, gmd, errp, fc);
+        neogb_hilbert_dim = keep;
+        return r;
+    }
     return run_f4(gbs, gmd, errp, fc);
 }
 
@@ -3590,7 +3762,8 @@ int64_t export_f4_64(
     /* as the command line: the probabilistic linear algebra is not used
      * for characteristics < 2^15, including GF(16) and GF(256) */
     int32_t la = la_option;
-    if (field_char > 0 && field_char < ((uint64_t)1 << 15) && la > 2) {
+    if (field_char > 0 && field_char < ((uint64_t)1 << 15) && la > 2
+            && !(is_gf2_ext(field_char) && la == 44)) {
         if (info_level) {
             fprintf(ERRSTREAM, "Warning: characteristic is too low for choosing \nprobabilistic linear algebra\n");
             fprintf(ERRSTREAM, "\t linear algebra option set to 2\n");

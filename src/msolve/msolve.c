@@ -5873,7 +5873,8 @@ int core_msolve(
         /* the basis is only proven over prime fields */
         la_option = 2;
     }
-    if(0 < gens->field_char && gens->field_char < (1 << 15) && la_option > 2){
+    if(0 < gens->field_char && gens->field_char < (1 << 15) && la_option > 2
+       && !(is_gf2_ext(gens->field_char) && la_option == 44)){
         if(info_level){
             fprintf(ERRSTREAM, "Warning: characteristic is too low for choosing \nprobabilistic linear algebra\n");
             fprintf(ERRSTREAM, "\t linear algebra option set to 2\n");

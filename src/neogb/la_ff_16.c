@@ -369,5 +369,9 @@ static hm_t *reduce_dense_row_by_known_pivots_sparse_ff_16(
 /* the new pivots which are dense are added with contiguous loads */
 #define LA_DENSE_PIVOTS 1
 #endif
+/* -l 44 reduces combinations of ranges of rows, see
+ * LA_FF(probabilistic_reduce_ranges) in la_ff_common.c */
+#define LA_PB_RANGES 1
 #include "la_ff_common.c"
 #undef LA_DENSE_PIVOTS
+#undef LA_PB_RANGES

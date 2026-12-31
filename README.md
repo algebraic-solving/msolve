@@ -280,7 +280,134 @@ computed again with `2` if the proof fails, so the result is exact (faster
 where many rows reduce to zero, else up to several times slower; as `2` over
 the rationals), `46` as `44`, where with one thread the combinations are
 formed in blocks of rows that grow while they give no new pivots
-(probabilistic).
+(probabilistic). In `44`, `45` and `46` the rows to be reduced are tested in
+blocks; the number of blocks is sqrt(rows/3)/16 (at least two per thread):
+a block costs the same number of dense row reductions whether it has many or few
+rows (plus one per new pivot), so large blocks make the rounds that reduce to
+zero cheap. `NEOGB_PB_NBDIV=f` sets the factor 16 (1: sqrt(rows/3) blocks).
+
+Over GF(p) with `-l 44`, a matrix whose rows to be reduced have at least
+`NEOGB_LAZY_TBR` terms (default 2^30, 0: never) does not keep these rows: after
+the symbolic preprocessing only their headers stay, and each block of rows is
+made again from the columns' hash table when the linear algebra reduces it. This
+saves the memory of the rows (blin p3 n26 over p65521: 23.3 GB to 16.2 GB, and
+198 s to 162 s with 8 threads; with `NEOGB_LAZY_TBR=268435456` p5 n14: 11.95 GB
+to 8.86 GB at the same time) and costs time where the matrices are smaller than
+the memory is (p3 n22: 5.95 GB to 4.75 GB, but 28.8 s to 30.8 s).
+
+Over GF(p) with 2^8 < p < 2^31, `-l 44` (and `45`, and `46` with several
+threads) hands the rows to be reduced out in ranges that grow twice as large
+after each range (after a round without new elements each thread takes one
+range with its share of the terms of the rows). For a range, 32 (16 for primes above 2^16;
+half as many without AVX-512) random combinations of its rows with nonzero
+multipliers are reduced at once by the known pivots and the new pivots found
+so far; each combination that does not reduce to zero is reduced by the new
+pivots and becomes a new pivot. A range is done once `z` combinations reduced
+to zero (see below). If all combinations of a reduction give new pivots, a
+large range goes on with its first half and its second half is a range of
+its own. Rows to be reduced that are kept as headers (`NEOGB_LAZY_TBR`) are
+made while the combinations are formed and freed at once. On the bilinear
+inputs p4 n14 this takes 13-19% off with 8 threads and 9-15% with one thread
+(primes of 16, 30 and 31 bits), lag p3 n26 over p65521 39.3 s to 15.9 s and
+blin p3 n26 86.9 s / 14.8 GB to 81.3 s / 11.1 GB with 8 threads (see
+`docs/superpowers/plans/2026-12-23-bilinear-improvements.md`).
+`NEOGB_FF_PB=0` turns it off: then the rows are reduced in the blocks
+described above.
+
+### Error probability of `-l 44` over GF(p)
+
+A range (resp. block) of rows whose combinations reduce to zero is
+discarded; if one of its rows does not reduce to zero, an element of the
+Groebner basis is missing and the result is wrong. A combination with
+uniform nonzero multipliers in `[1,m]` reduces to zero by chance with
+probability at most `1/m`, so the probability that a range (block) is
+discarded wrongly is
+
+- at most `2^-64` per range with the default (`NEOGB_FF_PB=1`): the
+  multipliers are uniform in `[1,p-1]` (up to a relative error below
+  `2^-22`) and a range is done after the least number `z` of zero
+  combinations with `(p-1)^z >= 2^64`: `z = 5` for 65521
+  (`65520^-5 < 2^-79`), `z = 4` for `2^16 < p <= 2^(64/3)+1` (about
+  2.64 million), `z = 3` above, up to `2^31` (`(2^31-2)^-3 < 2^-92`), and
+  at most 8 for the smallest primes (`256^-8 = 2^-64` for 257);
+- at most about `2^-30` per block with `NEOGB_FF_PB=0` (and with `-l 46` and
+  one thread): a block is done after the least number `zs` of zero
+  combinations with `(p-1)^zs >= 2^31`, i.e. 2 for `p >= 2^16`, and above
+  `2^16` the multipliers are below `2^15`, so the bound is
+  `(p-1)^-zs <= 2^-31` for `p < 2^16` and `(2^15-1)^-2`, about `2^-30`,
+  above.
+
+A computation tests many ranges (blocks), the bound of a whole computation
+is the bound per range (block) times the number of ranges (blocks) tested.
+`-l 45` proves the result and is exact; use `-l 2` (the default) when an
+exact result is needed.
+
+## Bilinear systems
+
+For systems of two groups of variables in which every equation is bilinear
+(or of low degree) in them, e.g. Lagrange systems, `--bilinear-block=K` makes
+F4 (without signatures) select of the pairs of minimal degree those of
+highest degree in the first `K` variables. The final rounds of these
+computations consist of pairs that all reduce to zero. Either they are
+tested in groups with `-l 44` (probabilistic, also over GF(16) and GF(256),
+where a block of rows is only tested if the matrix has at least 8192 rows to
+be reduced: `NEOGB_ZT_MIN_ROWS` changes this; see "Error probability of
+`-l 44` over GF(16) and GF(256)" below), or the computation stops as soon as the leading
+ideal of the basis has `D` standard monomials, with `--hilbert-dim=D`, if
+`D` is the (exact) dimension of the quotient. `--hilbert-dim=auto` computes
+`D` by a first run, which costs about as much as the whole computation, so it
+pays only if the second run is much cheaper than the first.
+
+After a round of a degree without new elements the next round takes all pairs
+of that degree, not only the next ones of highest degree in the first block, as
+long as the polynomials of these pairs have at most `NEOGB_BWIDEN_NNZ` terms
+(default 2^28, an estimate of the terms of the matrix, which bounds the memory
+that this adds); `NEOGB_BWIDEN=1` always does it, `NEOGB_BWIDEN=0` never. The
+rounds that reduce to zero are then fewer and larger (p4 n14 over p65521: 12.8 s
+to 10.5 s, 1.71 GB to 2.08 GB; over GF(16) 13.2 s to 10.7 s, 1.57 GB to
+1.91 GB; the larger inputs p3 n22 and p5 n14 are above the limit and unchanged).
+
+Over GF(16) and GF(256) with `-l 44`, the rows to be reduced of a matrix with
+at least 128 of them are not reduced one by one: 64 random combinations of a
+block of rows are reduced by the known pivots, and each combination that does
+not reduce to zero is reduced dense on the columns without a known pivot and
+becomes a new pivot. A block is done once at least 17 (GF(16)) or 9 (GF(256))
+combinations reduce to zero, so the failure probability of a block is at most
+`2^-64` (blin p3 n22 with 8 threads: 19.2 s to 13.0 s over GF(16), 20.5 s to
+13.8 s over GF(256)). `NEOGB_GF2X_PB=0` reduces the rows one by one instead.
+
+### Error probability of `-l 44` over GF(16) and GF(256)
+
+In earlier versions `-l 44` had no effect over GF(16) and GF(256): the option
+was not applicable to these fields and the exact default linear algebra of
+`-l 2` was always used. Now `-l 44` is probabilistic there as well, for every
+input, not only with `--bilinear-block`. `--bilinear-block`
+alone does not change the linear algebra.
+
+`-l 44` is probabilistic: a block of rows whose combinations reduce to zero is
+discarded, and if one of its rows does not reduce to zero, an element of the
+Groebner basis is missing and the result is wrong. The combinations have
+uniform nonzero multipliers, so each of them reduces to zero by chance with
+probability at most `1/(q-1)`, and the probability that a block is discarded
+wrongly is
+
+- at most `2^-64` per block with the default (`NEOGB_GF2X_PB=1`): a block is
+  done after 17 (GF(16)) resp. 9 (GF(256)) combinations that reduce to zero,
+  `15^-17 < 2^-66`, `255^-9 < 2^-71`;
+- at most `15^-32 < 2^-125` (GF(16)) resp. `255^-32 < 2^-255` (GF(256)) per
+  block with `NEOGB_GF2X_PB=0`, which tests a block by 32 combinations at once
+  (64 on AVX512 builds), but is slower (above).
+
+A computation tests many blocks, the bound of a whole computation is the bound
+per block times the number of blocks tested.
+Use `-l 2` (the default) when an exact result is needed.
+
+F4 keeps the products of the terms of the basis elements by a variable in a
+table (`NEOGB_MVT=0` turns it off): in the bilinear computations about 90% of
+the terms of the matrices are those of multiples by a single variable, and
+the same few products recur in every round (p4 n14: 263 million products,
+137916 different ones). With several threads the rows of the multiples are
+then made again in every round instead of being kept between the rounds.
 
 # Solving over the real numbers
 

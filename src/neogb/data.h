@@ -262,6 +262,12 @@ struct ht_t
                    * met, their idx is nonzero, see add_matrix_columns() */
     hl_t cld;     /* load of cl */
     hl_t clsz;    /* size of cl */
+    hi_t **mvt;   /* if not NULL: the index of x_v * t for the variable v
+                   * (1 <= v < evl) and the entry t is
+                   * mvt[t >> MVT_SH][(t & MVT_MASK) * (evl-1) + v-1], 0 if
+                   * it is not known, blocks are allocated on demand, see
+                   * mvt_lookup() */
+    hl_t mvtn;    /* number of blocks of mvt */
 };
 
 /* S-pair types */
@@ -374,6 +380,12 @@ struct mat_t
     double deadline;    /* the CPU time after which the linear algebra stops,
                          * 0 for none */
     int32_t work_stop;  /* 1 if the deadline is passed */
+    hm_t **lz_poly;     /* lazy rows to be reduced: the polynomials, the */
+    val_t *lz_h;        /* hash values of the multipliers, the exponents */
+    exp_t *lz_em;       /* of the multipliers, indexed by the field MULT */
+    len_t lz_n;         /* of the header row, see lazy_tbr_row(), */
+    ht_t *lz_sht;       /* number of them (0: no lazy rows) and the hash */
+    ht_t *lz_bht;       /* tables */
 };
 
 /* signature matrix stuff, stores information from previous and current step */
@@ -756,6 +768,9 @@ struct md_t
                                3=DPOT */
     int32_t reduce_gb;
     int32_t in_final_reduction_step;
+    /* did the last matrix over GF(16) or GF(256) give no new pivots? see
+     * exact_sparse_linear_algebra_gf2x() */
+    int32_t zt_prev_zero;
     deg_t min_deg_in_first_deg_fall;
 
     uint32_t prime_start;
@@ -790,6 +805,11 @@ struct md_t
 /* the default of neogb_sig_f4, see data.c */
 #define SIG_F4_DEFAULT -2
 extern int32_t neogb_sig_f4;
+/* bilinear systems: number of variables of the first block, 0 if none */
+extern int32_t neogb_bilin_block;
+/* the dimension of the quotient, if given: F4 stops when the leading
+ * ideal has so many standard monomials, 0 if not given */
+extern int64_t neogb_hilbert_dim;
 
 extern void normalize_initial_basis(
         bs_t *bs,

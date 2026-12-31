@@ -455,6 +455,64 @@ static void select_least_pairs(
     }
 }
 
+/* NEOGB_LAZY_TBR=n: the rows to be reduced of a matrix with at least n
+ * terms in them (default 2^30, 0: never) are not kept as rows: the header remains, and the linear algebra
+ * of the probabilistic echelon (-l 44) makes the terms of the rows of a
+ * block when it reduces the block, from the hash table of the matrix
+ * columns, see lazy_tbr_row() */
+static inline int lazy_tbr_wanted(
+        const md_t *md,
+        const ht_t *bht,
+        const ht_t *sht,
+        const int64_t nnz
+        )
+{
+    static int64_t v = -1;
+    (void)sht;
+    if (v < 0) {
+        const char *e = getenv("NEOGB_LAZY_TBR");
+        v = e != NULL ? atoll(e) : ((int64_t)1 << 30);
+    }
+    return v > 0 && nnz >= v && md->laopt == 44 && md->zz == 0
+        && md->trace_level == NO_TRACER && (md->ff_bits == 16
+                || md->ff_bits == 32) && (md->fc & (md->fc - 1)) != 0
+        && !bht->boolean && md->nf == 0;
+}
+
+/* After a round of a degree without new elements the next round takes all
+ * pairs of the degree, not only those of the next least degree in the
+ * other variables: fewer, larger matrices of the zero rounds, faster but
+ * with more memory. NEOGB_BWIDEN=1 always does it, 0 never; by default
+ * (auto) it is done if the terms of the polynomials of the pairs (an
+ * estimate of the terms of the matrix) are at most NEOGB_BWIDEN_NNZ
+ * (default 2^28), which bounds the memory that it adds. */
+static inline int bilin_widen(
+        const bs_t * const bs,
+        const spair_t * const ps,
+        const len_t np
+        )
+{
+    static int v = -1;
+    static int64_t cap = 0;
+    if (v < 0) {
+        const char *e = getenv("NEOGB_BWIDEN");
+        v = e != NULL ? atoi(e) : 2;
+        const char *c = getenv("NEOGB_BWIDEN_NNZ");
+        cap = c != NULL ? atoll(c) : ((int64_t)1 << 28);
+    }
+    if (v != 2) {
+        return v;
+    }
+    int64_t nnz = 0;
+    for (len_t i = 0; i < np; ++i) {
+        nnz += bs->hm[ps[i].gen2][LENGTH];
+        if (nnz > cap) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /* selection of spairs, at the moment only selection
 by minial degree of the spairs is supported
 
@@ -468,6 +526,7 @@ static int32_t select_spairs_by_minimal_degree(
     len_t i, j, k, l, mdeg, nps, npd, nrr = 0, ntr = 0;
     hm_t *b;
     len_t load = 0;
+    len_t bsel = 0;
     hi_t lcm;
     len_t *gens;
     exp_t *elcm, *eb;
@@ -514,6 +573,43 @@ static int32_t select_spairs_by_minimal_degree(
                     bs->hm[ps[i].gen2][OFFSET], bht, bht);
         }
     }
+    /* bilinear systems: the first neogb_bilin_block variables are the
+     * ones of the first block. Of the pairs of minimal degree only those
+     * of least degree in the other variables, i.e. of highest degree in
+     * the first block, are selected; the other ones stay in the pair set
+     * and are often removed by the elements of this matrix */
+    if (neogb_bilin_block > 0 && j > 1 && md->glcm == NULL
+            && !(md->np == 0 && md->current_deg == mdeg
+                && bilin_widen(bs, ps, j))) {
+        const len_t bk = (len_t)neogb_bilin_block < evl - 1
+            ? (len_t)neogb_bilin_block : evl - 1;
+        int32_t best = -1;
+        int32_t *key = (int32_t *)malloc((unsigned long)j * sizeof(int32_t));
+        for (i = 0; i < j; ++i) {
+            const exp_t *el = bht->ev[ps[i].lcm];
+            int32_t kk = 0;
+            for (len_t v = 1; v <= bk; ++v) {
+                kk += el[v];
+            }
+            key[i] = kk;
+            if (kk > best) {
+                best = kk;
+            }
+        }
+        len_t q = 0;
+        for (i = 0; i < j; ++i) {
+            if (key[i] == best) {
+                spair_t tmp = ps[i];
+                ps[i]       = ps[q];
+                ps[q]       = tmp;
+                key[i]      = key[q];
+                key[q++]    = best;
+            }
+        }
+        free(key);
+        bsel  = q;
+        j     = q;
+    }
     /* with a guide the pairs are sorted now, else where the selection is
      * smaller than the pairs of the degree only the least ones are */
     if (md->glcm != NULL) {
@@ -552,6 +648,9 @@ static int32_t select_spairs_by_minimal_degree(
         }
     }
     npd  = i;
+    if (bsel > 0) {
+        npd = bsel;
+    }
     if (md->glcm != NULL) {
         int all = 0;
         const int cov = guide_covered(bs, md, mdeg, &all);
@@ -794,10 +893,21 @@ static int32_t select_spairs_by_minimal_degree(
         i = j;
     }
 
-    multiplied_polys_to_matrix_rows(rows, nr, hs, ems, polys, sht, bht,
-            md->nthrds);
-
+    int64_t tnnz = 0;
     for (k = 0; k < nr; ++k) {
+        if (!isrr[k]) {
+            tnnz += polys[k][LENGTH];
+        }
+    }
+    const int lazy = lazy_tbr_wanted(md, bht, sht, tnnz);
+    const len_t csz = lazy ? 16384 : (nr > 0 ? nr : 1);
+    len_t clo;
+    for (clo = 0; clo < nr; clo += csz) {
+    const len_t chi = nr - clo > csz ? clo + csz : nr;
+    multiplied_polys_to_matrix_rows(rows + clo, chi - clo, hs + clo,
+            ems + (uint64_t)clo * evl, polys + clo, sht, bht, md->nthrds);
+
+    for (k = clo; k < chi; ++k) {
         if (md->trace_level == LEARN_TRACER || md->zz != 0) {
             rows[k][BINDEX] = bis[k];
         }
@@ -823,15 +933,33 @@ static int32_t select_spairs_by_minimal_degree(
         }
         if (isrr[k]) {
             rrows[nrr++]  = rows[k];
+        } else if (lazy) {
+            /* only the header stays, the terms are made again in the
+             * linear algebra, see lazy_tbr_row() */
+            hm_t *stub  = (hm_t *)malloc(OFFSET * sizeof(hm_t));
+            memcpy(stub, rows[k], OFFSET * sizeof(hm_t));
+            stub[MULT]  = k;
+            free(rows[k]);
+            trows[ntr++]  = stub;
         } else {
             trows[ntr++]  = rows[k];
         }
         mat->nr++;
     }
+    }
     free(rows);
-    free(polys);
-    free(hs);
-    free(ems);
+    if (lazy) {
+        mat->lz_poly  = polys;
+        mat->lz_h     = hs;
+        mat->lz_em    = ems;
+        mat->lz_n     = nr;
+        mat->lz_sht   = sht;
+        mat->lz_bht   = bht;
+    } else {
+        free(polys);
+        free(hs);
+        free(ems);
+    }
     free(bis);
     free(mhs);
     free(isrr);
@@ -1756,7 +1884,7 @@ static void cached_multiplied_polys_to_matrix_rows(
         rows[i]      = row;
         hrows[nh++]  = row;
     }
-    add_matrix_columns(sht, hrows, nh);
+    add_matrix_columns(sht, hrows, nh, md->nthrds);
     free(hrows);
     if (nm > 0) {
         hm_t **mrows  = (hm_t **)malloc((unsigned long)nm * sizeof(hm_t *));
@@ -2220,7 +2348,10 @@ static void symbolic_preprocessing(
             break;
         }
         if (sht->cl != NULL && md->zz == 0 && !md->in_final_reduction_step
-                && md->trace_level == NO_TRACER && !bht->boolean) {
+                && md->trace_level == NO_TRACER && !bht->boolean
+                && (bht->mvt == NULL || md->nthrds == 1)) {
+            /* with the products by a variable in bht->mvt and several
+             * threads making the rows again is cheaper than keeping them */
             cached_multiplied_polys_to_matrix_rows(md, mat->rr + nrr, nr, red,
                     hs, ems, polys, sht, bht);
         } else {

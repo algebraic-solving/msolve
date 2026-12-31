@@ -145,6 +145,107 @@ ht_t *initialize_basis_hash_table(
 }
 
 /* frees the data of ht which is not shared with other hash tables */
+/* The terms of the basis elements are few: the elements are reduced, the
+ * terms of their tails are standard monomials when they are made, and
+ * most rows of the matrices are basis elements times a variable. Thus the
+ * products x_v * t of the rows are found in the hash table again and
+ * again (in the zero rounds of bilinear systems each one about 2000
+ * times). If the terms of the matrix rows are kept in the hash table of
+ * the basis, their indices do not change, and the index of x_v * t is kept
+ * in the table ht->mvt once it is found, in blocks of 2^MVT_SH entries t
+ * (the terms of the basis elements are close to each other in the hash
+ * table) that are allocated when they are needed. */
+#define MVT_SH   6
+#define MVT_MASK ((1u << MVT_SH) - 1)
+
+static void free_multiplied_variable_table(
+    ht_t *ht
+    )
+{
+    if (ht->mvt != NULL) {
+        for (hl_t i = 0; i < ht->mvtn; ++i) {
+            free(ht->mvt[i]);
+        }
+        free(ht->mvt);
+        ht->mvt   = NULL;
+        ht->mvtn  = 0;
+    }
+}
+
+/* the table is made for ht, NEOGB_MVT=0 turns it off */
+static void start_multiplied_variable_table(
+    ht_t *ht
+    )
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("NEOGB_MVT");
+        v = e != NULL ? atoi(e) : 1;
+    }
+    if (v == 0 || ht->mvt != NULL || ht->ebl != 0 || ht->boolean
+            || ht->evl < 2) {
+        return;
+    }
+    ht->mvtn  = (ht->esz >> MVT_SH) + 1;
+    ht->mvt   = (hi_t **)calloc((uint64_t)ht->mvtn, sizeof(hi_t *));
+}
+
+/* the variable v if the multiplier with exponents em is x_v, else 0 */
+static inline len_t multiplier_variable(
+    const exp_t * const em,
+    const ht_t * const ht
+    )
+{
+    if (ht->mvt == NULL || em[0] != 1) {
+        return 0;
+    }
+    for (len_t v = 1; v < ht->evl; ++v) {
+        if (em[v] != 0) {
+            return v;
+        }
+    }
+    return 0;
+}
+
+/* the index of x_v * t if it is known, else 0 */
+static inline hi_t mvt_lookup(
+    const ht_t * const ht,
+    const hi_t t,
+    const len_t v
+    )
+{
+    const hi_t *b = __atomic_load_n(ht->mvt + (t >> MVT_SH), __ATOMIC_ACQUIRE);
+    if (b == NULL) {
+        return 0;
+    }
+    return __atomic_load_n(b + (uint64_t)(t & MVT_MASK) * (ht->evl - 1) + v - 1,
+            __ATOMIC_RELAXED);
+}
+
+/* records that x_v * t has the index m, several threads may do so at once */
+static inline void mvt_store(
+    ht_t *ht,
+    const hi_t t,
+    const len_t v,
+    const hi_t m
+    )
+{
+    hi_t **bp = ht->mvt + (t >> MVT_SH);
+    hi_t *b   = __atomic_load_n(bp, __ATOMIC_ACQUIRE);
+    if (b == NULL) {
+        hi_t *n = (hi_t *)calloc((uint64_t)(MVT_MASK + 1) * (ht->evl - 1),
+                sizeof(hi_t));
+        if (__sync_bool_compare_and_swap(bp, NULL, n)) {
+            b = n;
+        } else {
+            free(n);
+            b = __atomic_load_n(bp, __ATOMIC_ACQUIRE);
+        }
+    }
+    __atomic_store_n(b + (uint64_t)(t & MVT_MASK) * (ht->evl - 1) + v - 1, m,
+            __ATOMIC_RELAXED);
+}
+
 static void free_local_hash_table_data(
     ht_t *ht
     )
@@ -170,6 +271,7 @@ static void free_local_hash_table_data(
     ht->cl   = NULL;
     ht->cld  = 0;
     ht->clsz = 0;
+    free_multiplied_variable_table(ht);
 }
 
 /* frees the copies of ht kept for reuse */
@@ -233,6 +335,7 @@ ht_t *copy_hash_table(
             ht->cl      = NULL;
             ht->cld     = 0;
             ht->clsz    = 0;
+            free_multiplied_variable_table(ht);
             return ht;
         }
         /* bht has been enlarged since */
@@ -416,6 +519,13 @@ static void enlarge_hash_table(
     ht->esz = 2 * ht->esz;
     const hl_t esz  = ht->esz;
     const hi_t eld  = ht->eld;
+
+    if (ht->mvt != NULL) {
+        const hl_t nn = (esz >> MVT_SH) + 1;
+        ht->mvt = realloc(ht->mvt, (uint64_t)nn * sizeof(hi_t *));
+        memset(ht->mvt + ht->mvtn, 0, (uint64_t)(nn - ht->mvtn) * sizeof(hi_t *));
+        ht->mvtn  = nn;
+    }
 
     ht->hd    = realloc(ht->hd, esz * sizeof(hd_t));
     memset(ht->hd+eld, 0, (esz-eld) * sizeof(hd_t));
@@ -1721,6 +1831,12 @@ static inline __attribute__((always_inline)) hi_t insert_multiplied_in_hash_tabl
  * handling term l, so that the loads of each stage hit the cache */
 #define MUL_PF_DIST 4
 
+/* number of multiplied terms whose hashes are computed before the terms are
+ * looked up or inserted: the loads of the hash map slots of a chunk are
+ * then independent and the lookups find the slots in the cache, instead of
+ * one dependent load chain per term */
+#define MUL_TERM_CHUNK 16
+
 static inline void prefetch_multiplied_terms(
     const val_t h1,
     const hm_t * const b,
@@ -1784,12 +1900,22 @@ static inline void insert_multiplied_poly_in_hash_table(
     const exp_t * const eb  = ev1[0];
     const len_t evl1        = ht1->evl;
     const deg_t dm          = ea[0] + (ht1->ebl > 0 ? ea[ht1->ebl] : 0);
-    for (; l < len; ++l) {
-        prefetch_multiplied_terms(h1, b, l, len, hd1, ht2);
-        check_product_total(dm, hd1[b[l]].deg, ea,
-                eb + (uint64_t)b[l] * evl1, ht1);
-        row[l] = insert_multiplied_in_hash_table(h1 + hd1[b[l]].val, ea,
-                eb + (uint64_t)b[l] * evl1, ht2);
+    const hi_t mod2         = (hi_t)(ht2->hsz - 1);
+    val_t hbuf[MUL_TERM_CHUNK];
+    len_t base;
+    for (base = l; base < len; base += MUL_TERM_CHUNK) {
+        const len_t end = base + MUL_TERM_CHUNK < len
+            ? base + MUL_TERM_CHUNK : len;
+        for (l = base; l < end; ++l) {
+            hbuf[l - base]  = h1 + hd1[b[l]].val;
+            __builtin_prefetch(ht2->hmap + (hbuf[l - base] & mod2));
+        }
+        for (l = base; l < end; ++l) {
+            check_product_total(dm, hd1[b[l]].deg, ea,
+                    eb + (uint64_t)b[l] * evl1, ht1);
+            row[l] = insert_multiplied_in_hash_table(hbuf[l - base], ea,
+                    eb + (uint64_t)b[l] * evl1, ht2);
+        }
     }
 #endif
 }
@@ -1819,16 +1945,33 @@ static void insert_multiplied_poly_in_hash_table_columns(
         ht2->cl = realloc(ht2->cl, (unsigned long)ht2->clsz * sizeof(hi_t));
     }
     hl_t cld = ht2->cld;
-    for (l = OFFSET; l < len; ++l) {
-        prefetch_multiplied_terms(h1, b, l, len, hd1, ht2);
-        check_product_total(dm, hd1[b[l]].deg, ea,
-                eb + (uint64_t)b[l] * evl1, ht1);
-        const hi_t m = insert_multiplied_in_hash_table(h1 + hd1[b[l]].val,
-                ea, eb + (uint64_t)b[l] * evl1, ht2);
-        row[l] = m;
-        if (ht2->hd[m].idx == 0) {
-            ht2->hd[m].idx  = 1;
-            ht2->cl[cld++]  = m;
+    const hi_t mod2 = (hi_t)(ht2->hsz - 1);
+    const len_t mv  = ht1 == ht2 ? multiplier_variable(ea, ht2) : 0;
+    val_t hbuf[MUL_TERM_CHUNK];
+    len_t base;
+    for (base = OFFSET; base < len; base += MUL_TERM_CHUNK) {
+        const len_t end = base + MUL_TERM_CHUNK < len
+            ? base + MUL_TERM_CHUNK : len;
+        for (l = base; l < end; ++l) {
+            hbuf[l - base]  = h1 + hd1[b[l]].val;
+            __builtin_prefetch(ht2->hmap + (hbuf[l - base] & mod2));
+        }
+        for (l = base; l < end; ++l) {
+            hi_t m = mv > 0 ? mvt_lookup(ht2, b[l], mv) : 0;
+            if (m == 0) {
+                check_product_total(dm, hd1[b[l]].deg, ea,
+                        eb + (uint64_t)b[l] * evl1, ht1);
+                m = insert_multiplied_in_hash_table(hbuf[l - base],
+                        ea, eb + (uint64_t)b[l] * evl1, ht2);
+                if (mv > 0) {
+                    mvt_store(ht2, b[l], mv, m);
+                }
+            }
+            row[l] = m;
+            if (ht2->hd[m].idx == 0) {
+                ht2->hd[m].idx  = 1;
+                ht2->cl[cld++]  = m;
+            }
         }
     }
     ht2->cld = cld;
@@ -2617,7 +2760,8 @@ static void reset_matrix_columns(
 static void add_matrix_columns(
     ht_t *ht,
     hm_t * const * const rows,
-    const len_t nr
+    const len_t nr,
+    const int32_t nthrds
     )
 {
     len_t i, l;
@@ -2627,6 +2771,57 @@ static void add_matrix_columns(
     }
     hd_t *hd  = ht->hd;
     hl_t cld  = ht->cld;
+    uint64_t nt = 0;
+    for (i = 0; i < nr; ++i) {
+        nt += rows[i][LENGTH];
+    }
+    /* many terms: the threads mark the new columns, each one collects
+     * its own, the columns are sorted later */
+    if (nthrds > 1 && nt >= ((uint64_t)1 << 24)) {
+        hi_t **tc   = (hi_t **)calloc((uint64_t)nthrds, sizeof(hi_t *));
+        hl_t *tn    = (hl_t *)calloc((uint64_t)nthrds, sizeof(hl_t));
+#pragma omp parallel num_threads(nthrds) private(i, l)
+        {
+        const int tid = omp_get_thread_num();
+        hl_t sz = 1024, n = 0;
+        hi_t *c = (hi_t *)malloc((uint64_t)sz * sizeof(hi_t));
+#pragma omp for schedule(dynamic, 16)
+        for (i = 0; i < nr; ++i) {
+            const hm_t * const row  = rows[i];
+            const len_t len         = row[LENGTH] + OFFSET;
+            for (l = OFFSET; l < len; ++l) {
+                const hi_t m = row[l];
+                if (__atomic_load_n(&hd[m].idx, __ATOMIC_RELAXED) == 0
+                        && __sync_bool_compare_and_swap(&hd[m].idx, 0, 1)) {
+                    if (n == sz) {
+                        sz *= 2;
+                        c = realloc(c, (uint64_t)sz * sizeof(hi_t));
+                    }
+                    c[n++] = m;
+                }
+            }
+        }
+        tc[tid] = c;
+        tn[tid] = n;
+        }
+        hl_t add = 0;
+        for (i = 0; i < (len_t)nthrds; ++i) {
+            add += tn[i];
+        }
+        while (ht->clsz - cld < add) {
+            ht->clsz *= 2;
+        }
+        ht->cl  = realloc(ht->cl, (unsigned long)ht->clsz * sizeof(hi_t));
+        for (i = 0; i < (len_t)nthrds; ++i) {
+            memcpy(ht->cl + cld, tc[i], (uint64_t)tn[i] * sizeof(hi_t));
+            cld += tn[i];
+            free(tc[i]);
+        }
+        free(tc);
+        free(tn);
+        ht->cld = cld;
+        return;
+    }
     for (i = 0; i < nr; ++i) {
         const hm_t * const row  = rows[i];
         const len_t len         = row[LENGTH] + OFFSET;
@@ -2911,13 +3106,43 @@ static void multiplied_polys_to_matrix_rows(
             const len_t len           = poly[LENGTH] + OFFSET;
             const deg_t dm            = em[0] + (bht->ebl > 0 ? em[bht->ebl] : 0);
             len_t ctr                 = 0;
-            for (l = OFFSET; l < len; ++l) {
-                prefetch_multiplied_terms(h, poly, l, len, hdb, sht);
-                check_product_total(dm, hdb[poly[l]].deg, em,
-                        evb + (uint64_t)poly[l] * evl, bht);
-                row[l]  = find_multiplied_in_hash_table(h + hdb[poly[l]].val,
-                        em, evb + (uint64_t)poly[l] * evl, sht);
-                ctr += (row[l] == 0);
+            const hi_t mod2           = (hi_t)(sht->hsz - 1);
+            val_t hbuf[MUL_TERM_CHUNK];
+            len_t base;
+            const len_t mv  = sht == bht ? multiplier_variable(em, sht) : 0;
+            if (mv > 0) {
+                for (l = OFFSET; l < len; ++l) {
+                    const hi_t t  = poly[l];
+                    hi_t r        = mvt_lookup(sht, t, mv);
+                    if (r == 0) {
+                        check_product_total(dm, hdb[t].deg, em,
+                                evb + (uint64_t)t * evl, bht);
+                        r = find_multiplied_in_hash_table(h + hdb[t].val,
+                                em, evb + (uint64_t)t * evl, sht);
+                        if (r != 0) {
+                            mvt_store(sht, t, mv, r);
+                        }
+                    }
+                    row[l]  = r;
+                    ctr += (r == 0);
+                }
+                nmiss[i]  = ctr;
+                continue;
+            }
+            for (base = OFFSET; base < len; base += MUL_TERM_CHUNK) {
+                const len_t end = base + MUL_TERM_CHUNK < len
+                    ? base + MUL_TERM_CHUNK : len;
+                for (l = base; l < end; ++l) {
+                    hbuf[l - base]  = h + hdb[poly[l]].val;
+                    __builtin_prefetch(sht->hmap + (hbuf[l - base] & mod2));
+                }
+                for (l = base; l < end; ++l) {
+                    check_product_total(dm, hdb[poly[l]].deg, em,
+                            evb + (uint64_t)poly[l] * evl, bht);
+                    row[l]  = find_multiplied_in_hash_table(hbuf[l - base],
+                            em, evb + (uint64_t)poly[l] * evl, sht);
+                    ctr += (row[l] == 0);
+                }
             }
             nmiss[i]  = ctr;
         }
@@ -2960,5 +3185,40 @@ static void multiplied_polys_to_matrix_rows(
         csz = 2 * csz;
     }
     free(nmiss);
-    add_matrix_columns(sht, rows, nr);
+    add_matrix_columns(sht, rows, nr, nthrds);
+}
+
+/* The terms of the row to be reduced with the header row[], as in
+ * multiplied_polys_to_matrix_rows(), but as columns: the product terms
+ * are in the hash table of the columns, which only needs lookups. */
+static hm_t *lazy_tbr_row(
+    const mat_t * const mat,
+    const hm_t * const head
+    )
+{
+    const ht_t * const sht  = mat->lz_sht;
+    const ht_t * const bht  = mat->lz_bht;
+    const len_t evl         = bht->evl;
+    const hd_t * const hdb  = bht->hd;
+    const exp_t * const evb = bht->ev[0];
+    const len_t k           = head[MULT];
+    const hm_t * const poly = mat->lz_poly[k];
+    const exp_t * const em  = mat->lz_em + (uint64_t)k * evl;
+    const val_t h           = mat->lz_h[k];
+    const len_t len         = poly[LENGTH] + OFFSET;
+    hm_t *row = (hm_t *)malloc((uint64_t)len * sizeof(hm_t));
+    memcpy(row, head, OFFSET * sizeof(hm_t));
+    for (len_t l = OFFSET; l < len; ++l) {
+        prefetch_multiplied_terms(h, poly, l, len, hdb, sht);
+        row[l] = find_multiplied_in_hash_table(h + hdb[poly[l]].val,
+                em, evb + (uint64_t)poly[l] * evl, sht);
+    }
+    const hd_t * const hds = sht->hd;
+    for (len_t l = OFFSET; l < len; ++l) {
+        if (l + 8 < len) {
+            __builtin_prefetch(hds + row[l + 8]);
+        }
+        row[l] = hds[row[l]].idx;
+    }
+    return row;
 }

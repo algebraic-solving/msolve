@@ -766,7 +766,7 @@ static void convert_hashes_to_columns(
         nterms  +=  rrows[k][LENGTH];
     }
 #pragma omp parallel for num_threads(st->nthrds) private(k, j, row)
-    for (k = 0; k < mat->nrl; ++k) {
+    for (k = 0; k < (mat->lz_n > 0 ? 0 : mat->nrl); ++k) {
         const len_t os  = trows[k][PRELOOP];
         const len_t len = trows[k][LENGTH];
         row = trows[k] + OFFSET;
